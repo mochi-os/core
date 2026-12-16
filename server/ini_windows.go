@@ -28,20 +28,23 @@ import (
 // path's file is missing, its directory is opened the same way, and its final
 // name, joined with path's own last name, is compared instead, so the
 // installer's configuration is recognised before the server has made it. It
-// catches a short (8.3) name, a link on the way and a substituted drive.
+// catches a short (8.3) name, a link on the way and a substituted drive. The
+// file itself is opened as itself, a link at its name included, so its final
+// name is where it is, never where a link another account put there leads,
+// and such a link is recognised as the installer's, for ini_check to refuse.
 func ini_same(path, installer string) bool {
 	expected, err := directories_long(installer)
 	if err != nil {
 		return false
 	}
-	final, err := ini_final(path)
+	final, err := ini_final(path, windows.FILE_FLAG_OPEN_REPARSE_POINT)
 	if err == nil {
 		return strings.EqualFold(final, expected)
 	}
 	if !errors.Is(err, fs.ErrNotExist) {
 		return false
 	}
-	folder, err := ini_final(filepath.Dir(path))
+	folder, err := ini_final(filepath.Dir(path), 0)
 	if err != nil {
 		return false
 	}
@@ -49,8 +52,9 @@ func ini_same(path, installer string) bool {
 }
 
 // ini_final is the final name of what path opens, a \\?\ path, opened with no
-// access, as identification only.
-func ini_final(path string) (string, error) {
+// access, as identification only, with flags, FILE_FLAG_OPEN_REPARSE_POINT
+// to open a link at path's last name as itself.
+func ini_final(path string, flags uint32) (string, error) {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return "", err
@@ -58,7 +62,7 @@ func ini_final(path string) (string, error) {
 	handle, err := windows.CreateFile(name, 0,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 		nil, windows.OPEN_EXISTING,
-		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION, 0)
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION|flags, 0)
 	if err != nil {
 		return "", err
 	}

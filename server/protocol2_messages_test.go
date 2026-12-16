@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -414,7 +415,6 @@ func TestMessagesProveBudgetReturnsOnlyForAProvenTarget(t *testing.T) {
 	r.peer = "12D3KooWProves"
 	r.offered = must_challenge(t)
 	r.caps_seen.Store(true)
-	r.backing = true
 
 	r.handle(&Frame{Type: frame_type_prove, To: proved})
 	for i := 1; i < messages_proves_maximum; i++ {
@@ -436,15 +436,13 @@ func TestMessagesProveBudgetReturnsOnlyForAProvenTarget(t *testing.T) {
 	}
 }
 
-// TestMessagesProveRefundFollowsTheSendersCaps is a Low finding against
-// 41d8818d: the receiver refunded a prove only for the first message to an
-// entity it proved, while a sender a release behind counts every message as
-// backing one and proves a gone recipient again at each retry of its row, so
-// after 64 such retries the receiver reset its stream and the sender's rows
-// backed off. The strict rule holds a sender whose caps list feature_backing,
-// as a sender of this build's do; any other has every message return a prove,
-// as before.
-func TestMessagesProveRefundFollowsTheSendersCaps(t *testing.T) {
+// TestMessagesProveRuleHoldsWhateverTheCaps: a prove is returned only by the
+// first message to an entity the stream proved, for every sender. The rule
+// used to hold only a sender whose caps listed feature_backing, and any other
+// had every message return a prove, so a peer that left the feature out of its
+// caps had this host sign with its users' keys at wire speed. A sender of this
+// build still lists the feature, and is held to the same rule.
+func TestMessagesProveRuleHoldsWhateverTheCaps(t *testing.T) {
 	reset_workers(t)
 	defer reset_workers(t)
 	caps := func(features []string) (*Receiver, *atomic.Int32) {
@@ -471,22 +469,70 @@ func TestMessagesProveRefundFollowsTheSendersCaps(t *testing.T) {
 		}
 	}
 
-	current, current_reset := caps(features_intersect(receiver_features(), receiver_features()))
-	if !current.backing {
-		t.Fatal("THE POINT: a sender of this build does not advertise feature_backing to a receiver of this build")
+	if !contains_string(receiver_features(), feature_backing) {
+		t.Fatal("a receiver of this build does not list feature_backing, which a sender reads to count by the rule")
 	}
+	current, current_reset := caps(features_intersect(receiver_features(), receiver_features()))
 	retries(current)
 	if current_reset.Load() != 1 {
 		t.Errorf("control: a sender that counts by the strict rule was not held to it (reset %d times)", current_reset.Load())
 	}
 
 	earlier, earlier_reset := caps([]string{feature_connection})
-	if earlier.backing {
-		t.Fatal("a sender whose caps did not list feature_backing was taken to count by it")
-	}
 	retries(earlier)
-	if earlier_reset.Load() != 0 {
-		t.Errorf("THE POINT: a sender of an earlier build had its stream reset %d times retrying rows to a gone recipient", earlier_reset.Load())
+	if earlier_reset.Load() != 1 {
+		t.Errorf("THE POINT: a sender whose caps leave out feature_backing was not held to the rule (reset %d times)", earlier_reset.Load())
+	}
+}
+
+// TestMessagesProveOncePerStream: a prove repeated for an entity the stream
+// already proved is answered with the proof given, without a second signature,
+// and returns no prove when its message follows. Each prove used to sign again
+// and mark the entity refundable again, so prove/message pairs to one entity
+// never spent the budget.
+func TestMessagesProveOncePerStream(t *testing.T) {
+	setup_replication_test(t)
+	setup_users_test_schema()
+	messages_net_id(t)
+	reset_workers(t)
+	defer reset_workers(t)
+	proved, _ := new_entity_keys(t)
+
+	reset := new(atomic.Int32)
+	r := messages_receiver(reset)
+	r.peer = "12D3KooWRepeats"
+	r.offered = must_challenge(t)
+	r.caps_seen.Store(true)
+
+	var first []byte
+	pairs := 0
+	for ; pairs < 2*messages_proves_maximum; pairs++ {
+		if !r.handle(&Frame{Type: frame_type_prove, To: proved}) {
+			break
+		}
+		select {
+		case f := <-r.replies:
+			if f.Type != frame_type_claim {
+				t.Fatalf("prove %d was answered %s %q, want its proof", pairs+1, f.Type, f.Reason)
+			}
+			if first == nil {
+				first = f.Signature
+			} else if !bytes.Equal(f.Signature, first) {
+				t.Errorf("a repeated prove was answered with another signature")
+			}
+		default:
+			t.Fatalf("prove %d was not answered", pairs+1)
+		}
+		r.handle(&Frame{Type: frame_type_message, ID: uid(), To: proved, Service: "no-such-service"})
+		for len(r.replies) > 0 {
+			<-r.replies
+		}
+	}
+	if reset.Load() != 1 {
+		t.Errorf("THE POINT: %d prove/message pairs to one entity left the stream open (reset %d times); want it reset once the budget of %d is spent", pairs, reset.Load(), messages_proves_maximum)
+	}
+	if pairs > messages_proves_maximum+1 {
+		t.Errorf("the stream took %d pairs, want it reset by %d", pairs, messages_proves_maximum+1)
 	}
 }
 
@@ -942,6 +988,123 @@ func TestMessagesClaimBudgetIgnoresUndeliveredMessages(t *testing.T) {
 	}
 	if workers, _ := worker_count(); workers != 0 {
 		t.Errorf("junk messages created %d workers", workers)
+	}
+}
+
+// TestMessagesClaimBudgetIgnoresAnotherSendersCopy: a copy answered from the
+// dedup record returns a claim only when the record was made by the same
+// entity. The record is keyed by id alone, and a broadcast announcement's id is
+// recorded applied, so a peer alternating a claim for a minted entity with a
+// frame carrying such an id had every claim returned and grew `claimed` without
+// limit. A sender resending its own delivered message on a new stream still
+// gets its claim back.
+func TestMessagesClaimBudgetIgnoresAnotherSendersCopy(t *testing.T) {
+	messages_net_id(t)
+	reset_workers(t)
+	defer reset_workers(t)
+	dedup_isolate(t)
+	announcement := uid()
+	if message_seen_mark(announcement, "12D3KooWMesh") {
+		t.Fatal("CONTROL: the announcement's id was already recorded")
+	}
+
+	reset := new(atomic.Int32)
+	r := messages_receiver(reset)
+	r.caps_seen.Store(true)
+	pairs := 0
+	for ; pairs <= 2*messages_claims_maximum; pairs++ {
+		claim := messages_claim(t, r.challenge)
+		if !r.handle(claim) {
+			break
+		}
+		r.handle(&Frame{Type: frame_type_message, ID: announcement, From: claim.From, Service: "no-such-service", Event: "junk"})
+	}
+	if reset.Load() != 1 || pairs > messages_claims_maximum {
+		t.Errorf("THE POINT: %d claims each backed by a copy of an announcement's id left the stream reset %d times; want it cut off at the cap of %d", pairs, reset.Load(), messages_claims_maximum)
+	}
+
+	// The sender's own copy, on a stream after the one that delivered it.
+	test_service(t, "claimcopy", "arrive", func(*Event) {})
+	first := messages_receiver(new(atomic.Int32))
+	first.caps_seen.Store(true)
+	claim := messages_claim(t, first.challenge)
+	first.handle(claim)
+	message := &Frame{Type: frame_type_message, ID: uid(), From: claim.From, Service: "claimcopy", Event: "arrive"}
+	first.handle(message)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if state, _ := message_state(message.ID); state == message_applied {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("CONTROL: the first copy was never applied")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	second := messages_receiver(new(atomic.Int32))
+	second.caps_seen.Store(true)
+	second.handle(claim)
+	if second.claims != 1 {
+		t.Fatalf("CONTROL: the claim counted %d, want 1", second.claims)
+	}
+	again := *message
+	second.handle(&again)
+	if second.claims != 0 {
+		t.Errorf("a sender's own copy of a delivered message did not return its claim (claims %d)", second.claims)
+	}
+}
+
+// TestMessagesClaimedEntitiesAreBounded: past messages_claimed_maximum entities
+// a stream is reset, so claims each returned by one delivered message cannot
+// grow the stream's record without limit.
+func TestMessagesClaimedEntitiesAreBounded(t *testing.T) {
+	messages_net_id(t)
+	reset := new(atomic.Int32)
+	r := messages_receiver(reset)
+	r.caps_seen.Store(true)
+	for i := 0; i < messages_claimed_maximum-1; i++ {
+		r.claimed[fmt.Sprintf("entity-%d", i)] = true
+	}
+	if !r.handle(messages_claim(t, r.challenge)) {
+		t.Fatal("CONTROL: a claim under the bound was refused")
+	}
+	if r.handle(messages_claim(t, r.challenge)) || reset.Load() != 1 {
+		t.Errorf("THE POINT: a claim past %d entities was taken (reset %d times)", messages_claimed_maximum, reset.Load())
+	}
+}
+
+// TestMessagesSignatureBudgetSpansStreams: the claims a peer has verified and
+// the proofs it has had signed are charged to one budget across its streams,
+// since the per-stream budgets bound one stream and a peer opens many.
+func TestMessagesSignatureBudgetSpansStreams(t *testing.T) {
+	messages_net_id(t)
+	saved := rate_limit_p2p_signatures
+	rate_limit_p2p_signatures = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 3, window: 60}
+	t.Cleanup(func() { rate_limit_p2p_signatures = saved })
+
+	streams := []*Receiver{}
+	resets := []*atomic.Int32{}
+	for range 2 {
+		reset := new(atomic.Int32)
+		r := messages_receiver(reset)
+		r.peer = "12D3KooWManyStreams"
+		r.caps_seen.Store(true)
+		streams = append(streams, r)
+		resets = append(resets, reset)
+	}
+	streams[0].handle(messages_claim(t, streams[0].challenge))
+	streams[0].handle(messages_claim(t, streams[0].challenge))
+	if !streams[1].handle(messages_claim(t, streams[1].challenge)) {
+		t.Fatal("CONTROL: a claim within the peer's budget was refused")
+	}
+	if streams[1].handle(messages_claim(t, streams[1].challenge)) || resets[1].Load() != 1 {
+		t.Errorf("THE POINT: a fourth claim across the peer's streams was verified against a budget of 3 (reset %d times)", resets[1].Load())
+	}
+	other := messages_receiver(new(atomic.Int32))
+	other.peer = "12D3KooWAnotherPeer"
+	other.caps_seen.Store(true)
+	if !other.handle(messages_claim(t, other.challenge)) {
+		t.Error("another peer's claim was charged to the first peer's budget")
 	}
 }
 

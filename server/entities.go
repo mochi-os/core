@@ -118,30 +118,36 @@ func entity_id() (string, string, string) {
 	return "", "", ""
 }
 
-// Re-publish all our entities periodically so the network knows they're still active
+// Re-publish all our entities periodically so the network knows they're still active.
+// Each pass runs under guard, so a fault in one costs that pass, not the process.
 func entities_manager() {
-	db := db_open("db/users.db")
-
 	for range time.Tick(time.Hour) {
-		if peers_sufficient() {
-			// Hourly: the republish is what refreshes our directory rows'
-			// attestation (seen), which peers' freshness tiering and the
-			// dead-peer cleanup key on. directory_create keeps the content
-			// signature when nothing changed, so this is cheap.
-			var es []Entity
-			err := db.scans(&es, "select * from entities where privacy='public' and published<?", now()-3600)
-			if err != nil {
-				warn("Database error loading entities for republish: %v", err)
-				continue
-			}
-			// Spread at directory_republish_rate: a tight burst overflows
-			// gossipsub's per-peer outbound queue, and neighbours drop what
-			// passes their meter.
-			for _, e := range es {
-				db.exec("update entities set published=? where id=?", now(), e.ID)
-				directory_republish(&e, false)
-			}
-		}
+		guard("entities republish", nil, entities_republish)
+	}
+}
+
+// entities_republish is one pass of entities_manager.
+func entities_republish() {
+	if !peers_sufficient() {
+		return
+	}
+	db := db_open("db/users.db")
+	// Hourly: the republish is what refreshes our directory rows'
+	// attestation (seen), which peers' freshness tiering and the
+	// dead-peer cleanup key on. directory_create keeps the content
+	// signature when nothing changed, so this is cheap.
+	var es []Entity
+	err := db.scans(&es, "select * from entities where privacy='public' and published<?", now()-3600)
+	if err != nil {
+		warn("Database error loading entities for republish: %v", err)
+		return
+	}
+	// Spread at directory_republish_rate: a tight burst overflows
+	// gossipsub's per-peer outbound queue, and neighbours drop what
+	// passes their meter.
+	for _, e := range es {
+		db.exec_bg("entities republish", "update entities set published=? where id=?", now(), e.ID)
+		directory_republish(&e, false)
 	}
 }
 

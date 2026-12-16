@@ -7,6 +7,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"math/bits"
@@ -41,7 +42,7 @@ func TestIcalInstancesExpandWithExceptionsAndOverrides(t *testing.T) {
 	london, _ := time.LoadLocation("Europe/London")
 	from := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
 	until := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
-	instances := ical_instances(cal, from, until, london, false)
+	instances := ical_instances(context.Background(), cal, from, until, london, false)
 
 	var got []string
 	for _, item := range instances {
@@ -78,7 +79,7 @@ func TestIcalInstancesExpandWithExceptionsAndOverrides(t *testing.T) {
 	}
 
 	// A range that starts inside an occurrence still sees it.
-	partial := ical_instances(cal, time.Date(2026, 9, 1, 8, 30, 0, 0, time.UTC), time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC), london, false)
+	partial := ical_instances(context.Background(), cal, time.Date(2026, 9, 1, 8, 30, 0, 0, time.UTC), time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC), london, false)
 	if len(partial) != 1 {
 		t.Fatalf("overlapping range: %d instances", len(partial))
 	}
@@ -96,7 +97,7 @@ func TestIcalInstancesNameTheDayAWholeDayOverrideReplaces(t *testing.T) {
 		t.Fatal(err)
 	}
 	york, _ := time.LoadLocation("America/New_York")
-	instances := ical_instances(cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), york, false)
+	instances := ical_instances(context.Background(), cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), york, false)
 	var moved map[string]any
 	for _, item := range instances {
 		if m := item.(map[string]any); m["exception"] == true {
@@ -230,10 +231,10 @@ func TestIcalInstancesStopOnARunawayRule(t *testing.T) {
 	}
 	steps := ical_budget_instances
 	work := ical_test_count(func() {
-		if listed := ical_instances(cal, time.Time{}, time.Time{}, time.UTC, false); len(listed) != ical_instances_maximum {
+		if listed := ical_instances(context.Background(), cal, time.Time{}, time.Time{}, time.UTC, false); len(listed) != ical_instances_maximum {
 			t.Errorf("the listing with no range listed %d occurrences, want its cap", len(listed))
 		}
-		ical_listing(cal, time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC), time.UTC, false, &steps)
+		ical_listing(context.Background(), cal, time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC), time.UTC, false, &steps)
 	})
 	if steps != 0 {
 		t.Errorf("THE POINT: the listing of a week left %d of its steps unspent", steps)
@@ -241,7 +242,7 @@ func TestIcalInstancesStopOnARunawayRule(t *testing.T) {
 	ical_test_paid(t, "the listings", work)
 	// The query walks it as far as the steps go, and counts it a match.
 	steps = ical_budget_object
-	if !ical_query_for(cal, &steps, time.UTC).matches(cal.Children[0], nil, time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC)) || steps != 0 {
+	if !ical_query_for(context.Background(), cal, &steps, time.UTC).matches(cal.Children[0], nil, time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC)) || steps != 0 {
 		t.Fatalf("a secondly rule from 1970 was not counted a match once its steps ran out, or left %d steps unspent", steps)
 	}
 	weekly, _ := ical_decode(ical_test_weekly)
@@ -250,11 +251,51 @@ func TestIcalInstancesStopOnARunawayRule(t *testing.T) {
 	}
 }
 
+// A listing and a query whose caller has gone stop walking a series as they
+// spend its steps, rather than running to the end of the budget: a secondly
+// rule from 1970 walked toward 2026 on a budget that takes far longer than
+// the test allows stops soon after the caller goes, its steps all taken. A
+// query asked after the caller has gone reads no series at all.
+func TestIcalWalksStopForACallerThatHasGone(t *testing.T) {
+	cal, err := ical_decode("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\nUID:r1\r\nDTSTAMP:20260901T000000Z\r\nDTSTART:19700101T000000Z\r\nDTEND:19700101T000001Z\r\nRRULE:FREQ=SECONDLY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	from, until := time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC)
+	const budget = 400000000
+	for name, walk := range map[string]func(ctx context.Context, steps *int){
+		"listing": func(ctx context.Context, steps *int) { ical_listing(ctx, cal, from, until, time.UTC, false, steps) },
+		"query": func(ctx context.Context, steps *int) {
+			ical_query_for(ctx, cal, steps, time.UTC).matches(cal.Children[0], nil, from, until)
+		},
+	} {
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(50*time.Millisecond, cancel)
+		steps := budget
+		started := time.Now()
+		walk(ctx, &steps)
+		cancel()
+		if elapsed := time.Since(started); elapsed > 5*time.Second || steps != 0 {
+			t.Errorf("THE POINT: the %s ran %s after its caller went at 50ms, leaving %d steps", name, elapsed, steps)
+		}
+	}
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	steps := ical_budget_object
+	var matched bool
+	work := ical_test_count(func() {
+		matched = ical_query_for(gone, cal, &steps, time.UTC).matches(cal.Children[0], nil, from, until)
+	})
+	if !matched || work.series != 0 {
+		t.Errorf("THE POINT: a query for a caller already gone read %d series (matched %v), want none read and the object counted in", work.series, matched)
+	}
+}
+
 // ical_test_match is the time-range test of one component of a calendar,
 // given an object's budget.
 func ical_test_match(cal *ical.Calendar, comp *ical.Component, prop *ical.Prop, from, until time.Time) bool {
 	steps := ical_budget_object
-	return ical_query_for(cal, &steps, time.UTC).matches(comp, prop, from, until)
+	return ical_query_for(context.Background(), cal, &steps, time.UTC).matches(comp, prop, from, until)
 }
 
 // ical_test_work is the work reading a calendar did, counted here and in the
@@ -329,7 +370,7 @@ func TestIcalInstancesBoundARuleThatNeverMatches(t *testing.T) {
 		}
 		steps := ical_budget_instances
 		work := ical_test_count(func() {
-			if got := ical_listing(cal, time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC), time.UTC, false, &steps); len(got) != 0 {
+			if got := ical_listing(context.Background(), cal, time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC), time.UTC, false, &steps); len(got) != 0 {
 				t.Errorf("%s: %d occurrences", rule, len(got))
 			}
 			if !ical_test_match(cal, cal.Children[0], nil, time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC), time.Time{}) {
@@ -524,7 +565,7 @@ func TestIcalQueryCountsAnAlarmsRepeatsInSeconds(t *testing.T) {
 	match := func(cal *ical.Calendar, from, until time.Time, steps int) bool {
 		answer := make(chan bool, 1)
 		go func() {
-			answer <- ical_query_for(cal, &steps, time.UTC).matches(cal.Children[0].Children[0], nil, from, until)
+			answer <- ical_query_for(context.Background(), cal, &steps, time.UTC).matches(cal.Children[0].Children[0], nil, from, until)
 		}()
 		select {
 		case matched := <-answer:
@@ -621,7 +662,7 @@ func TestIcalInstancesFollowARangeOverride(t *testing.T) {
 	}
 	list := func(from, until time.Time) []string {
 		var got []string
-		for _, item := range ical_instances(cal, from, until, time.UTC, false) {
+		for _, item := range ical_instances(context.Background(), cal, from, until, time.UTC, false) {
 			m := item.(map[string]any)
 			line := time.Unix(m["start"].(int64), 0).UTC().Format("01-02 15:04") + "-" + time.Unix(m["finish"].(int64), 0).UTC().Format("15:04") + " " + m["summary"].(string)
 			if occurrence, ok := m["occurrence"].(int64); ok {
@@ -661,7 +702,7 @@ func TestIcalInstancesFollowARangeOverride(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := ical_instances(single, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), time.UTC, false); len(got) != 1 || got[0].(map[string]any)["summary"] != "Once (moved)" {
+	if got := ical_instances(context.Background(), single, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), time.UTC, false); len(got) != 1 || got[0].(map[string]any)["summary"] != "Once (moved)" {
 		t.Errorf("an event moved by an override of its one occurrence = %v", got)
 	}
 }
@@ -676,7 +717,7 @@ func TestIcalInstancesNameTheirGoverningOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got []string
-	for _, item := range ical_instances(cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC), time.UTC, false) {
+	for _, item := range ical_instances(context.Background(), cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC), time.UTC, false) {
 		m := item.(map[string]any)
 		line := time.Unix(m["start"].(int64), 0).UTC().Format("01-02")
 		if override, ok := m["override"].(int64); ok {
@@ -746,7 +787,7 @@ func TestIcalInstancesOfDatesWithNoRule(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got []string
-	for _, item := range ical_instances(cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), time.UTC, false) {
+	for _, item := range ical_instances(context.Background(), cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), time.UTC, false) {
 		m := item.(map[string]any)
 		got = append(got, time.Unix(m["start"].(int64), 0).UTC().Format("01-02 15:04")+"-"+time.Unix(m["finish"].(int64), 0).UTC().Format("15:04"))
 	}
@@ -831,7 +872,7 @@ func TestIcalInstancesKeepEveryEvent(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got []string
-	for _, item := range ical_instances(cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), time.UTC, false) {
+	for _, item := range ical_instances(context.Background(), cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), time.UTC, false) {
 		m := item.(map[string]any)
 		got = append(got, time.Unix(m["start"].(int64), 0).UTC().Format("01-02 15:04")+" "+m["summary"].(string))
 	}
@@ -907,7 +948,7 @@ func TestIcalInstancesCarryTheirOwnAlarm(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	instances := ical_instances(cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), time.UTC, false)
+	instances := ical_instances(context.Background(), cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), time.UTC, false)
 	got := map[string]bool{}
 	for _, item := range instances {
 		m := item.(map[string]any)
@@ -946,7 +987,7 @@ func TestIcalInstancesCarryTheirOwnColour(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	instances := ical_instances(cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 2, 0, 0, 0, 0, time.UTC), time.UTC, false)
+	instances := ical_instances(context.Background(), cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 2, 0, 0, 0, 0, time.UTC), time.UTC, false)
 	got := map[string]any{}
 	for _, item := range instances {
 		m := item.(map[string]any)
@@ -1024,7 +1065,7 @@ func TestIcalTreeCarriesTextUnescaped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	instances := ical_instances(cal, time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 2, 0, 0, 0, 0, time.UTC), time.UTC, false)
+	instances := ical_instances(context.Background(), cal, time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 2, 0, 0, 0, 0, time.UTC), time.UTC, false)
 	if len(instances) != 1 {
 		t.Fatalf("instances = %v", instances)
 	}
@@ -1038,7 +1079,7 @@ func TestIcalTreeCarriesTextUnescaped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	instances = ical_instances(loose, time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 2, 0, 0, 0, 0, time.UTC), time.UTC, false)
+	instances = ical_instances(context.Background(), loose, time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 2, 0, 0, 0, 0, time.UTC), time.UTC, false)
 	if len(instances) != 1 || instances[0].(map[string]any)["summary"] != "Lunch, Bob" {
 		t.Errorf("loose instances = %v", instances)
 	}
@@ -1103,7 +1144,7 @@ func TestIcalInstancesCarryEachOccurrencesOwnAlarms(t *testing.T) {
 		"09-03 No reminder":  {},
 		"09-04 Daily":        series(4),
 	}
-	instances := ical_instances(cal, time.Time{}, time.Time{}, london, true)
+	instances := ical_instances(context.Background(), cal, time.Time{}, time.Time{}, london, true)
 	if len(instances) != len(want) {
 		t.Fatalf("%d occurrences, want %d", len(instances), len(want))
 	}
@@ -1118,7 +1159,7 @@ func TestIcalInstancesCarryEachOccurrencesOwnAlarms(t *testing.T) {
 			t.Errorf("%s alarms = %s, want %s", key, got, fmt.Sprint(expected))
 		}
 	}
-	for _, item := range ical_instances(cal, time.Time{}, time.Time{}, london, false) {
+	for _, item := range ical_instances(context.Background(), cal, time.Time{}, time.Time{}, london, false) {
 		if _, ok := item.(map[string]any)["alarms"]; ok {
 			t.Fatal("alarms listed without being asked for")
 		}
@@ -1164,6 +1205,65 @@ func TestIcalSummaryFallsBackToTheZonesOwnStandardOffset(t *testing.T) {
 	}
 }
 
+// TestIcalPeriodsInAZoneTheCalendarDefinesKeepItsOffset: an extra date written
+// as a period in a zone only the calendar's own VTIMEZONE defines is placed at
+// that zone's offset, both forms of period, in the listing and in a CalDAV
+// time-range query, for an owner in another zone. Its zone was taken off
+// without the period being converted, so its start was read on the owner's
+// clock. A value that cannot be placed keeps the zone, and is refused rather
+// than read on another clock.
+func TestIcalPeriodsInAZoneTheCalendarDefinesKeepItsOffset(t *testing.T) {
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	zone := "BEGIN:VTIMEZONE\r\nTZID:Custom\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0500\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n"
+	cal, err := ical_decode("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n" + zone +
+		"BEGIN:VEVENT\r\nUID:p1\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;TZID=Custom:20260321T090000\r\nDTEND;TZID=Custom:20260321T100000\r\n" +
+		"RDATE;TZID=Custom;VALUE=PERIOD:20260324T090000/PT2H,20260325T090000/20260325T113000\r\nRDATE;TZID=Custom:20260326T090000\r\nSUMMARY:Periods\r\nEND:VEVENT\r\n" +
+		"END:VCALENDAR\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := func(day, hour, minute int) int64 { return time.Date(2026, 3, day, hour, minute, 0, 0, time.UTC).Unix() }
+	want := map[int64]int64{at(21, 14, 0): at(21, 15, 0), at(24, 14, 0): at(24, 16, 0), at(25, 14, 0): at(25, 16, 30), at(26, 14, 0): at(26, 15, 0)}
+	steps := ical_budget_instances
+	listed := ical_listing(context.Background(), cal, time.Date(2026, 3, 20, 0, 0, 0, 0, time.UTC), time.Date(2026, 3, 28, 0, 0, 0, 0, time.UTC), berlin, false, &steps)
+	if len(listed) != len(want) {
+		t.Fatalf("THE POINT: listed %d occurrences, want %d: %v", len(listed), len(want), listed)
+	}
+	for _, item := range listed {
+		instance := item.(map[string]any)
+		start, _ := instance["start"].(int64)
+		if finish, ok := want[start]; !ok || instance["finish"] != finish {
+			t.Errorf("THE POINT: an occurrence is listed %s to %v, want each at the zone's -05:00", time.Unix(start, 0).UTC(), instance["finish"])
+		}
+	}
+	matched := func(from, until int64) bool {
+		query := &caldav.CalendarQuery{CompFilter: caldav.CompFilter{Name: ical.CompCalendar, Comps: []caldav.CompFilter{{
+			Name: ical.CompEvent, Start: time.Unix(from, 0), End: time.Unix(until, 0),
+		}}}}
+		budget := ical_budget_query
+		return dav_query_matches(context.Background(), query, &caldav.CalendarObject{Path: "p.ics", Data: cal}, &budget, berlin)
+	}
+	if !matched(at(24, 15, 30), at(24, 15, 45)) || !matched(at(25, 16, 15), at(25, 16, 20)) {
+		t.Error("THE POINT: the query did not find a period at the zone's offset")
+	}
+	if matched(at(24, 7, 0), at(24, 9, 0)) || matched(at(25, 7, 0), at(25, 9, 0)) {
+		t.Error("THE POINT: the query found a period on the owner's clock")
+	}
+
+	unplaced, err := ical_decode("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n" + zone +
+		"BEGIN:VEVENT\r\nUID:p2\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;TZID=Custom:20260321T090000\r\nDTEND;TZID=Custom:20260321T100000\r\n" +
+		"RDATE;TZID=Custom;VALUE=PERIOD:20260324T090000/PT2H,soon/PT1H\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ical_resolve(unplaced).Children[1].Props.Get(ical.PropRecurrenceDates); got.Params.Get(ical.ParamTimezoneID) != "Custom" || got.Value != "20260324T090000/PT2H,soon/PT1H" {
+		t.Errorf("THE POINT: a property with a value that cannot be placed lost its zone: %s %v", got.Value, got.Params)
+	}
+}
+
 func TestIcalSummaryStillRefusesAZoneNothingDefines(t *testing.T) {
 	text := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n" +
 		"BEGIN:VEVENT\r\nUID:n1\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;TZID=Nowhere/Special:20260115T090000\r\nSUMMARY:Nowhere\r\nEND:VEVENT\r\n" +
@@ -1178,7 +1278,7 @@ func TestIcalInstancesReportTheResolvedZoneAndLeaveTheTextAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	instances := ical_instances(cal, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC), time.UTC, false)
+	instances := ical_instances(context.Background(), cal, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC), time.UTC, false)
 	if len(instances) != 1 {
 		t.Fatalf("instances = %d, want 1", len(instances))
 	}
@@ -1202,7 +1302,7 @@ func TestIcalInstancesNameUTCForATimeStoredInUTC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	instances := ical_instances(cal, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC), time.UTC, false)
+	instances := ical_instances(context.Background(), cal, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC), time.UTC, false)
 	want := map[string][2]string{"u1": {"UTC", "UTC"}, "u2": {"UTC", "UTC"}, "u3": {"", ""}, "u4": {"UTC", "UTC"}}
 	if len(instances) != len(want) {
 		t.Fatalf("instances = %d, want %d", len(instances), len(want))
@@ -1236,7 +1336,7 @@ func ical_test_listed(t *testing.T, text string, loc *time.Location) []string {
 		t.Fatal(err)
 	}
 	var out []string
-	for _, value := range ical_instances(cal, time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 4, 1, 0, 0, 0, 0, time.UTC), loc, false) {
+	for _, value := range ical_instances(context.Background(), cal, time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 4, 1, 0, 0, 0, 0, time.UTC), loc, false) {
 		instance := value.(map[string]any)
 		reading, _ := instance["reading"].(string)
 		date, _ := instance["date"].(string)
@@ -1285,7 +1385,7 @@ func TestIcalInstancesPlaceARepeatedReadingAtItsFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got []string
-	for _, value := range ical_instances(cal, time.Date(2024, 10, 20, 0, 0, 0, 0, time.UTC), time.Date(2024, 11, 1, 0, 0, 0, 0, time.UTC), time.UTC, false) {
+	for _, value := range ical_instances(context.Background(), cal, time.Date(2024, 10, 20, 0, 0, 0, 0, time.UTC), time.Date(2024, 11, 1, 0, 0, 0, 0, time.UTC), time.UTC, false) {
 		instance := value.(map[string]any)
 		got = append(got, fmt.Sprintf("%s %s", instance["uid"], time.Unix(instance["start"].(int64), 0).UTC().Format(time.RFC3339)))
 	}
@@ -1531,7 +1631,7 @@ func TestIcalSurvivesAFaultyRule(t *testing.T) {
 				}
 			}()
 			kept := false
-			for _, item := range ical_instances(cal, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), time.UTC, false) {
+			for _, item := range ical_instances(context.Background(), cal, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), time.UTC, false) {
 				kept = kept || item.(map[string]any)["summary"] == "Kept"
 			}
 			if !kept {
@@ -1541,7 +1641,7 @@ func TestIcalSurvivesAFaultyRule(t *testing.T) {
 				Name: ical.CompEvent, Start: time.Date(2026, 1, 20, 0, 0, 0, 0, time.UTC), End: time.Date(2026, 1, 21, 0, 0, 0, 0, time.UTC),
 			}}}}
 			budget := ical_budget_query
-			if !dav_query_matches(query, &caldav.CalendarObject{Path: "f.ics", Data: cal}, &budget, time.UTC) {
+			if !dav_query_matches(context.Background(), query, &caldav.CalendarObject{Path: "f.ics", Data: cal}, &budget, time.UTC) {
 				t.Errorf("%s: the object's other event did not match", rule)
 			}
 		}()
@@ -1573,7 +1673,7 @@ func TestIcalInstancesFindTheGoverningOverrideQuickly(t *testing.T) {
 	}
 	steps := 100000
 	work := ical_test_count(func() {
-		ical_listing(cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 8, 0, 0, 0, 0, time.UTC), time.UTC, false, &steps)
+		ical_listing(context.Background(), cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 8, 0, 0, 0, 0, time.UTC), time.UTC, false, &steps)
 	})
 	if search := work.governed * int64(bits.Len(10000)+1); work.governed == 0 || work.probes > search {
 		t.Errorf("THE POINT: %d occurrences compared %d overrides to find the one in force, want at most %d", work.governed, work.probes, search)
@@ -1612,7 +1712,7 @@ func TestIcalQueryReadsASeriesOnce(t *testing.T) {
 	budget := ical_budget_query
 	var matched bool
 	work := ical_test_count(func() {
-		matched = dav_query_matches(query, &caldav.CalendarObject{Path: "s.ics", Data: cal}, &budget, time.UTC)
+		matched = dav_query_matches(context.Background(), query, &caldav.CalendarObject{Path: "s.ics", Data: cal}, &budget, time.UTC)
 	})
 	if work.series != 1 {
 		t.Errorf("THE POINT: testing the object's 3,001 components read its series %d times, want once", work.series)
@@ -1629,7 +1729,7 @@ func TestIcalQueryReadsASeriesOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	steps := ical_budget_object
-	q := ical_query_for(single, &steps, time.UTC)
+	q := ical_query_for(context.Background(), single, &steps, time.UTC)
 	for _, child := range single.Children {
 		if q.matches(child, nil, time.Date(2026, 9, 8, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 9, 0, 0, 0, 0, time.UTC)) {
 			t.Fatal("a component matched a day none falls on")
@@ -1690,7 +1790,7 @@ func TestIcalInstancesReadAComponentOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	instances := ical_instances(cal, time.Time{}, time.Time{}, time.UTC, true)
+	instances := ical_instances(context.Background(), cal, time.Time{}, time.Time{}, time.UTC, true)
 	if len(instances) != 2000 {
 		t.Fatalf("%d occurrences, want 2000", len(instances))
 	}
@@ -1708,7 +1808,7 @@ func TestIcalInstancesReadAComponentOnce(t *testing.T) {
 	}
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	instances = ical_instances(cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2060, 1, 1, 0, 0, 0, 0, time.UTC), time.UTC, false)
+	instances = ical_instances(context.Background(), cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2060, 1, 1, 0, 0, 0, 0, time.UTC), time.UTC, false)
 	runtime.ReadMemStats(&after)
 	if len(instances) != 10000 || !strings.HasPrefix(instances[9999].(map[string]any)["description"].(string), "Line\nof text, ") {
 		t.Fatalf("%d occurrences", len(instances))
@@ -1724,7 +1824,7 @@ func TestIcalInstancesReadAComponentOnce(t *testing.T) {
 func TestIcalQueryCountsAnUnfinishedWalkAsAMatch(t *testing.T) {
 	runaway := ical_test_component(t, "VEVENT", "DTSTART:19700101T000000Z\r\nDTEND:19700101T000001Z\r\nRRULE:FREQ=SECONDLY\r\n")
 	steps := 1000
-	if !ical_query_for(runaway, &steps, time.UTC).matches(runaway.Children[0], nil, time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC)) {
+	if !ical_query_for(context.Background(), runaway, &steps, time.UTC).matches(runaway.Children[0], nil, time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC)) {
 		t.Error("THE POINT: a walk that ran out of steps did not match")
 	}
 	ended := ical_test_component(t, "VEVENT", "DTSTART:20260907T090000Z\r\nDTEND:20260907T100000Z\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\n")
@@ -1735,7 +1835,7 @@ func TestIcalQueryCountsAnUnfinishedWalkAsAMatch(t *testing.T) {
 	// read: one with more than the steps left is not read, and matches.
 	excepted := ical_test_component(t, "VEVENT", "DTSTART:20260907T090000Z\r\nDTEND:20260907T100000Z\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nEXDATE:"+strings.TrimSuffix(strings.Repeat("20300101T000000Z,", 200), ",")+"\r\n")
 	steps = 100
-	if !ical_query_for(excepted, &steps, time.UTC).matches(excepted.Children[0], nil, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)) || steps != 0 {
+	if !ical_query_for(context.Background(), excepted, &steps, time.UTC).matches(excepted.Children[0], nil, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)) || steps != 0 {
 		t.Errorf("a series of 200 exception dates read from 100 steps, %d left", steps)
 	}
 }
@@ -1746,7 +1846,7 @@ func TestIcalQueryCountsAnUnfinishedWalkAsAMatch(t *testing.T) {
 func TestIcalQueryReadsAnUnreadableRuleAsItsStart(t *testing.T) {
 	for _, rule := range []string{"FREQ=WEEKLY;BYDAY=MO;", "freq=weekly", "RSCALE=GREGORIAN;FREQ=YEARLY;SKIP=FORWARD", "FREQ=WEEKLY;BYDAY=MO, TU"} {
 		cal := ical_test_component(t, "VEVENT", "DTSTART:20260907T090000Z\r\nDTEND:20260907T100000Z\r\nRRULE:"+rule+"\r\n")
-		if got := ical_instances(cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), time.UTC, false); len(got) != 1 {
+		if got := ical_instances(context.Background(), cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), time.UTC, false); len(got) != 1 {
 			t.Errorf("%s: listed %d times, want its start alone", rule, len(got))
 		}
 		if !ical_test_match(cal, cal.Children[0], nil, time.Date(2026, 9, 7, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 8, 0, 0, 0, 0, time.UTC)) {
@@ -1770,14 +1870,14 @@ func TestIcalInstancesMoveByTheWallClock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := ical_test_starts(ical_instances(timed, time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC), berlin, false), berlin)
+	got := ical_test_starts(ical_instances(context.Background(), timed, time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC), berlin, false), berlin)
 	want := []string{"03-02 10:00", "03-09 10:00", "03-16 10:00", "03-31 10:00", "04-07 10:00", "04-14 10:00", "04-21 10:00", "04-28 10:00"}
 	if strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Errorf("THE POINT: timed = %v, want %v", got, want)
 	}
 	moved := time.Date(2026, 4, 7, 10, 0, 0, 0, berlin)
 	steps := ical_budget_object
-	if !ical_query_for(timed, &steps, berlin).matches(timed.Children[1], nil, moved, moved.Add(30*time.Minute)) {
+	if !ical_query_for(context.Background(), timed, &steps, berlin).matches(timed.Children[1], nil, moved, moved.Add(30*time.Minute)) {
 		t.Error("the query did not find a moved occurrence at its hour")
 	}
 
@@ -1788,7 +1888,7 @@ func TestIcalInstancesMoveByTheWallClock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got = ical_test_starts(ical_instances(allday, time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC), berlin, false), berlin)
+	got = ical_test_starts(ical_instances(context.Background(), allday, time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC), berlin, false), berlin)
 	want = []string{"2026-03-02", "2026-03-09", "2026-03-16", "2026-03-31", "2026-04-07", "2026-04-14", "2026-04-21", "2026-04-28"}
 	if strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Errorf("THE POINT: all-day = %v, want %v", got, want)
@@ -1807,10 +1907,10 @@ func TestIcalInstancesEndAWholeDayAtMidnight(t *testing.T) {
 		"no end":      "DTSTART;VALUE=DATE:20260322\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\n",
 	} {
 		cal := ical_test_component(t, "VEVENT", body)
-		if got := ical_instances(cal, monday, monday.AddDate(0, 0, 1), berlin, false); len(got) != 0 {
+		if got := ical_instances(context.Background(), cal, monday, monday.AddDate(0, 0, 1), berlin, false); len(got) != 0 {
 			t.Errorf("THE POINT: %s: the Sunday's occurrence reached the Monday: %v", name, got)
 		}
-		got := ical_instances(cal, sunday, monday, berlin, false)
+		got := ical_instances(context.Background(), cal, sunday, monday, berlin, false)
 		if len(got) != 1 || got[0].(map[string]any)["finish"] != monday.Unix() {
 			t.Errorf("%s: the Sunday = %v, want it ending at Monday's midnight", name, got)
 		}
@@ -1850,7 +1950,7 @@ func TestIcalInstancesClampTheirWindow(t *testing.T) {
 		{"a negative duration", "DTSTART:20260901T100000Z\r\nDURATION:-P30D\r\nRRULE:FREQ=DAILY\r\n"},
 	} {
 		cal := ical_test_component(t, "VEVENT", c.body)
-		if got := ical_instances(cal, time.Date(2026, 9, 10, 10, 0, 0, 0, time.UTC), time.Date(2026, 9, 10, 12, 0, 0, 0, time.UTC), time.UTC, false); len(got) != 1 {
+		if got := ical_instances(context.Background(), cal, time.Date(2026, 9, 10, 10, 0, 0, 0, time.UTC), time.Date(2026, 9, 10, 12, 0, 0, 0, time.UTC), time.UTC, false); len(got) != 1 {
 			t.Errorf("THE POINT: %s: %d occurrences in the range, want the one at its start", c.name, len(got))
 		}
 	}
@@ -1861,7 +1961,7 @@ func TestIcalInstancesClampTheirWindow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := ical_instances(cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 10, 0, 0, 0, 0, time.UTC), time.UTC, false); len(got) != 9 {
+	if got := ical_instances(context.Background(), cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 10, 0, 0, 0, 0, time.UTC), time.UTC, false); len(got) != 9 {
 		t.Errorf("THE POINT: %d occurrences before an override moving the rest to 1700, want 9", len(got))
 	}
 }
@@ -1894,7 +1994,7 @@ func TestIcalQueryGroupsAsTheListingDoes(t *testing.T) {
 		t.Fatal(err)
 	}
 	from, until := time.Date(2026, 9, 2, 8, 0, 0, 0, time.UTC), time.Date(2026, 9, 2, 10, 0, 0, 0, time.UTC)
-	if got := ical_instances(cal, from, until, time.UTC, false); len(got) != 1 || got[0].(map[string]any)["summary"] != "Daily" {
+	if got := ical_instances(context.Background(), cal, from, until, time.UTC, false); len(got) != 1 || got[0].(map[string]any)["summary"] != "Daily" {
 		t.Fatalf("the listing = %v, want the daily event", got)
 	}
 	if !ical_test_match(cal, cal.Children[0], nil, from, until) {
@@ -1926,8 +2026,8 @@ func TestIcalQueryReadsFloatingTimesInTheOwnersZone(t *testing.T) {
 		{"the night before the day in the owner's zone", day, at(10, 1), at(10, 3), false},
 	} {
 		steps := ical_budget_object
-		matched := ical_query_for(c.cal, &steps, angeles).matches(c.cal.Children[0], nil, c.from, c.until)
-		listed := len(ical_instances(c.cal, c.from, c.until, angeles, false)) == 1
+		matched := ical_query_for(context.Background(), c.cal, &steps, angeles).matches(c.cal.Children[0], nil, c.from, c.until)
+		listed := len(ical_instances(context.Background(), c.cal, c.from, c.until, angeles, false)) == 1
 		if matched != c.want || listed != c.want {
 			t.Errorf("THE POINT: %s: matched %v, listed %v, want %v", c.name, matched, listed, c.want)
 		}
@@ -2021,7 +2121,7 @@ func TestIcalSummarySpansEveryOccurrence(t *testing.T) {
 		}
 		// Every occurrence the listing finds lies within the span.
 		cal, _ := ical_decode(c.text)
-		for _, item := range ical_instances(cal, time.Time{}, time.Time{}, time.UTC, false) {
+		for _, item := range ical_instances(context.Background(), cal, time.Time{}, time.Time{}, time.UTC, false) {
 			m := item.(map[string]any)
 			if m["start"].(int64) < start || (c.finish != 0 && m["finish"].(int64) > c.finish) {
 				t.Errorf("%s: an occurrence %s to %s lies outside the span", c.name,
@@ -2071,7 +2171,7 @@ func TestIcalSummaryTakesAnEntryWithNoStart(t *testing.T) {
 		}
 		// Every occurrence the listing finds lies within the span.
 		cal, _ := ical_decode(c.text)
-		for _, item := range ical_instances(cal, time.Time{}, time.Time{}, time.UTC, false) {
+		for _, item := range ical_instances(context.Background(), cal, time.Time{}, time.Time{}, time.UTC, false) {
 			m := item.(map[string]any)
 			if m["start"].(int64) < c.start || (c.finish != 0 && m["finish"].(int64) > c.finish) {
 				t.Errorf("%s: an occurrence %v lies outside the span", c.name, m)
@@ -2119,7 +2219,7 @@ func TestIcalDurationCountsDaysByTheClock(t *testing.T) {
 	// April as its start and finish by Berlin's clock.
 	finishes := func(cal *ical.Calendar) []string {
 		var got []string
-		for _, item := range ical_instances(cal, clock(1, 0, 0), clock(1, 0, 0).AddDate(0, 1, 15), berlin, false) {
+		for _, item := range ical_instances(context.Background(), cal, clock(1, 0, 0), clock(1, 0, 0).AddDate(0, 1, 15), berlin, false) {
 			m := item.(map[string]any)
 			got = append(got, time.Unix(m["start"].(int64), 0).In(berlin).Format("01-02 15:04")+"/"+time.Unix(m["finish"].(int64), 0).In(berlin).Format("01-02 15:04"))
 		}
@@ -2127,7 +2227,7 @@ func TestIcalDurationCountsDaysByTheClock(t *testing.T) {
 	}
 	matched := func(cal *ical.Calendar, comp *ical.Component, from, until time.Time) bool {
 		steps := ical_budget_object
-		return ical_query_for(cal, &steps, berlin).matches(comp, nil, from, until)
+		return ical_query_for(context.Background(), cal, &steps, berlin).matches(comp, nil, from, until)
 	}
 
 	for _, c := range []struct {
@@ -2230,7 +2330,7 @@ func TestIcalAlarmsCountDaysByTheClock(t *testing.T) {
 	}
 	matched := func(cal *ical.Calendar, from, until time.Time) bool {
 		steps := ical_budget_object
-		return ical_query_for(cal, &steps, berlin).matches(cal.Children[0].Children[0], nil, from, until)
+		return ical_query_for(context.Background(), cal, &steps, berlin).matches(cal.Children[0].Children[0], nil, from, until)
 	}
 	show := func(t time.Time) string { return t.In(berlin).Format("01-02 15:04") }
 	timed := "DTSTART;TZID=Europe/Berlin:20260329T090000\r\nDTEND;TZID=Europe/Berlin:20260329T100000\r\n"
@@ -2257,7 +2357,7 @@ func TestIcalAlarmsCountDaysByTheClock(t *testing.T) {
 	} {
 		cal := alarmed(c.kind, c.body, c.trigger)
 		if c.kind == "VEVENT" {
-			instances := ical_instances(cal, time.Time{}, time.Time{}, berlin, true)
+			instances := ical_instances(context.Background(), cal, time.Time{}, time.Time{}, berlin, true)
 			want := fmt.Sprint([]any{map[string]any{"due": c.due.Unix(), "offset": c.offset, "related": map[bool]string{true: "end", false: "start"}[strings.Contains(c.trigger, "END")]}})
 			if len(instances) != 1 || fmt.Sprint(instances[0].(map[string]any)["alarms"]) != want {
 				t.Errorf("%s: listed %v, want alarms %s, due %s", c.name, instances, want, show(c.due))
@@ -2275,7 +2375,7 @@ func TestIcalAlarmsCountDaysByTheClock(t *testing.T) {
 	// between the second and the day before it.
 	series := alarmed("VEVENT", "DTSTART;TZID=Europe/Berlin:20261018T090000\r\nDTEND;TZID=Europe/Berlin:20261018T100000\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\n", "TRIGGER:-P1D")
 	var dues []string
-	for _, item := range ical_instances(series, time.Time{}, time.Time{}, berlin, true) {
+	for _, item := range ical_instances(context.Background(), series, time.Time{}, time.Time{}, berlin, true) {
 		for _, alarm := range item.(map[string]any)["alarms"].([]any) {
 			due, _ := alarm.(map[string]any)["due"].(int64)
 			dues = append(dues, show(time.Unix(due, 0)))
@@ -2294,7 +2394,7 @@ func TestIcalAlarmsCountDaysByTheClock(t *testing.T) {
 	}
 
 	fixed := alarmed("VEVENT", timed, "TRIGGER;VALUE=DATE-TIME:20260328T120000Z")
-	instances := ical_instances(fixed, time.Time{}, time.Time{}, berlin, true)
+	instances := ical_instances(context.Background(), fixed, time.Time{}, time.Time{}, berlin, true)
 	if want := fmt.Sprint([]any{map[string]any{"at": time.Date(2026, 3, 28, 12, 0, 0, 0, time.UTC).Unix()}}); len(instances) != 1 || fmt.Sprint(instances[0].(map[string]any)["alarms"]) != want {
 		t.Errorf("an alarm at a fixed time was listed as %v, want %s", instances, want)
 	}
@@ -2313,7 +2413,7 @@ func TestIcalDurationHoldsALengthPastTheLongest(t *testing.T) {
 	}
 	series := ical_test_component(t, "VEVENT", "DTSTART:20260101T090000Z\r\nDURATION:P200000D\r\nRRULE:FREQ=YEARLY;COUNT=2\r\n")
 	from := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
-	if got := ical_instances(series, from, from.AddDate(0, 0, 1), time.UTC, false); len(got) != 2 {
+	if got := ical_instances(context.Background(), series, from, from.AddDate(0, 0, 1), time.UTC, false); len(got) != 2 {
 		t.Errorf("THE POINT: a series lasting 200,000 days listed %d occurrences in 2100, want 2", len(got))
 	}
 }
@@ -2348,7 +2448,7 @@ func TestIcalChargesTheTimesARuleBuilds(t *testing.T) {
 	}
 	var listed []any
 	work := ical_test_count(func() {
-		listed = ical_instances(cal, time.Date(2025, 12, 31, 0, 0, 0, 0, time.UTC), time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), time.UTC, false)
+		listed = ical_instances(context.Background(), cal, time.Date(2025, 12, 31, 0, 0, 0, 0, time.UTC), time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), time.UTC, false)
 	})
 	ical_test_paid(t, "listing 200 rules of 86,400 times", work)
 	if len(listed) == 0 || len(listed) >= 200 {
@@ -2359,13 +2459,13 @@ func TestIcalChargesTheTimesARuleBuilds(t *testing.T) {
 	}}}}
 	budget := ical_budget_query
 	work = ical_test_count(func() {
-		if !dav_query_matches(query, &caldav.CalendarObject{Path: "t.ics", Data: cal}, &budget, time.UTC) {
+		if !dav_query_matches(context.Background(), query, &caldav.CalendarObject{Path: "t.ics", Data: cal}, &budget, time.UTC) {
 			t.Error("an object whose steps ran out did not match")
 		}
 	})
 	ical_test_paid(t, "querying 200 rules of 86,400 times", work)
 	steps := 1
-	q := ical_query_for(cal, &steps, time.UTC)
+	q := ical_query_for(context.Background(), cal, &steps, time.UTC)
 	if !q.matches(cal.Children[0], nil, time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)) {
 		t.Error("a test with no steps left did not match")
 	}
@@ -2394,7 +2494,7 @@ func TestIcalInstancesStopOnceTheStepsRunOut(t *testing.T) {
 	}
 	var listed []any
 	work := ical_test_count(func() {
-		listed = ical_instances(cal, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), time.UTC, false)
+		listed = ical_instances(context.Background(), cal, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), time.UTC, false)
 	})
 	if work.values != 0 {
 		t.Errorf("THE POINT: the listing read %d dates of series its steps did not reach", work.values)
@@ -2412,7 +2512,7 @@ func TestIcalChargesEachPeriodsTimes(t *testing.T) {
 	cal := ical_test_component(t, "VEVENT", "DTSTART;TZID=Europe/Berlin:00010101T000000\r\nRRULE:FREQ=HOURLY;BYMONTH=2;BYMONTHDAY=30;BYMINUTE="+ical_test_shuffled(60, 37)+";BYSECOND="+ical_test_shuffled(60, 37)+"\r\n")
 	steps := 100000
 	work := ical_test_count(func() {
-		if got := ical_listing(cal, time.Time{}, time.Time{}, time.UTC, false, &steps); len(got) != 0 {
+		if got := ical_listing(context.Background(), cal, time.Time{}, time.Time{}, time.UTC, false, &steps); len(got) != 0 {
 			t.Errorf("a rule that never matches listed %d occurrences", len(got))
 		}
 	})
@@ -2422,7 +2522,7 @@ func TestIcalChargesEachPeriodsTimes(t *testing.T) {
 	}}}}
 	budget := 100000
 	work = ical_test_count(func() {
-		if !dav_query_matches(query, &caldav.CalendarObject{Path: "h.ics", Data: cal}, &budget, time.UTC) {
+		if !dav_query_matches(context.Background(), query, &caldav.CalendarObject{Path: "h.ics", Data: cal}, &budget, time.UTC) {
 			t.Error("a walk its steps ran out on did not match")
 		}
 	})
@@ -2453,7 +2553,7 @@ func TestIcalReadsAPropertysParametersOnce(t *testing.T) {
 	}{
 		{"summary", func() bool { return ical_summary(cal)["start"] == first.Unix() }},
 		{"listing", func() bool {
-			got := ical_instances(cal, time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC), time.UTC, false)
+			got := ical_instances(context.Background(), cal, time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC), time.UTC, false)
 			return len(got) == 24 && got[0].(map[string]any)["finish"].(int64)-got[0].(map[string]any)["start"].(int64) == 3600
 		}},
 		{"query", func() bool {
@@ -2477,7 +2577,7 @@ func TestIcalReadsAPropertysParametersOnce(t *testing.T) {
 	// dates of the series, as periods, and as the dates the series sorts. A
 	// range before them all is reached by the walk at once.
 	steps := ical_budget_object
-	ical_query_for(cal, &steps, time.UTC).matches(cal.Children[0], nil, time.Date(2025, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2025, 3, 2, 0, 0, 0, 0, time.UTC))
+	ical_query_for(context.Background(), cal, &steps, time.UTC).matches(cal.Children[0], nil, time.Date(2025, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2025, 3, 2, 0, 0, 0, 0, time.UTC))
 	if spent := ical_budget_object - steps; spent < 3*5000 {
 		t.Errorf("THE POINT: a test of 5,000 periods spent %d steps, want one for each value each time it is read", spent)
 	}
@@ -2496,7 +2596,7 @@ func TestIcalQueryBoundsItsAlarms(t *testing.T) {
 	at := func(hour, minute, second int) time.Time {
 		return time.Date(2026, 9, 7, hour, minute, second, 0, time.UTC)
 	}
-	listed := ical_instances(cal, at(0, 0, 0), at(23, 0, 0), time.UTC, true)
+	listed := ical_instances(context.Background(), cal, at(0, 0, 0), at(23, 0, 0), time.UTC, true)
 	if len(listed) != 1 || len(listed[0].(map[string]any)["alarms"].([]any)) != 20 {
 		t.Fatalf("the listing = %v, want one occurrence of twenty alarms", listed)
 	}
@@ -2524,7 +2624,7 @@ func TestIcalQueryBoundsItsAlarms(t *testing.T) {
 	}}}}
 	budget := ical_budget_query
 	work := ical_test_count(func() {
-		if dav_query_matches(query, &caldav.CalendarObject{Path: "a.ics", Data: many}, &budget, time.UTC) {
+		if dav_query_matches(context.Background(), query, &caldav.CalendarObject{Path: "a.ics", Data: many}, &budget, time.UTC) {
 			t.Error("an alarm matched a day none of its triggers falls on")
 		}
 	})
@@ -2572,7 +2672,7 @@ func TestIcalInstancesHoldOverridesToTheCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if listed := ical_instances(cal, first, first.AddDate(5, 0, 0), time.UTC, false); len(listed) != ical_instances_maximum {
+	if listed := ical_instances(context.Background(), cal, first, first.AddDate(5, 0, 0), time.UTC, false); len(listed) != ical_instances_maximum {
 		t.Errorf("THE POINT: %d overrides listed, want the cap, %d", len(listed), ical_instances_maximum)
 	}
 }
@@ -2596,7 +2696,7 @@ func TestIcalUntilIsReadInTheSeriesZone(t *testing.T) {
 		t.Fatal(err)
 	}
 	counts := map[string]int{}
-	for _, value := range ical_instances(cal, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC), newyork, false) {
+	for _, value := range ical_instances(context.Background(), cal, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC), newyork, false) {
 		counts[value.(map[string]any)["uid"].(string)]++
 	}
 	for _, uid := range []string{"days", "floating", "zoned", "utc"} {
@@ -2605,7 +2705,7 @@ func TestIcalUntilIsReadInTheSeriesZone(t *testing.T) {
 		}
 	}
 	steps := ical_budget_object
-	if !ical_query_for(cal, &steps, newyork).matches(cal.Children[0], nil, time.Date(2026, 1, 26, 5, 0, 0, 0, time.UTC), time.Date(2026, 1, 27, 5, 0, 0, 0, time.UTC)) {
+	if !ical_query_for(context.Background(), cal, &steps, newyork).matches(cal.Children[0], nil, time.Date(2026, 1, 26, 5, 0, 0, 0, time.UTC), time.Date(2026, 1, 27, 5, 0, 0, 0, time.UTC)) {
 		t.Error("THE POINT: a query of the 26th does not find the all-day series' last day")
 	}
 }
@@ -2656,7 +2756,7 @@ func TestIcalStartsASeriesAtItsOwnStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	cal := ical_test_component(t, "VEVENT", "DTSTART;TZID=Europe/Berlin:20260105T090000\r\nDTEND;TZID=Europe/Berlin:20260105T100000\r\nRRULE:FREQ=WEEKLY;COUNT=3;DTSTART=20000103T090000Z\r\n")
-	listed := ical_instances(cal, time.Time{}, time.Time{}, berlin, false)
+	listed := ical_instances(context.Background(), cal, time.Time{}, time.Time{}, berlin, false)
 	if len(listed) != 3 {
 		t.Fatalf("THE POINT: %d occurrences listed, want 3 from the component's start", len(listed))
 	}
@@ -2679,7 +2779,7 @@ func TestIcalStartsASeriesAtItsOwnStart(t *testing.T) {
 func TestIcalQueryCountsAFaultAsAMatch(t *testing.T) {
 	cal := ical_test_component(t, "VEVENT", "DTSTART:20260907T090000Z\r\nDTEND:20260907T100000Z\r\n")
 	steps := ical_budget_object
-	q := ical_query_for(cal, &steps, time.UTC)
+	q := ical_query_for(context.Background(), cal, &steps, time.UTC)
 	// No input still faults the query, so one is made by hand: its record of
 	// each component's periods is gone.
 	q.periods = nil
@@ -2695,7 +2795,7 @@ func TestIcalAlarmsOfAnOccurrenceEndingBeforeItStarts(t *testing.T) {
 	alarm := "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Done\r\nTRIGGER;RELATED=END:PT0S\r\nEND:VALARM\r\n"
 	at := func(hour, minute int) time.Time { return time.Date(2026, 9, 7, hour, minute, 0, 0, time.UTC) }
 	event := ical_test_component(t, "VEVENT", "DTSTART:20260907T100000Z\r\nDTEND:20260907T090000Z\r\n"+alarm)
-	listed := ical_instances(event, at(0, 0), at(23, 0), time.UTC, true)
+	listed := ical_instances(context.Background(), event, at(0, 0), at(23, 0), time.UTC, true)
 	if len(listed) != 1 || listed[0].(map[string]any)["alarms"].([]any)[0].(map[string]any)["due"] != at(10, 0).Unix() {
 		t.Fatalf("the listing = %v, want the alarm due at the start", listed)
 	}
@@ -2726,7 +2826,7 @@ func TestIcalInstancesEndAWholeDayAtThePlacedMidnight(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got []string
-	for _, value := range ical_instances(cal, time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 4, 1, 0, 0, 0, 0, time.UTC), havana, false) {
+	for _, value := range ical_instances(context.Background(), cal, time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 4, 1, 0, 0, 0, 0, time.UTC), havana, false) {
 		instance := value.(map[string]any)
 		got = append(got, fmt.Sprintf("%s %s %s", instance["uid"], time.Unix(instance["start"].(int64), 0).UTC().Format(time.RFC3339), time.Unix(instance["finish"].(int64), 0).UTC().Format(time.RFC3339)))
 	}
@@ -2740,7 +2840,7 @@ func TestIcalInstancesEndAWholeDayAtThePlacedMidnight(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Errorf("THE POINT: occurrences\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
-	if listed := ical_instances(cal, time.Date(2024, 3, 11, 4, 0, 0, 0, time.UTC), time.Date(2024, 3, 11, 5, 0, 0, 0, time.UTC), havana, false); len(listed) != 1 {
+	if listed := ical_instances(context.Background(), cal, time.Date(2024, 3, 11, 4, 0, 0, 0, time.UTC), time.Date(2024, 3, 11, 5, 0, 0, 0, time.UTC), havana, false); len(listed) != 1 {
 		t.Errorf("THE POINT: %d occurrences in the first hour of the 11th, want the series' alone", len(listed))
 	}
 }
@@ -2841,7 +2941,7 @@ func TestIcalInstancesCountADurationsDaysFromItsReading(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got []string
-	for _, value := range ical_instances(cal, time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 4, 1, 0, 0, 0, 0, time.UTC), time.UTC, false) {
+	for _, value := range ical_instances(context.Background(), cal, time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 4, 1, 0, 0, 0, 0, time.UTC), time.UTC, false) {
 		instance := value.(map[string]any)
 		got = append(got, fmt.Sprintf("%s %s %s", instance["uid"], time.Unix(instance["start"].(int64), 0).UTC().Format(time.RFC3339), time.Unix(instance["finish"].(int64), 0).UTC().Format(time.RFC3339)))
 	}
@@ -2913,7 +3013,7 @@ func TestIcalInstancesListARuleWhoseEveryReadingIsSkipped(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got []string
-	for _, value := range ical_listing(cal, time.Date(2025, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2025, 3, 31, 0, 0, 0, 0, time.UTC), time.UTC, false, &steps) {
+	for _, value := range ical_listing(context.Background(), cal, time.Date(2025, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2025, 3, 31, 0, 0, 0, 0, time.UTC), time.UTC, false, &steps) {
 		instance := value.(map[string]any)
 		got = append(got, fmt.Sprintf("%s %s", instance["uid"], time.Unix(instance["start"].(int64), 0).UTC().Format(time.RFC3339)))
 	}
@@ -2951,7 +3051,7 @@ func TestIcalInstancesEndAWholeDayByItsOwnReading(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, value := range ical_instances(cal, time.Date(2024, 6, 8, 0, 0, 0, 0, time.UTC), time.Date(2024, 6, 30, 0, 0, 0, 0, time.UTC), london, false) {
+		for _, value := range ical_instances(context.Background(), cal, time.Date(2024, 6, 8, 0, 0, 0, 0, time.UTC), time.Date(2024, 6, 30, 0, 0, 0, 0, time.UTC), london, false) {
 			instance := value.(map[string]any)
 			if instance["allday"] != true {
 				continue
@@ -2986,7 +3086,7 @@ func TestIcalQueryCountsAnOverridesDaysFromItsOwnStart(t *testing.T) {
 		master, override := cal.Children[0], cal.Children[1]
 		for name, first := range map[string]*ical.Component{"alone": override, "after the series": master} {
 			steps := ical_budget_object
-			q := ical_query_for(cal, &steps, time.UTC)
+			q := ical_query_for(context.Background(), cal, &steps, time.UTC)
 			q.matches(first, nil, at(0, 0), at(0, 1))
 			if !q.matches(override, nil, at(6, 45), at(7, 15)) {
 				t.Errorf("THE POINT: %s, tested %s: the override, which ends at 07:30, did not match 06:45 to 07:15", dtstart, name)
@@ -3029,7 +3129,7 @@ func TestIcalInstancesCountADurationByAReadingOfItsStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, value := range ical_instances(cal, time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 4, 1, 0, 0, 0, 0, time.UTC), time.UTC, false) {
+	for _, value := range ical_instances(context.Background(), cal, time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 4, 1, 0, 0, 0, 0, time.UTC), time.UTC, false) {
 		instance := value.(map[string]any)
 		start, finish := instance["start"].(int64), instance["finish"].(int64)
 		if length := finish - start; length < 23*3600 || length > 25*3600 {
@@ -3053,7 +3153,7 @@ func TestIcalQueryEndsAWholeDayAsTheListingDoes(t *testing.T) {
 		at := func(day, hour, minute int) time.Time { return time.Date(2024, 3, day, hour, minute, 0, 0, time.UTC) }
 		match := func(cal *ical.Calendar, from, until time.Time) bool {
 			steps := ical_budget_object
-			return ical_query_for(cal, &steps, havana).matches(cal.Children[0], nil, from, until)
+			return ical_query_for(context.Background(), cal, &steps, havana).matches(cal.Children[0], nil, from, until)
 		}
 		if !match(ninth, at(10, 4, 15), at(10, 4, 45)) {
 			t.Errorf("THE POINT: %s of the 9th, which ends at 05:00, did not match 04:15 to 04:45 on the 10th", name)
@@ -3078,7 +3178,7 @@ func TestIcalAlarmsCountDaysFromTheWrittenReading(t *testing.T) {
 	if !ical_test_match(before, alarm, nil, at(9, 7, 25), at(9, 7, 35)) || ical_test_match(before, alarm, nil, at(9, 8, 25), at(9, 8, 35)) {
 		t.Error("THE POINT: an alarm a day before a skipped 02:30 was not at 02:30 the day before")
 	}
-	listed := ical_instances(before, time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 4, 1, 0, 0, 0, 0, time.UTC), time.UTC, true)
+	listed := ical_instances(context.Background(), before, time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 4, 1, 0, 0, 0, 0, time.UTC), time.UTC, true)
 	if len(listed) != 1 {
 		t.Fatal(listed)
 	}
@@ -3109,7 +3209,7 @@ func TestIcalInstancesListASeriesCutAtASecondReading(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got []string
-	for _, value := range ical_instances(cal, time.Date(2024, 10, 20, 0, 0, 0, 0, time.UTC), time.Date(2024, 11, 1, 0, 0, 0, 0, time.UTC), london, false) {
+	for _, value := range ical_instances(context.Background(), cal, time.Date(2024, 10, 20, 0, 0, 0, 0, time.UTC), time.Date(2024, 11, 1, 0, 0, 0, 0, time.UTC), london, false) {
 		instance := value.(map[string]any)
 		got = append(got, fmt.Sprintf("%s %s", time.Unix(instance["start"].(int64), 0).UTC().Format(time.RFC3339), time.Unix(instance["finish"].(int64), 0).UTC().Format(time.RFC3339)))
 	}
@@ -3136,7 +3236,7 @@ func TestIcalInstancesCountOnlyTheStartsARuleGives(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got []string
-	for _, value := range ical_instances(cal, time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 4, 1, 0, 0, 0, 0, time.UTC), time.UTC, false) {
+	for _, value := range ical_instances(context.Background(), cal, time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 4, 1, 0, 0, 0, 0, time.UTC), time.UTC, false) {
 		instance := value.(map[string]any)
 		got = append(got, fmt.Sprintf("%s %s", instance["uid"], time.Unix(instance["start"].(int64), 0).UTC().Format(time.DateOnly)))
 	}
@@ -3162,7 +3262,7 @@ func ical_test_spans(t *testing.T, text string, from, until time.Time, loc *time
 		t.Fatal(err)
 	}
 	var out []string
-	for _, value := range ical_instances(cal, from, until, loc, false) {
+	for _, value := range ical_instances(context.Background(), cal, from, until, loc, false) {
 		instance := value.(map[string]any)
 		reading, _ := instance["reading"].(string)
 		date, _ := instance["date"].(string)
@@ -3202,11 +3302,11 @@ func TestIcalQueryFindsADayItsZoneSkipsWhereTheListingDoes(t *testing.T) {
 		cal := ical_test_component(t, name, "DTSTART;VALUE=DATE:20111230\r\n")
 		at := time.Date(2011, 12, 30, 10, 0, 0, 0, time.UTC)
 		steps := ical_budget_object
-		if !ical_query_for(cal, &steps, apia).matches(cal.Children[0], nil, at, at.Add(time.Minute)) {
+		if !ical_query_for(context.Background(), cal, &steps, apia).matches(cal.Children[0], nil, at, at.Add(time.Minute)) {
 			t.Errorf("THE POINT: %s: the skipped day, listed at 10:00, did not match 10:00 to 10:01", name)
 		}
 		if name == "VEVENT" {
-			listed := ical_instances(cal, at.Add(-time.Hour), at.Add(time.Hour), apia, false)
+			listed := ical_instances(context.Background(), cal, at.Add(-time.Hour), at.Add(time.Hour), apia, false)
 			if len(listed) != 1 || listed[0].(map[string]any)["start"] != at.Unix() {
 				t.Errorf("the listing does not have the skipped day at 10:00: %v", listed)
 			}
@@ -3286,7 +3386,7 @@ func TestIcalInstancesCountAWholeDayByItsDates(t *testing.T) {
 			t.Fatal(err)
 		}
 		steps := ical_budget_object
-		if ical_query_for(cal, &steps, kwajalein).matches(cal.Children[0], nil, time.Date(1969, 10, 1, 13, 0, 0, 0, time.UTC), time.Date(1969, 10, 1, 14, 0, 0, 0, time.UTC)) {
+		if ical_query_for(context.Background(), cal, &steps, kwajalein).matches(cal.Children[0], nil, time.Date(1969, 10, 1, 13, 0, 0, 0, time.UTC), time.Date(1969, 10, 1, 14, 0, 0, 0, time.UTC)) {
 			t.Errorf("THE POINT: %q matched the day after its end", body)
 		}
 	}

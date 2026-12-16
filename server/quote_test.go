@@ -256,6 +256,94 @@ func TestQuotePicture(t *testing.T) {
 	}
 }
 
+// TestAccountPicture: mochi.account.picture fetches the avatar a person's own
+// profile names, under the person's network, and answers a raster image of at
+// most the cap; a person with no avatar, an SVG or an http avatar, and a person
+// the user's policy refuses, answer None without anything fetched or served.
+func TestAccountPicture(t *testing.T) {
+	alice, _ := create_handles_test_env(t)
+	actor := func(name string, icon string) string {
+		document := `{"id":"https://mastodon.social/users/` + name + `","type":"Person","preferredUsername":"` + name + `","name":"` + name + `","inbox":"https://mastodon.social/users/` + name + `/inbox"`
+		if icon != "" {
+			document += `,"icon":{"type":"Image","url":"` + icon + `"}`
+		}
+		return document + `}`
+	}
+	resolve_test_install(t, map[string]string{
+		"https://mastodon.social/users/alice": actor("alice", "https://files.example/alice.jpg"),
+		"https://mastodon.social/users/bob":   actor("bob", ""),
+		"https://mastodon.social/users/carol": actor("carol", "https://files.example/carol.svg"),
+		"https://mastodon.social/users/dave":  actor("dave", "http://files.example/dave.jpg"),
+		"https://mastodon.social/users/erin":  actor("erin", "https://files.example/big.png"),
+	})
+	png := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+	jpeg := []byte("\xff\xd8\xff\xe0\x00\x10JFIF\x00")
+	pictures := map[string][]byte{
+		"https://files.example/alice.jpg": jpeg,
+		"https://files.example/carol.svg": []byte(`<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`),
+		"http://files.example/dave.jpg":   jpeg,
+		"https://files.example/big.png":   append(append([]byte{}, png...), make([]byte, quote_picture_maximum)...),
+	}
+	var asked []string
+	var networks []string
+	saved := quote_picture_fetch
+	quote_picture_fetch = func(ctx context.Context, user *User, network string, address string) ([]byte, error) {
+		asked = append(asked, address)
+		networks = append(networks, network)
+		body, ok := pictures[address]
+		if !ok {
+			return nil, fmt.Errorf("no picture at %s", address)
+		}
+		return body, nil
+	}
+	t.Cleanup(func() { quote_picture_fetch = saved })
+
+	thread := create_test_thread(alice, create_external_app("app1"))
+	fn := sl.NewBuiltin("mochi.account.picture", api_account_picture)
+	picture := func(identifier string) (sl.Value, error) {
+		return api_account_picture(thread, fn, sl.Tuple{sl.String(identifier)}, nil)
+	}
+	field := func(value sl.Value, key string) sl.Value {
+		dict, ok := value.(*sl.Dict)
+		if !ok {
+			return nil
+		}
+		v, _, _ := dict.Get(sl.String(key))
+		return v
+	}
+
+	value, err := picture("https://mastodon.social/users/alice")
+	if err != nil || field(value, "type") != sl.String("image/jpeg") || field(value, "body") != sl.Bytes(jpeg) {
+		t.Errorf("avatar = %v, %v", value, err)
+	}
+	if len(asked) != 1 || asked[0] != "https://files.example/alice.jpg" || networks[0] != "fediverse" {
+		t.Errorf("asked %v on %v, want the person's own avatar on the fediverse", asked, networks)
+	}
+
+	// A person with no avatar asks for nothing, and an http avatar is not fetched.
+	for _, person := range []string{"https://mastodon.social/users/bob", "https://mastodon.social/users/dave"} {
+		if value, err := picture(person); err != nil || value != sl.None || len(asked) != 1 {
+			t.Errorf("%s = %v, %v, asked %v", person, value, err, asked)
+		}
+	}
+	// What the profile names is served only when it is a raster image within the cap.
+	for _, person := range []string{"https://mastodon.social/users/carol", "https://mastodon.social/users/erin"} {
+		if value, err := picture(person); err != nil || value != sl.None {
+			t.Errorf("%s = type %v, %v, want None", person, field(value, "type"), err)
+		}
+	}
+	// A person the user's policy refuses is not looked up, nor their avatar fetched.
+	before := len(asked)
+	block_add(db_user(alice, "user"), "mastodon.social")
+	if value, err := picture("https://mastodon.social/users/alice"); err != nil || value != sl.None || len(asked) != before {
+		t.Errorf("a blocked person's avatar = %v, %v, asked %v", value, err, asked[before:])
+	}
+	block_remove(db_user(alice, "user"), "mastodon.social")
+	if _, err := api_account_picture(thread, fn, sl.Tuple{}, nil); err == nil {
+		t.Error("a call naming no person was accepted")
+	}
+}
+
 // TestQuotePictureType: the raster types a browser shows are named by their
 // bytes, an ISO media file by its brand, and anything else is refused.
 func TestQuotePictureType(t *testing.T) {

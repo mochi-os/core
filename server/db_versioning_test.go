@@ -1041,6 +1041,12 @@ func TestVersionedStepsKeepTheirSchema(t *testing.T) {
 	db_upgrade_62()
 	check("db_upgrade_62.networks", versioning_schema(db_open("db/networks.db")))
 	check("db_upgrade_62.directory", versioning_schema(directory))
+	db_upgrade_63()
+	check("db_upgrade_63.sessions", versioning_schema(sessions))
+	db_upgrade_65()
+	check("db_upgrade_65.networks", versioning_schema(db_open("db/networks.db")))
+	db_upgrade_66()
+	check("db_upgrade_66.schedule", versioning_schema(jobs))
 
 	for name, steps := range map[string][]func(*DB) error{
 		"user":          db_user_steps["user"],
@@ -1535,6 +1541,92 @@ func TestSchema62KeepsMentionAddressesAndIndexesWithdrawals(t *testing.T) {
 	db_create("networks", "directory")
 	if !versioning_column(db_open("db/networks.db"), "webmentions", "address") || !versioning_has(db_open("db/directory.db"), "tombstones_peer") || !versioning_column(db_open("db/directory.db"), "tombstones", "listed") || !versioning_has(db_open("db/directory.db"), "tombstones_unlisted") {
 		t.Error("THE POINT: a new install's mentions have no address, or its withdrawals no index by peer, no listed or no index of the unlisted")
+	}
+}
+
+// TestSchema65IndexesOriginsAndKeysInvitationsBySender: schema 65 indexes
+// networks.db's Matrix queue by origin and keys its invitations by sender as
+// well as room and user, the invitations held before kept, once however
+// often it runs; a networks.db with neither is given neither, and a new
+// install has both.
+func TestSchema65IndexesOriginsAndKeysInvitationsBySender(t *testing.T) {
+	test_bare_directory(t)
+	networks := db_open("db/networks.db")
+	networks.exec("create table outbox (id integer primary key autoincrement, destination text not null, origin text not null default '', kind text not null, body text not null, created integer not null)")
+	networks.exec("create table invites (room text not null, user text not null, version text not null, sender text not null, body text not null, state text not null, created integer not null, primary key (room, user))")
+	networks.exec("insert into invites (room, user, version, sender, body, state, created) values ('!r:a.example', '@u:here.example', '10', '@s:a.example', '{}', '[]', 1)")
+	keyed := func(db *DB) bool {
+		found, _ := db.exists("select 1 from pragma_table_info('invites') where name='sender' and pk>0")
+		return found
+	}
+	for range 2 {
+		db_upgrade_65()
+		if !versioning_has(networks, "outbox_origin") {
+			t.Fatal("THE POINT: the queue is not indexed by origin")
+		}
+		if !keyed(networks) {
+			t.Fatal("THE POINT: the invitations are not keyed by sender")
+		}
+	}
+	if row, _ := networks.row("select version, sender, body, state, created from invites where room='!r:a.example' and user='@u:here.example'"); row_string(row, "sender") != "@s:a.example" || row_string(row, "version") != "10" || row_int(row, "created") != 1 {
+		t.Errorf("THE POINT: an invitation held before is %v, want it kept", row)
+	}
+	networks.exec("insert into invites (room, user, version, sender, body, state, created) values ('!r:a.example', '@u:here.example', '10', '@t:b.example', '{}', '[]', 2)")
+	if n := networks.integer("select count(*) from invites where room='!r:a.example' and user='@u:here.example'"); n != 2 {
+		t.Errorf("THE POINT: %d invitations to one room from two senders, want 2", n)
+	}
+	test_bare_directory(t)
+	db_upgrade_65()
+	if versioning_has(db_open("db/networks.db"), "outbox") || versioning_has(db_open("db/networks.db"), "invites") {
+		t.Error("a networks.db with no queue and no invitations was given them")
+	}
+	test_bare_directory(t)
+	db_create("networks")
+	if !versioning_has(db_open("db/networks.db"), "outbox_origin") || !keyed(db_open("db/networks.db")) {
+		t.Error("THE POINT: a new install's queue is not indexed by origin, or its invitations not keyed by sender")
+	}
+}
+
+// TestSchema66HoldsClaimsApartFromTheDue: schema 66 gives schedule.db's jobs
+// the moment a claim holds each until, the jobs held before kept with their
+// due and none, and indexes the jobs by when they are ready, which the next
+// job is read by; once however often it runs. A schedule.db with no jobs is
+// given none, and a new install has both.
+func TestSchema66HoldsClaimsApartFromTheDue(t *testing.T) {
+	test_bare_directory(t)
+	jobs := schedule_ids_old()
+	db_upgrade_45()
+	db_upgrade_49()
+	jobs.exec("insert into schedule (id, user, app, due, event, data, interval, created) values (7, 'u', 'calendars', 100, 'schedule_reminder', '{}', 0, 1)")
+	for range 2 {
+		db_upgrade_66()
+		if !versioning_column(jobs, "schedule", "claimed") || !versioning_has(jobs, "schedule_ready") {
+			t.Fatal("THE POINT: the jobs have no claim of their own, or are not indexed by when they are ready")
+		}
+	}
+	if row, _ := jobs.row("select due, claimed from schedule where id=7"); row_int(row, "due") != 100 || row_int(row, "claimed") != 0 {
+		t.Errorf("THE POINT: a job held before is %v, want due 100 and no claim", row)
+	}
+	rows, err := jobs.rows("explain query plan select * from schedule where started=0 order by " + schedule_ready + " limit 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := ""
+	for _, row := range rows {
+		plan += row_string(row, "detail") + "\n"
+	}
+	if !strings.Contains(plan, "schedule_ready") || strings.Contains(plan, "TEMP B-TREE") {
+		t.Errorf("THE POINT: the next job is read by %q, not the index of when jobs are ready", plan)
+	}
+	test_bare_directory(t)
+	db_upgrade_66()
+	if versioning_has(db_open("db/schedule.db"), "schedule") {
+		t.Error("a schedule.db with no jobs was given them")
+	}
+	test_bare_directory(t)
+	db_create("schedule")
+	if !versioning_column(db_open("db/schedule.db"), "schedule", "claimed") || !versioning_has(db_open("db/schedule.db"), "schedule_ready") {
+		t.Error("THE POINT: a new install's jobs have no claim of their own, or no index of when they are ready")
 	}
 }
 

@@ -151,6 +151,45 @@ func TestBroadcastSendRefusesAnOverlongKey(t *testing.T) {
 	}
 }
 
+// TestBroadcastSubscriberRefusesAnOverlongKey is #613.1: the subscriber
+// builtins stored whatever key and subscriber an app named, where every other
+// write under a key is held to broadcast_key_maximum. add also takes an entity
+// alone; remove takes any subscriber, so a record stored before still revokes.
+func TestBroadcastSubscriberRefusesAnOverlongKey(t *testing.T) {
+	setup_replication_test(t)
+	thread, feed, _ := broadcast_limit_setup(t)
+	member := withdraw_test_entity(t)
+	long := strings.Repeat("k", broadcast_key_maximum+1)
+	add := sl.NewBuiltin("mochi.broadcast.subscriber.add", api_broadcast_subscriber_add)
+	remove := sl.NewBuiltin("mochi.broadcast.subscriber.remove", api_broadcast_subscriber_remove)
+	user, _ := thread.Local("user").(*User)
+	app, _ := thread.Local("app").(*App)
+	rows := func(key string) int {
+		db := db_app_system(user, app)
+		defer db.close()
+		return db.integer("select count(*) from subscribed where key=?", key)
+	}
+
+	if _, err := api_broadcast_subscriber_add(thread, add, sl.Tuple{sl.String(feed), sl.String(member)}, nil); err != nil || rows(feed) == 0 {
+		t.Fatalf("CONTROL: a subscriber was not added: %v", err)
+	}
+	if _, err := api_broadcast_subscriber_add(thread, add, sl.Tuple{sl.String(long), sl.String(member)}, nil); err == nil {
+		t.Error("THE POINT: subscriber.add took an over-long key")
+	}
+	if n := rows(long); n != 0 {
+		t.Errorf("subscriber.add stored %d row(s) under an over-long key", n)
+	}
+	if _, err := api_broadcast_subscriber_add(thread, add, sl.Tuple{sl.String(feed), sl.String("not an entity")}, nil); err == nil {
+		t.Error("subscriber.add took a subscriber that is not an entity")
+	}
+	if _, err := api_broadcast_subscriber_remove(thread, remove, sl.Tuple{sl.String(long), sl.String(member)}, nil); err == nil {
+		t.Error("subscriber.remove took an over-long key")
+	}
+	if removed, err := api_broadcast_subscriber_remove(thread, remove, sl.Tuple{sl.String(feed), sl.String(member)}, nil); err != nil || removed != sl.True {
+		t.Errorf("subscriber.remove did not revoke the subscriber: %v %v", removed, err)
+	}
+}
+
 // broadcast_limit_await blocks until each recipient has its queued row.
 func broadcast_limit_await(t *testing.T, recipients []string) {
 	t.Helper()

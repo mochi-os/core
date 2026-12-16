@@ -176,22 +176,33 @@ func cache_request(t *sl.Thread) bool {
 // request does: an event for no one has no account either, and its sender's
 // bytes are not for visitors to read.
 func cache_base(t *sl.Thread) (string, error) {
-	holder := cache_anonymous
-	user, err := principal_storage(t)
-	if user != nil && err == nil {
-		holder = user.UID
-	} else if !cache_request(t) || !errors.Is(err, storage_absent) {
-		return "", fmt.Errorf("no user")
-	}
-	app, ok := t.Local("app").(*App)
-	if !ok || app == nil {
-		return "", fmt.Errorf("no app")
+	holder, app, err := cache_holder(t)
+	if err != nil {
+		return "", err
 	}
 	base := filepath.Join(cache_dir, "apps", holder, app.id)
 	if err := storage_make(base, 0755); err != nil {
 		return "", fmt.Errorf("unable to create cache directory: %v", err)
 	}
 	return base, nil
+}
+
+// cache_holder answers whose part of the calling app's namespace a call uses,
+// with the app: the storage account's uid, or cache_anonymous for a web
+// request with none (cache_base). mochi.lock scopes its claims the same way.
+func cache_holder(t *sl.Thread) (string, *App, error) {
+	holder := cache_anonymous
+	user, err := principal_storage(t)
+	if user != nil && err == nil {
+		holder = user.UID
+	} else if !cache_request(t) || !errors.Is(err, storage_absent) {
+		return "", nil, fmt.Errorf("no user")
+	}
+	app, ok := t.Local("app").(*App)
+	if !ok || app == nil {
+		return "", nil, fmt.Errorf("no app")
+	}
+	return holder, app, nil
 }
 
 // cache_file joins a validated entry name onto the app's cache base. The
@@ -618,7 +629,11 @@ func cache_append_file(path string, reader io.Reader, offset int64, limit int64,
 	if started != nil {
 		started()
 	}
+	// An append is a use of its entry, as a read is: the age sweep goes by
+	// the last use (cache_cleanup), and a write moves no access time.
+	cache_used(path)
 	written, copy_error := io.Copy(f, io.LimitReader(reader, limit))
+	cache_used(path)
 	delta += written
 	total := offset + written
 	// The limit is one byte past the bytes that finish the entry, so an
@@ -663,6 +678,7 @@ func cache_append_file(path string, reader io.Reader, offset int64, limit int64,
 		if err != nil {
 			return unfinished(err)
 		}
+		cache_used(destination)
 		charged = destination
 	case written >= limit:
 		if os.Remove(path) == nil {

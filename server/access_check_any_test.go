@@ -42,11 +42,33 @@ func access_test_grant(t *testing.T, db *DB, subject string, resource string, op
 	db.access_upsert(subject, resource, operation, grant, "test")
 }
 
+// access_test_check is access_check for a test whose rules can be read: an
+// error fails the test, so a "no" it answers is the rules' own.
+func access_test_check(t *testing.T, db *DB, owner *User, user string, resource string, operation string) bool {
+	t.Helper()
+	allowed, err := db.access_check(owner, user, "user", resource, operation)
+	if err != nil {
+		t.Fatalf("access_check(%s, %s, %s): %v", user, resource, operation, err)
+	}
+	return allowed
+}
+
+// access_test_any is access_check_any as access_test_check is access_check.
+func access_test_any(t *testing.T, db *DB, owner *User, user string, resource string, operations []string) bool {
+	t.Helper()
+	allowed, err := db.access_check_any(owner, user, "user", resource, operations)
+	if err != nil {
+		t.Fatalf("access_check_any(%s, %s, %v): %v", user, resource, operations, err)
+	}
+	return allowed
+}
+
 // ladder reproduces what an app used to do: one access_check per operation,
 // stopping at the first true.
-func ladder(db *DB, user string, resource string, operations []string) bool {
+func ladder(t *testing.T, db *DB, user string, resource string, operations []string) bool {
+	t.Helper()
 	for _, operation := range operations {
-		if db.access_check(nil, user, "user", resource, operation) {
+		if access_test_check(t, db, nil, user, resource, operation) {
 			return true
 		}
 	}
@@ -105,8 +127,8 @@ func TestAccessCheckAnyMatchesTheLadder(t *testing.T) {
 				access_test_grant(t, db, r[0].(string), r[1].(string), r[2].(string), r[3].(int))
 			}
 
-			batch := db.access_check_any(nil, c.user, "user", "project/p", access_levels)
-			stepwise := ladder(db, c.user, "project/p", access_levels)
+			batch := access_test_any(t, db, nil, c.user, "project/p", access_levels)
+			stepwise := ladder(t, db, c.user, "project/p", access_levels)
 
 			if batch != stepwise {
 				t.Errorf("batch=%v but the per-operation ladder=%v — the two forms must agree", batch, stepwise)
@@ -166,10 +188,10 @@ func TestAccessDecideTriesEachSubjectsWildcardBeforeTheNextSubject(t *testing.T)
 				access_test_grant(t, db, r[0].(string), r[1].(string), r[2].(string), r[3].(int))
 			}
 
-			if got := db.access_check(owner, c.user, "user", "repository/r", c.operation); got != c.allow {
+			if got := access_test_check(t, db, owner, c.user, "repository/r", c.operation); got != c.allow {
 				t.Errorf("access_check(%s, %s) = %v, want %v", c.user, c.operation, got, c.allow)
 			}
-			if got := db.access_check_any(owner, c.user, "user", "repository/r", []string{c.operation}); got != c.allow {
+			if got := access_test_any(t, db, owner, c.user, "repository/r", []string{c.operation}); got != c.allow {
 				t.Errorf("access_check_any(%s, [%s]) = %v, want %v", c.user, c.operation, got, c.allow)
 			}
 		})
@@ -182,11 +204,11 @@ func TestAccessCheckAnyStopsAtTheFirstMatch(t *testing.T) {
 	// to reach it rather than giving up at "view".
 	access_test_grant(t, db, "u1", "project/p", "design", 1)
 
-	if !db.access_check_any(nil, "u1", "user", "project/p", access_levels) {
+	if !access_test_any(t, db, nil, "u1", "project/p", access_levels) {
 		t.Error("a design grant must satisfy a question that lists design")
 	}
 	// ...and a question that does not list it must not be satisfied.
-	if db.access_check_any(nil, "u1", "user", "project/p", []string{"view", "comment"}) {
+	if access_test_any(t, db, nil, "u1", "project/p", []string{"view", "comment"}) {
 		t.Error("a design grant must not satisfy a question limited to view and comment")
 	}
 }
@@ -197,10 +219,10 @@ func TestAccessCheckDelegatesToAny(t *testing.T) {
 
 	// access_check is now a one-element access_check_any; the single-operation
 	// behaviour every existing caller relies on must be unchanged.
-	if !db.access_check(nil, "u1", "user", "project/p", "view") {
+	if !access_test_check(t, db, nil, "u1", "project/p", "view") {
 		t.Error("a view grant must satisfy a view check")
 	}
-	if db.access_check(nil, "u1", "user", "project/p", "design") {
+	if access_test_check(t, db, nil, "u1", "project/p", "design") {
 		t.Error("a view grant must not satisfy a design check")
 	}
 }
@@ -420,7 +442,7 @@ func TestAccessGroupsDecideTogether(t *testing.T) {
 			for _, r := range c.rows {
 				access_test_grant(t, db, r[0].(string), r[1].(string), r[2].(string), r[3].(int))
 			}
-			if got := db.access_check(owner, "u1", "user", "project/p", c.operation); got != c.allow {
+			if got := access_test_check(t, db, owner, "u1", "project/p", c.operation); got != c.allow {
 				t.Errorf("THE POINT: access_check(u1, %s) = %v, want %v", c.operation, got, c.allow)
 			}
 		})
@@ -428,8 +450,9 @@ func TestAccessGroupsDecideTogether(t *testing.T) {
 }
 
 // TestAccessRefusesOnAFailedGroupWalk: a veto or a cap may be on a group the
-// walk of the user's groups did not reach, so a walk that fails refuses rather
-// than deciding on part of them.
+// walk of the user's groups did not reach, so a walk that fails neither grants
+// nor answers "no": it answers an error, which the builtins raise, so a gate
+// refuses by aborting and a caller acting on a "no" acts on nothing.
 func TestAccessRefusesOnAFailedGroupWalk(t *testing.T) {
 	db := access_test_database(t)
 	owner := &User{UID: "u-access"}
@@ -439,13 +462,165 @@ func TestAccessRefusesOnAFailedGroupWalk(t *testing.T) {
 	}
 	defer members.close()
 	access_test_grant(t, db, "+", "project/p", "view", 1)
-	if !db.access_check(owner, "u1", "user", "project/p", "view") {
+	if !access_test_check(t, db, owner, "u1", "project/p", "view") {
 		t.Fatal("CONTROL: the authenticated allow did not grant while the walk could run")
 	}
 	// The owner's user.db stops answering.
 	members.internal.Close()
-	if db.access_check(owner, "u1", "user", "project/p", "view") {
+	allowed, err := db.access_check(owner, "u1", "user", "project/p", "view")
+	if allowed {
 		t.Error("THE POINT: a check whose group walk failed granted on the groups it did not see")
+	}
+	if err == nil {
+		t.Error("THE POINT: a check whose group walk failed answered \"no\" as if the rules had said it")
+	}
+	if _, err := db.access_check_any(owner, "u1", "user", "project/p", []string{"view", "comment"}); err == nil {
+		t.Error("THE POINT: check.any whose group walk failed answered \"no\" as if the rules had said it")
+	}
+	if _, _, err := db.access_decision(owner, "u1", "user", "project/p", "view"); err == nil {
+		t.Error("THE POINT: a decision whose group walk failed answered as if the rules had said it")
+	}
+}
+
+// TestAccessVetoUnreadIsUnknown: a group's "No access" that cannot be read may
+// be a veto, so the check answers an error, not a deny it did not read.
+func TestAccessVetoUnreadIsUnknown(t *testing.T) {
+	db := access_test_database(t)
+	owner := &User{UID: "u-access"}
+	members := db_user(owner, "user")
+	if members == nil {
+		t.Fatal("db_user returned nil")
+	}
+	defer members.close()
+	members.exec("insert into group_members (parent, member, type, created) values ('team', 'u1', 'user', 0)")
+	db.exec("alter table access rename to rules")
+	// The veto's query fails as each row is evaluated (a malformed JSON
+	// value), as a busy or damaged file would fail the read; the user's own
+	// rows read.
+	db.exec("create view access as select subject, resource, operation, case when operation='*' and subject like '@%' then json('{') else grant end as grant, granter, created from rules")
+	db.exec("insert into rules (subject, resource, operation, grant, granter, created) values ('@team', 'project/p', '*', 0, 'test', 0), ('+', 'project/p', 'view', 1, 'test', 0)")
+	allowed, err := db.access_check(owner, "u1", "user", "project/p", "view")
+	if allowed {
+		t.Error("THE POINT: a member whose group's veto could not be read was let in by the \"+\" allow")
+	}
+	if err == nil {
+		t.Error("THE POINT: a veto that could not be read was answered as a deny the rules gave")
+	}
+}
+
+// TestAccessCheckAnyGrantsBesideAnUnreadOperation: an operation the rules
+// grant answers true even where another operation's rules could not be read,
+// and only an answer with no grant carries the error.
+func TestAccessCheckAnyGrantsBesideAnUnreadOperation(t *testing.T) {
+	db := access_test_database(t)
+	db.exec("alter table access rename to rules")
+	db.exec("create view access as select subject, resource, operation, case when operation='view' then json('{') else grant end as grant, granter, created from rules")
+	db.exec("insert into rules (subject, resource, operation, grant, granter, created) values ('u1', 'project/p', 'view', 0, 'test', 0), ('u1', 'project/p', 'write', 1, 'test', 0)")
+	allowed, err := db.access_check_any(nil, "u1", "user", "project/p", []string{"view", "write"})
+	if !allowed || err != nil {
+		t.Errorf("THE POINT: a write the rules grant answered %v, %v beside a view that could not be read", allowed, err)
+	}
+	allowed, err = db.access_check_any(nil, "u1", "user", "project/p", []string{"view", "comment"})
+	if allowed || err == nil {
+		t.Errorf("an answer with no grant and an unread view answered %v, %v; want false and an error", allowed, err)
+	}
+}
+
+// TestAccessDecision: mochi.access.decide's answer. A rule on any subject core
+// walks decides, the role tiers and a parent resource's rules included, and
+// where none does the answer is undecided, not a deny.
+func TestAccessDecision(t *testing.T) {
+	cases := []struct {
+		name      string
+		rows      [][4]any // subject, resource, operation, grant
+		role      string
+		operation string
+		decided   bool
+		granted   bool
+	}{
+		{"no rule decides", nil, "user", "comment", false, false},
+		{"another operation's rule does not decide", [][4]any{{"+", "feed/f", "view", 1}}, "user", "comment", false, false},
+		{"the user's own deny", [][4]any{{"u1", "feed/f", "comment", 0}}, "user", "comment", true, false},
+		{"the user's wildcard allow", [][4]any{{"u1", "feed/f", "*", 1}}, "user", "comment", true, true},
+		{"a group's deny", [][4]any{{"@team", "feed/f", "comment", 0}}, "user", "comment", true, false},
+		{"a group's veto", [][4]any{{"@team", "feed/f", "*", 0}}, "user", "comment", true, false},
+		{"a #user deny decides for a user of this server", [][4]any{{"#user", "feed/f", "comment", 0}}, "user", "comment", true, false},
+		{"a #user deny does not decide for a stranger", [][4]any{{"#user", "feed/f", "comment", 0}}, "", "comment", false, false},
+		{"an #administrator deny decides for an administrator", [][4]any{{"#administrator", "feed/f", "comment", 0}}, "administrator", "comment", true, false},
+		{"an #administrator deny does not decide for a user", [][4]any{{"#administrator", "feed/f", "comment", 0}}, "user", "comment", false, false},
+		{"a parent resource's rule decides", [][4]any{{"+", "feed", "comment", 0}}, "user", "comment", true, false},
+		{"the child's rule decides before the parent's", [][4]any{{"+", "feed", "comment", 0}, {"*", "feed/f", "comment", 1}}, "user", "comment", true, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			db := access_test_database(t)
+			owner := &User{UID: "u-access"}
+			members := db_user(owner, "user")
+			if members == nil {
+				t.Fatal("db_user returned nil")
+			}
+			defer members.close()
+			members.exec("insert into group_members (parent, member, type, created) values ('team', 'u1', 'user', 0)")
+			for _, r := range c.rows {
+				access_test_grant(t, db, r[0].(string), r[1].(string), r[2].(string), r[3].(int))
+			}
+			decided, granted, err := db.access_decision(owner, "u1", c.role, "feed/f", c.operation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if decided != c.decided || granted != c.granted {
+				t.Errorf("THE POINT: decided %v granted %v, want %v %v", decided, granted, c.decided, c.granted)
+			}
+		})
+	}
+}
+
+// TestAccessDecideBuiltin: mochi.access.decide answers True, False or None to
+// Starlark, and raises where the rules could not be read.
+func TestAccessDecideBuiltin(t *testing.T) {
+	test_data_directory(t)
+	owner := &User{UID: "u-access"}
+	app := create_internal_app("myapp")
+	app.internal = &AppVersion{app: app}
+	thread := &sl.Thread{Name: "test"}
+	thread.SetLocal("owner", owner)
+	thread.SetLocal("app", app)
+
+	db := db_app_system(owner, app)
+	if db == nil {
+		t.Fatal("db_app_system returned nil")
+	}
+	defer db.close()
+	db.access_upsert("u1", "feed/f", "comment", 0, "test")
+	db.access_upsert("u2", "feed/f", "comment", 1, "test")
+
+	builtin := sl.NewBuiltin("mochi.access.decide", api_access_decide)
+	decide := func(user string) (sl.Value, error) {
+		return api_access_decide(thread, builtin, sl.Tuple{sl.String(user), sl.String("feed/f"), sl.String("comment")}, nil)
+	}
+	for user, want := range map[string]sl.Value{"u1": sl.False, "u2": sl.True, "u3": sl.None} {
+		got, err := decide(user)
+		if err != nil || got != want {
+			t.Errorf("decide(%s) = %v, %v; want %v", user, got, err, want)
+		}
+	}
+	if _, err := api_access_decide(thread, builtin, sl.Tuple{sl.String("@team"), sl.String("feed/f"), sl.String("comment")}, nil); err == nil {
+		t.Error("a special subject was taken as a user")
+	}
+
+	// The rules stop being readable: the builtins raise rather than answer.
+	db.exec("alter table access rename to rules")
+	db.exec("create view access as select subject, resource, operation, json('{') as grant, granter, created from rules")
+	if _, err := decide("u1"); err == nil {
+		t.Error("THE POINT: decide answered where the rules could not be read")
+	}
+	check := sl.NewBuiltin("mochi.access.check", api_access_check)
+	if _, err := api_access_check(thread, check, sl.Tuple{sl.String("u1"), sl.String("feed/f"), sl.String("comment")}, nil); err == nil {
+		t.Error("THE POINT: check answered where the rules could not be read")
+	}
+	batch := sl.NewBuiltin("mochi.access.check.any", api_access_check_any)
+	if _, err := api_access_check_any(thread, batch, sl.Tuple{sl.String("u1"), sl.String("feed/f"), sl.NewList([]sl.Value{sl.String("comment")})}, nil); err == nil {
+		t.Error("THE POINT: check.any answered where the rules could not be read")
 	}
 }
 
@@ -475,10 +650,10 @@ func TestAccessReplaceIsTheSubjectsWholeRuleSet(t *testing.T) {
 	if len(held) != 2 || held["view"] != 1 || held["write"] != 0 {
 		t.Errorf("THE POINT: u1 holds %v on project/p, want exactly view allowed and write denied", held)
 	}
-	if !db.access_check(nil, "u1", "user", "project/q", "view") {
+	if !access_test_check(t, db, nil, "u1", "project/q", "view") {
 		t.Error("the subject's rule on another resource went")
 	}
-	if !db.access_check(nil, "u2", "user", "project/p", "view") {
+	if !access_test_check(t, db, nil, "u2", "project/p", "view") {
 		t.Error("another subject's rule on the resource went")
 	}
 }
@@ -521,10 +696,32 @@ func TestAccessReplaceWaitsForAnotherWrite(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("the replace did not finish")
 	}
-	if db.access_check(nil, "u1", "user", "project/p", "view") || !db.access_check(nil, "u1", "user", "project/p", "write") {
+	if access_test_check(t, db, nil, "u1", "project/p", "view") || !access_test_check(t, db, nil, "u1", "project/p", "write") {
 		t.Error("u1's rules on project/p are not the replacement's")
 	}
-	if !db.access_check(nil, "u2", "user", "project/p", "view") {
+	if !access_test_check(t, db, nil, "u2", "project/p", "view") {
 		t.Error("the other write's rule went")
+	}
+}
+
+// A rule that cannot be read may be a deny: the user's deny that fails to
+// load refuses, and never falls through to a later tier's allow.
+func TestAccessRefusesARuleItCannotRead(t *testing.T) {
+	db := access_test_database(t)
+	db.exec("alter table access rename to rules")
+	// Reading bob's rows fails as each is evaluated (a malformed JSON value),
+	// as a busy or damaged file would fail the read.
+	db.exec("create view access as select subject, resource, operation, case when subject='bob' then json('{') else grant end as grant, granter, created from rules")
+	db.exec("insert into rules (subject, resource, operation, grant, granter, created) values ('bob', 'feed/f', 'view', 0, 'test', 0), ('*', 'feed/f', 'view', 1, 'test', 0)")
+	if !access_test_check(t, db, nil, "carol", "feed/f", "view") {
+		t.Fatal("CONTROL: the \"*\" allow did not let in a user with no rule of their own")
+	}
+	allowed, err := db.access_check(nil, "bob", "user", "feed/f", "view")
+	if allowed {
+		t.Error("THE POINT: a user whose deny could not be read was let in by the \"*\" allow")
+	}
+	// Nor is the refusal the rules' own "no" (#228): the deny was not read.
+	if err == nil {
+		t.Error("THE POINT: a deny that could not be read was answered as the rules' \"no\"")
 	}
 }

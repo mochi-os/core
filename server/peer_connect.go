@@ -228,8 +228,8 @@ func peer_connect_retry(id string) {
 // the evidence that protects it from cap eviction and early pruning, and that
 // takes the peer out of the strangers admission displaces. Only a connection
 // this host dialled is that evidence for an address: the far end of one the
-// peer opened says nothing of where it listens. A peer that dialled in is
-// proven by the hello it completes (peer_hello), not by its connection.
+// peer opened says nothing of where it listens. A peer that only dialled in
+// stays a stranger (peer_hello).
 func peer_refresh_connected_address(id string) {
 	pid, err := p2p_peer.Decode(id)
 	if err != nil || net_me == nil {
@@ -554,13 +554,24 @@ func peer_publish_event(e *Event) {
 	}
 }
 
-// peer_source is the host that introduced a peer an announcement or record
-// names: the neighbour that relayed it, or subject when the event carries none.
+// peer_source is what introduced a peer an announcement or record names: the
+// network of the connection of the neighbour that relayed it, or of the subject
+// itself when the event names no neighbour (peer_network), so the identities
+// one host mints, whether announcing themselves or relaying each other, share
+// one source. A relaying neighbour this host holds no readable connection to is
+// its own source; a subject with none shares peer_source_self.
 func peer_source(e *Event, subject string) string {
-	if e.peer != "" {
-		return e.peer
+	relayer := e.peer
+	if relayer == "" {
+		relayer = subject
 	}
-	return subject
+	if network := peer_network(relayer); network != "" {
+		return network
+	}
+	if relayer == subject {
+		return peer_source_self
+	}
+	return relayer
 }
 
 // peer_apply_addresses merges the addresses source gave for a peer through the
@@ -639,6 +650,10 @@ func peer_record_event(e *Event) {
 	}
 	if newer {
 		peer_record_store(id, sequence, data)
+	} else if e.origin == id {
+		// The subject relaying its own record held: as fresh as its own
+		// announcement (peer_record_apply). Another's relay refreshes nothing.
+		peer_record_refresh(id, sequence, data)
 	}
 }
 

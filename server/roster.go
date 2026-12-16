@@ -350,11 +350,13 @@ func xmpp_subscription_out(a *xmpp_account, kind string, contact jid.JID) {
 	xmpp_people(a, address, "")
 }
 
-// The most subscription requests an account keeps waiting for the user, how
-// long one waits before it goes, how many one sender may ask of the accounts
-// here in a minute, and, behind that, how many all of one domain may.
+// The most subscription requests an account keeps waiting for the user, the
+// most of them the people of one domain may hold, how long one waits before
+// it goes, how many one sender may ask of the accounts here in a minute, and,
+// behind that, how many all of one domain may.
 var (
 	xmpp_pending_maximum           = 100
+	xmpp_pending_share             = 5
 	xmpp_pending_age               = int64(30 * 86400)
 	rate_limit_subscription_sender = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 10, window: 60}
 	rate_limit_subscription_domain = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 60, window: 60}
@@ -362,19 +364,59 @@ var (
 
 // xmpp_request_taken reports whether a subscription request from someone the
 // account has nothing with is kept for the user: not past what the sender
-// may ask in a minute, nor all of the sender's domain, nor past the requests
-// the account keeps.
+// may ask in a minute, nor all of the sender's domain, nor past the share of
+// the account's waiting requests the sender's domain may hold, nor past the
+// requests the account keeps. One domain so cannot fill the account's
+// requests and keep everyone else's out: where they are full, a sender of a
+// domain holding none is taken, the oldest request of a stranger of a domain
+// holding more than one giving way.
 func xmpp_request_taken(a *xmpp_account, contact jid.JID) bool {
 	domain := strings.ToLower(contact.Domainpart())
 	if !rate_limit_subscription_sender.allow(strings.ToLower(contact.Bare().String())) || !rate_limit_subscription_domain.allow(domain) {
 		debug("XMPP subscription request from %s to %s refused: %s asks too often", contact, a.address, contact)
 		return false
 	}
-	row, _ := db_user_brief(a.user, "networks").row("select count(*) as count from roster where account=? and pending=1", a.id)
-	if row_int(row, "count") >= int64(xmpp_pending_maximum) {
+	db := db_user_brief(a.user, "networks")
+	if db == nil {
+		return false
+	}
+	// An address's domain is what follows its @, or the whole of one with
+	// none.
+	rows, err := db.rows("select substr(address, instr(address, '@') + 1) as domain, count(*) as count from roster where account=? and pending=1 group by 1", a.id)
+	if err != nil {
+		warn("XMPP subscription request from %s to %s refused: the requests waiting not read: %v", contact, a.address, err)
+		return false
+	}
+	total, held := int64(0), int64(0)
+	for _, row := range rows {
+		total += row_int(row, "count")
+		if row_string(row, "domain") == domain {
+			held = row_int(row, "count")
+		}
+	}
+	if held >= int64(xmpp_pending_share) {
+		debug("XMPP subscription request from %s to %s refused: as many from %s wait as may", contact, a.address, domain)
+		return false
+	}
+	if total < int64(xmpp_pending_maximum) {
+		return true
+	}
+	if held > 0 {
 		debug("XMPP subscription request from %s to %s refused: as many wait as may", contact, a.address)
 		return false
 	}
+	row, err := db.row("select address from roster where account=? and pending=1 and subscription='none' and ask=0 and listed=0 and substr(address, instr(address, '@') + 1) in (select substr(address, instr(address, '@') + 1) from roster where account=? and pending=1 group by 1 having count(*) > 1) order by created, rowid limit 1", a.id, a.id)
+	if err != nil || row == nil {
+		debug("XMPP subscription request from %s to %s refused: as many wait as may, and none can give way", contact, a.address)
+		return false
+	}
+	address := row_string(row, "address")
+	if err := db.exec_e("delete from roster where account=? and address=? and pending=1 and subscription='none' and ask=0 and listed=0", a.id, address); err != nil {
+		warn("XMPP subscription request from %s to %s refused: the request from %s not dropped for it: %v", contact, a.address, address, err)
+		return false
+	}
+	debug("XMPP subscription request from %s to %s gives way to one from %s", address, a.address, contact)
+	xmpp_people(a, address, "")
 	return true
 }
 
@@ -468,14 +510,25 @@ func xmpp_subscription_in(a *xmpp_account, kind string, contact jid.JID, s *xmpp
 
 // xmpp_pending_expire drops the subscription requests that have waited
 // longer than any is kept, from someone the account has nothing else with,
-// telling people of each.
+// telling people of each. A database that cannot be opened, read or written
+// is passed over for this pass, with what is not dropped kept.
 func xmpp_pending_expire(a *xmpp_account) {
 	db := db_user(a.user, "networks")
 	defer db.close()
-	rows, _ := db.rows("select address from roster where account=? and pending=1 and subscription='none' and ask=0 and listed=0 and created<?", a.id, now()-xmpp_pending_age)
+	if db == nil {
+		return
+	}
+	rows, err := db.rows("select address from roster where account=? and pending=1 and subscription='none' and ask=0 and listed=0 and created<?", a.id, now()-xmpp_pending_age)
+	if err != nil {
+		warn("XMPP %s: expired subscription requests not read: %v", a.address, err)
+		return
+	}
 	for _, row := range rows {
 		address := row_string(row, "address")
-		db.exec("delete from roster where account=? and address=? and pending=1 and subscription='none' and ask=0 and listed=0", a.id, address)
+		if err := db.exec_e("delete from roster where account=? and address=? and pending=1 and subscription='none' and ask=0 and listed=0", a.id, address); err != nil {
+			warn("XMPP %s: expired subscription request from %s not dropped: %v", a.address, address, err)
+			return
+		}
 		xmpp_people(a, address, "")
 	}
 }

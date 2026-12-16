@@ -541,6 +541,11 @@ func api_user_export_start(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 	if passphrase == "" {
 		return sl_error(fn, "passphrase required")
 	}
+	// The event is scheduled when the build ends (export_queue), so it is held
+	// to a function name now, while the app can be told.
+	if event != "" && !valid(event, "function") {
+		return sl_error(fn, "invalid event name")
+	}
 	wait = max(0, min(wait, export_wait_maximum))
 
 	job, claimed := export_claim(caller.user.UID, caller.app, event)

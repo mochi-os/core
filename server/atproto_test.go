@@ -890,6 +890,30 @@ func TestAtprotoSubscribeAfterQuiet(t *testing.T) {
 	}
 }
 
+// TestStreamCleanupSurvivesARefusedWrite: the hourly clean-up writes in the
+// background form, so a stream it cannot clean is reported, not a panic that
+// ends the manager and every later repair with it.
+func TestStreamCleanupSurvivesARefusedWrite(t *testing.T) {
+	alice, _ := create_atproto_test_env(t)
+	if err := atproto_account_create(context.Background(), alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	if row, _ := networks_database().row("select count(*) as n from firehose"); row_int(row, "n") < 2 {
+		t.Fatalf("CONTROL: the stream holds %d events, none for the clean-up to take", row_int(row, "n"))
+	}
+	networks_database().exec("create trigger refuse_cleanup before delete on firehose begin select raise(abort, 'refused'); end")
+	t.Cleanup(func() { networks_database().exec("drop trigger if exists refuse_cleanup") })
+	age := stream_age
+	stream_age = -60
+	t.Cleanup(func() { stream_age = age })
+	defer func() {
+		if fault := recover(); fault != nil {
+			t.Fatalf("THE POINT: stream_cleanup panicked on a write it was refused: %v", fault)
+		}
+	}()
+	stream_cleanup()
+}
+
 // TestAtprotoSubscribe: a subscription from a cursor replays the frames after
 // it and then each new one as it happens; a cursor ahead of the stream is
 // answered with an error frame. A subscriber is sent only the frames of the

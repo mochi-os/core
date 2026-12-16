@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"golang.org/x/crypto/acme/autocert"
 )
 
 // certificates_dirs points cache_dir and data_dir at temporary directories for
@@ -192,10 +194,11 @@ func TestAuthorityNameIsPathSafe(t *testing.T) {
 func TestACMEManagerUsesConfiguredDirectory(t *testing.T) {
 	certificates_dirs(t)
 
-	// Default: no client, so autocert uses its built-in production directory.
+	// Default: autocert's own production directory, through vendor_transport,
+	// which bounds the headers the authority may answer with.
 	domains_init_acme()
-	if domains_acme_manager.Client != nil {
-		t.Errorf("a client was configured by default: %+v", domains_acme_manager.Client)
+	if client := domains_acme_manager.Client; client == nil || client.DirectoryURL != autocert.DefaultACMEDirectory || client.HTTPClient == nil || client.HTTPClient.Transport != vendor_transport {
+		t.Errorf("the default client is %+v, want autocert's directory on vendor_transport", client)
 	}
 
 	staging := "https://acme-staging-v02.api.letsencrypt.org/directory"

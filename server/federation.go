@@ -86,6 +86,7 @@ func federation_create(db *DB) {
 	db.exec("create table if not exists servers (name text not null, key text not null, public text not null, valid integer not null, expired integer not null default 0, primary key (name, key))")
 	db.exec("create table if not exists outbox (id integer primary key autoincrement, destination text not null, origin text not null default '', kind text not null, body text not null, created integer not null)")
 	db.exec("create index if not exists outbox_destination on outbox(destination, id)")
+	db.exec("create index if not exists outbox_origin on outbox(origin)")
 	db.exec("create table if not exists destinations (name text not null primary key, failures integer not null default 0, retry integer not null default 0)")
 	db.exec("create table if not exists transactions (origin text not null, id text not null, received integer not null, primary key (origin, id))")
 	// Signing keys a domain has replaced: published as its old keys, with
@@ -167,10 +168,17 @@ func federation_sending(name spec.ServerName) bool {
 	return queued
 }
 
+// federation_origins reads the distinct domains the queue's rows are sent
+// from, each a search of outbox_origin for the one after the last.
+const federation_origins = "with recursive origins(origin) as (select min(origin) from outbox where origin>'' union all select (select min(origin) from outbox where origin>origins.origin) from origins where origins.origin is not null) select origin from origins where origin is not null"
+
 // federation_senders are the domains this server still sends as that are no
-// longer among its Matrix domains (federation_sending).
+// longer among its Matrix domains (federation_sending). Every request sent
+// reads them (federation_signing), so the queue's origins are read by its
+// index, a step from each to the next, never row by row: the queue is
+// largest when servers fail, as the requests are most often retried.
 func federation_senders() []spec.ServerName {
-	rows, _ := networks_database().rows("select distinct origin from outbox where origin!=''")
+	rows, _ := networks_database().rows(federation_origins)
 	var out []spec.ServerName
 	for _, row := range rows {
 		domain := spec.ServerName(strings.ToLower(row_string(row, "origin")))
@@ -340,10 +348,13 @@ func federation_host(name spec.ServerName) string {
 // federation_verify checks a request's X-Matrix signature and answers the
 // signed request - its origin, destination and content - or nil having
 // answered. The library refuses a destination that is not one of this
-// server's Matrix domains.
+// server's Matrix domains, or one it still sends as (federation_sending).
 func federation_verify(c *gin.Context) *fclient.FederationRequest {
 	domain := federation_domain(c)
-	request, failure := fclient.VerifyHTTPRequest(c.Request, time.Now(), domain, federation_local, federation_keyring())
+	// A domain this server still sends as is one a request may be for, as
+	// federation_route admits it: a server sent its last events asks after
+	// the events they follow.
+	request, failure := fclient.VerifyHTTPRequest(c.Request, time.Now(), domain, federation_sending, federation_keyring())
 	if request == nil {
 		message := "the request's signature could not be checked"
 		if text, ok := failure.JSON.(interface{ Error() string }); ok {
@@ -717,6 +728,9 @@ func federation_transports(name string) *http.Transport {
 		TLSHandshakeTimeout: 10 * time.Second,
 		IdleConnTimeout:     90 * time.Second,
 		MaxIdleConnsPerHost: 4,
+		// Any server a remote names answers here: its headers are read no
+		// further than url_transport reads a stranger's.
+		MaxResponseHeaderBytes: url_header_maximum,
 	}
 	federation_transports_cache.put(name, t, 10*time.Minute)
 	return t

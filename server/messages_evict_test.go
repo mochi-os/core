@@ -147,11 +147,11 @@ func TestMessageCopyWaitsForTheFirstOutcome(t *testing.T) {
 	dedup_isolate(t)
 	const id = "copy-waits"
 
-	if state, _ := message_begin(id, "peer", nil); state != message_new {
+	if state, _ := message_begin(id, "peer", "", nil); state != message_new {
 		t.Fatalf("a first sighting was answered %d, want to run it", state)
 	}
 	copy := new_fake_reply()
-	if state, reason := message_begin(id, "peer", copy); state != message_running || reason != "" {
+	if state, reason := message_begin(id, "peer", "", copy); state != message_running || reason != "" {
 		t.Fatalf("a copy of a running message was answered %d %q, want to wait", state, reason)
 	}
 	if copy.ack_count() != 0 || len(copy.fail_reasons()) != 0 {
@@ -166,21 +166,21 @@ func TestMessageCopyWaitsForTheFirstOutcome(t *testing.T) {
 	if reasons := copy.fail_reasons(); len(reasons) != 1 || reasons[0] != fail_transient || copy.ack_count() != 0 {
 		t.Errorf("the waiting copy got acks=%d fails=%v, want the first's transient failure", copy.ack_count(), reasons)
 	}
-	if state, _ := message_begin(id, "peer", nil); state != message_new {
+	if state, _ := message_begin(id, "peer", "", nil); state != message_new {
 		t.Errorf("after a retryable failure a copy was answered %d, want it run", state)
 	}
 
 	// This time it succeeds: a later copy is acknowledged from the record.
 	message_end(id, "")
-	if state, _ := message_begin(id, "peer", nil); state != message_applied {
+	if state, _ := message_begin(id, "peer", "", nil); state != message_applied {
 		t.Errorf("a copy of an applied message was answered %d, want applied", state)
 	}
 
 	// A refusal no retry changes is answered with that refusal.
 	const refused = "copy-refused"
-	message_begin(refused, "peer", nil)
+	message_begin(refused, "peer", "", nil)
 	message_end(refused, fail_unsupported)
-	if state, reason := message_begin(refused, "peer", nil); state != message_refused || reason != fail_unsupported {
+	if state, reason := message_begin(refused, "peer", "", nil); state != message_refused || reason != fail_unsupported {
 		t.Errorf("a copy of a refused message was answered %d %q, want refused %q", state, reason, fail_unsupported)
 	}
 }
@@ -190,13 +190,13 @@ func TestMessageCopyWaitsForTheFirstOutcome(t *testing.T) {
 func TestMessageCopiesWaitingAreBounded(t *testing.T) {
 	dedup_isolate(t)
 	const id = "copies-bounded"
-	message_begin(id, "peer", nil)
+	message_begin(id, "peer", "", nil)
 	for i := 0; i < message_waiting_maximum; i++ {
-		if _, reason := message_begin(id, "peer", new_fake_reply()); reason != "" {
+		if _, reason := message_begin(id, "peer", "", new_fake_reply()); reason != "" {
 			t.Fatalf("copy %d of %d was turned away", i+1, message_waiting_maximum)
 		}
 	}
-	if state, reason := message_begin(id, "peer", new_fake_reply()); state != message_running || reason != fail_transient {
+	if state, reason := message_begin(id, "peer", "", new_fake_reply()); state != message_running || reason != fail_transient {
 		t.Errorf("a copy past the bound was answered %d %q, want running with %q", state, reason, fail_transient)
 	}
 	if waiting := message_end(id, ""); len(waiting) != message_waiting_maximum {

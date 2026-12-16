@@ -441,3 +441,47 @@ func TestPeerRecordEventRestoresAnUnheldPeer(t *testing.T) {
 		t.Error("a stale relayed record restored its addresses")
 	}
 }
+
+// TestPeerRecordAnnouncedAgainStaysFresh is #77: libp2p signs a new record
+// only when a host's addresses change, so a server whose addresses hold
+// announces the same record every hour, and an equal sequence was refused
+// before its time was touched: after the first hour no holder relayed it, and
+// the sweep deleted it at fourteen days. The subject's own announcement of the
+// record held refreshes it; a different record under the same sequence, or a
+// third party's relay, refreshes nothing.
+func TestPeerRecordAnnouncedAgainStaysFresh(t *testing.T) {
+	setup_peer_discovery_test(t)
+	id, key := test_host(t)
+	record := test_signed_record(t, key, id, []string{"/ip4/192.0.2.70/tcp/1443"}, 300)
+	if !peer_record_apply(id, record, id) || !peer_record_relayable(id) {
+		t.Fatal("CONTROL: the first record was not kept")
+	}
+	stale := func() {
+		peer_records_lock.Lock()
+		stored := peer_records[id]
+		stored.Updated = now() - peer_record_relay_maximum_age - 10
+		peer_records[id] = stored
+		peer_records_lock.Unlock()
+		db_open("db/peers.db").exec("update records set updated=? where id=?", now()-peer_record_relay_maximum_age-10, id)
+	}
+
+	stale()
+	if peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.71/tcp/1443"}, 300), id) || peer_record_relayable(id) {
+		t.Error("a different record under the held sequence refreshed it")
+	}
+	if !peer_record_apply(id, record, id) {
+		t.Error("THE POINT: the subject announcing its record again was refused")
+	}
+	if !peer_record_relayable(id) {
+		t.Error("THE POINT: a record its subject announced again this hour is not relayable")
+	}
+	if updated := db_open("db/peers.db").integer64("select updated from records where id=?", id); updated < now()-60 {
+		t.Errorf("THE POINT: peers.db keeps the record's time at %d, so a restart finds it stale", updated)
+	}
+
+	stale()
+	peer_record_event(&Event{peer: "12D3KooWRelayingNeighbour", origin: "12D3KooWRelayingNeighbour", content: map[string]any{"record": record}})
+	if peer_record_relayable(id) {
+		t.Error("a third party's relay of the record refreshed it")
+	}
+}

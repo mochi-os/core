@@ -1127,10 +1127,12 @@ func repository_commit(ctx context.Context, r *repository, ops []repository_oper
 }
 
 // repository_build applies folded operations to the tree, a commit's worth at
-// a time, and signs each commit. A part of a change that would make a
-// commit's blocks larger than a relay takes is tried again at half as many
-// operations, on a copy of the tree, so the part given up leaves nothing
-// behind; a deactivated account's commits go to no relay and are made whole.
+// a time, and signs each commit. The kept tree itself is changed, never a
+// copy of it, so a change costs what it changes, not what the repository
+// holds: a part of a change that would make a commit's blocks larger than a
+// relay takes is undone (repository_undo) and tried again at half as many
+// operations, and on an error the caller drops the kept tree, to be read
+// again. A deactivated account's commits go to no relay and are made whole.
 func repository_build(ctx context.Context, db *DB, r *repository, t *repository_tree, key *atcrypto.PrivateKeyP256, folded []repository_operation, resign bool, quiet bool) (*repository_change, error) {
 	change := &repository_change{folded: folded, tree: t.tree, written: map[cid.Cid][]byte{}, records: map[cid.Cid][]byte{}}
 	since, prior := r.rev, r.root
@@ -1140,28 +1142,26 @@ func repository_build(ctx context.Context, db *DB, r *repository, t *repository_
 			limit = min(limit, repository_commit_maximum)
 		}
 		for {
-			work := change.tree
-			if !quiet && len(folded)-i > 1 {
-				copied := change.tree.Copy()
-				work = &copied
-			}
-			end, applied, err := repository_apply(work, folded, i, limit, quiet)
+			end, applied, err := repository_apply(change.tree, folded, i, limit, quiet)
 			if err != nil {
 				return nil, err
 			}
 			if len(applied) == 0 && !resign {
-				change.tree, i = work, end
+				i = end
 				break
 			}
-			made, store, err := repository_seal(ctx, db, r, key, work, applied, since, prior)
+			made, store, err := repository_seal(ctx, db, r, key, change.tree, applied, since, prior)
 			if err != nil {
 				return nil, err
 			}
 			if !quiet && len(made.archive) > repository_commit_size && len(applied) > 1 {
+				if err := repository_undo(change.tree, applied); err != nil {
+					return nil, err
+				}
 				limit = len(applied) / 2
 				continue
 			}
-			change.tree, i = work, end
+			i = end
 			for _, c := range store.order {
 				change.written[c] = store.blocks[c]
 			}
@@ -1203,6 +1203,19 @@ func repository_apply(tree *mst.Tree, folded []repository_operation, from int, l
 		}
 	}
 	return len(folded), applied, nil
+}
+
+// repository_undo undoes operations repository_apply applied to the tree,
+// the last first, each by its previous value, so the tree holds what it held
+// before them. The nodes the undoing touches are marked changed, so the next
+// commit writes each as it then stands.
+func repository_undo(tree *mst.Tree, applied []repository_operation) error {
+	for k := len(applied) - 1; k >= 0; k-- {
+		if _, err := atrepo.ApplyOp(tree, applied[k].path, applied[k].previous); err != nil {
+			return fmt.Errorf("record %s not undone: %w", applied[k].path, err)
+		}
+	}
+	return nil
 }
 
 // repository_seal signs the tree as it stands as a commit following since
@@ -2420,16 +2433,21 @@ func atproto_manager() {
 	// each hour the accounts it does not hold are announced again.
 	atproto_crawls.Go(atproto_crawl_all)
 	for range time.Tick(time.Hour) {
-		stream_cleanup()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		atproto_repair(ctx)
-		cancel()
+		guard("Bluesky stream cleanup", nil, stream_cleanup)
+		guard("Bluesky relay repair", nil, atproto_repair_pass)
 		guard("Bluesky feed renaming", nil, func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			defer cancel()
 			atproto_generators_repair(ctx)
 		})
 	}
+}
+
+// atproto_repair_pass is the manager's hourly repair, given five minutes.
+func atproto_repair_pass() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	atproto_repair(ctx)
 }
 
 // atproto_drain_pass is one pass of the manager's drain, a failure of which

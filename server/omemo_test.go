@@ -501,6 +501,33 @@ func TestOmemoFilesHosted(t *testing.T) {
 	}
 }
 
+// TestOmemoFilesClearChosen: the user's choice to send in the clear does not
+// send a file in the clear where its conversation can be encrypted: it is
+// uploaded encrypted, and its message, chosen clear too, goes encrypted with
+// its key, as the message's text would.
+func TestOmemoFilesClearChosen(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.both()
+	omemo_published(t, env.alice, "x1")
+	omemo_published(t, env.bob, "x2")
+	fn := sl.NewBuiltin("test", nil)
+	uploaded := decoded(t)(api_account_upload(linked_thread(env.bob), fn, sl.Tuple{sl.String("x2"), sl.Bytes("a picture"), sl.String("image/png")}, []sl.Tuple{{sl.String("name"), sl.String("p.png")}, {sl.String("conversation"), sl.String("xmpp:alice@example.com")}, {sl.String("unencrypted"), sl.True}}))
+	address, _ := uploaded["url"].(string)
+	row, _ := networks_database().row("select id from uploads where user='u-bob' order by created desc limit 1")
+	stored, _ := os.ReadFile(media_path(env.bob, row_string(row, "id")))
+	if address == "" || len(stored) == 0 || bytes.Contains(stored, []byte("a picture")) || encryption_aesgcm(encryption_kept(env.bob, "x2", address, encryption_unsent)) == "" {
+		t.Fatalf("THE POINT: a file chosen clear for a conversation that can be encrypted uploaded encrypted, its key kept: %v %q", uploaded, stored)
+	}
+	sent := sl_decode(xmpp_call(t, env.bob, api_account_object_create, sl.Tuple{sl.String("x2"), sl.Value(sl_encode(map[string]any{"conversation": "xmpp:alice@example.com", "file": uploaded, "unencrypted": true}))}, sl.Tuple{sl.String("key"), sl.String("chat|c1")})).(map[string]any)
+	if sent["encrypted"] != true {
+		t.Fatalf("THE POINT: the file's message encrypted, its key with it: %v", sent)
+	}
+	got := env.log.find(t, "message", func(e map[string]any) bool { return e["account"] == "x1" && e["id"] == "chat|c1" })
+	if plain, err := encryption_opened(env.alice, "x1", address, "chat|c1", stored); err != nil || string(plain) != "a picture" {
+		t.Errorf("THE POINT: the file decrypted with the key alice's device kept: %q %v (%v)", plain, err, got)
+	}
+}
+
 // TestOmemoFilesBound: a file's key is kept for the message that shared it,
 // by the id the apps know the message by: a second message naming the same
 // address with a key of its own, as anyone who can send the account a
@@ -802,7 +829,7 @@ func TestOmemoLinkedLists(t *testing.T) {
 	if sealed, err := omemo_seal_outgoing(context.Background(), alice, id, erin, false, omemo_outgoing{body: "Hello"}); err == nil {
 		t.Errorf("THE POINT: a message refused where her devices cannot be read: %q", sealed)
 	}
-	if !omemo_encrypted(context.Background(), alice, id, erin, false) {
+	if !omemo_encrypted(context.Background(), alice, id, erin, false, false) {
 		t.Error("THE POINT: a file for her goes encrypted")
 	}
 	// Bob's stops answering after his lists were read: they stand in, old
@@ -1641,12 +1668,98 @@ func TestOmemoSticky(t *testing.T) {
 	if sealed, err := omemo_seal_outgoing(context.Background(), env.alice, "x1", person, false, omemo_outgoing{body: "In the clear", clear: true}); sealed != "" || err != nil {
 		t.Errorf("THE POINT: the user's choice of the clear sends it so: %q %v", sealed, err)
 	}
-	if !omemo_encrypted(context.Background(), env.alice, "x1", person, false) {
+	if !omemo_encrypted(context.Background(), env.alice, "x1", person, false, false) {
 		t.Error("THE POINT: a file for him goes encrypted, since his message will not go in the clear unasked")
+	}
+	if omemo_encrypted(context.Background(), env.alice, "x1", person, false, true) {
+		t.Error("THE POINT: a file the user chose to send in the clear with its message goes encrypted, though the message goes clear and its key with nothing")
 	}
 	// Carol was never seen with a device.
 	if sealed, err := omemo_seal_outgoing(context.Background(), env.alice, "x1", jid.MustParse("carol@example.com"), false, omemo_outgoing{body: "Hello"}); sealed != "" || err != nil {
 		t.Errorf("THE POINT: someone never seen with a device takes it in the clear: %q %v", sealed, err)
+	}
+}
+
+// TestOmemoDeviceUnopened: an account whose device cannot be opened sends no
+// message in the clear, and its files go encrypted, since its conversations
+// may be; an account that is not an XMPP account has no device, and its
+// messages go as they are.
+func TestOmemoDeviceUnopened(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	db := omemo_database(env.alice)
+	db.exec("insert or ignore into omemo (account, device, identity, next, created) values ('x1', 5, '{}', 1, 1)")
+	db.exec("alter table omemo rename to omemo_away")
+	db.exec("create view omemo as select account, abs(-9223372036854775807 - overflow) as device, identity, next, created from (select *, 1 as overflow from omemo_away)")
+	bob := jid.MustParse("bob@example.com")
+	if _, err := omemo_device_of(env.alice, "x1"); err == nil {
+		t.Fatal("CONTROL: a device whose row cannot be read was opened")
+	}
+	if sealed, err := omemo_seal_outgoing(context.Background(), env.alice, "x1", bob, false, omemo_outgoing{body: "Secret?"}); err == nil {
+		t.Errorf("THE POINT: a message of an account whose device cannot be opened goes in the clear: %q", sealed)
+	}
+	if !omemo_encrypted(context.Background(), env.alice, "x1", bob, false, false) {
+		t.Error("THE POINT: a file of an account whose device cannot be opened goes in the clear")
+	}
+	if sealed, err := omemo_seal_outgoing(context.Background(), env.alice, "none", bob, false, omemo_outgoing{body: "Hello"}); sealed != "" || err != nil {
+		t.Errorf("THE POINT: a message of an account that is not an XMPP account = %q %v, want it as it is", sealed, err)
+	}
+	if omemo_encrypted(context.Background(), env.alice, "none", bob, false, false) {
+		t.Error("THE POINT: a file of an account that is not an XMPP account goes encrypted")
+	}
+	db.exec("drop view omemo")
+	db.exec("alter table omemo_away rename to omemo")
+	if sealed, err := omemo_seal_outgoing(context.Background(), env.alice, "x1", bob, false, omemo_outgoing{body: "Hello"}); sealed != "" || err != nil {
+		t.Errorf("CONTROL: a message to someone never seen with a device once the device opens = %q %v", sealed, err)
+	}
+}
+
+// TestOmemoHoldsFreedOnPanic: a panic inside any of the device's holds - its
+// bundles built, its pre-keys made, a key sealed for an answer, a message
+// opened - as a guard recovers it, leaves the device free, so a later seal
+// or open on it does not wait for ever.
+func TestOmemoHoldsFreedOnPanic(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	d := omemo_published(t, env.alice, "x1")
+	encryption_running.Wait()
+	var element omemo_element
+	if err := xml.Unmarshal([]byte(`<encrypted><header sid="7"><key rid="`+strconv.FormatUint(uint64(d.id), 10)+`">eA==</key><iv>AAAA</iv></header></encrypted>`), &element); err != nil {
+		t.Fatal(err)
+	}
+	user := d.user
+	t.Cleanup(func() { d.user = user })
+	for _, hold := range []struct {
+		name string
+		f    func()
+	}{
+		{"bundles", func() { d.bundles() }},
+		{"prekeys", func() { d.prekeys() }},
+		{"sealing", func() {
+			d.sealing(omemo_target{person: jid.MustParse("bob@example.com"), id: 7, version: omemo_current}, make([]byte, 48))
+		}},
+		{"opening", func() { d.opening(omemo_arrival{sender: jid.MustParse("bob@example.com")}, nil, &element) }},
+	} {
+		// Without its user, the device panics on reading its database.
+		d.user = nil
+		panicked := false
+		guard("test "+hold.name, nil, func() {
+			defer func() {
+				if fault := recover(); fault != nil {
+					panicked = true
+					panic(fault)
+				}
+			}()
+			hold.f()
+		})
+		d.user = user
+		if !panicked {
+			t.Errorf("CONTROL: %s did not panic", hold.name)
+			continue
+		}
+		if !d.lock.TryLock() {
+			t.Errorf("THE POINT: a panic in %s left the device held", hold.name)
+		}
+		// Freed either way, so the next hold is not kept waiting on it.
+		d.lock.Unlock()
 	}
 }
 
@@ -1791,6 +1904,33 @@ func TestOmemoListsOrdered(t *testing.T) {
 		kept := d.list_kept(bob, omemo_current)
 		return len(kept) == 1 && kept[0] == 9
 	})
+
+	// A first read under way, nothing kept, when bob's server tells of his
+	// list changing without the list: the read answers his server's list as
+	// it is after the change, asked once more, neither the nothing kept nor
+	// the answer from before the change. The server answers in turn, so the
+	// read that the change begins waits behind the first read's answer.
+	encryption_running.Wait()
+	omemo_database(alice).exec("delete from lists where account=? and person='bob@example.org'", id)
+	before := asked()
+	listing.Store("12")
+	c = hold()
+	third := make(chan result, 1)
+	go read(third)
+	wait(t, "bob's list asked for once more", func() bool { return asked() == before+1 })
+	listing.Store("13")
+	d.heard(context.Background(), bob, omemo_current_list, "")
+	behind := hold()
+	close(c)
+	time.Sleep(300 * time.Millisecond)
+	free(behind)
+	if r := <-third; r.err != nil || len(r.devices) != 1 || r.devices[0] != 13 {
+		t.Errorf("THE POINT: a read a change without the list overtook, nothing kept, answers %v %v, want bob's server's list after the change", r.devices, r.err)
+	}
+	encryption_running.Wait()
+	if kept := d.list_kept(bob, omemo_current); len(kept) != 1 || kept[0] != 13 {
+		t.Errorf("CONTROL: the list kept once both reads answered: %v", kept)
+	}
 
 	// An event with no sender is of the account's own list, which lacks this
 	// device and is published again with it.

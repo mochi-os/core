@@ -320,8 +320,9 @@ func web_tls_config() *tls.Config {
 // certificate for host, following domains_get_certificate: the manual map
 // first, then the ACME manager's HostPolicy. Order matters - the policy governs
 // issuance only, so consulting it first refuses a hand-certificated host, the
-// only kind a wildcard is. A name with no row that automatic HTTPS would take
-// up is one it could serve, and asking spends none of its places.
+// only kind a wildcard is. A name with no row is one it serves only once
+// automatic HTTPS has taken it up, at a handshake naming it: port 80 answers
+// any Host anyone sends, and looks no name up for it.
 func web_https_serves(host string) bool {
 	if domains_manual_cert(host) != nil {
 		return true
@@ -329,7 +330,7 @@ func web_https_serves(host string) bool {
 	if domains_acme_manager == nil {
 		return false // nothing left to issue one
 	}
-	return domains_host_allowed(context.Background(), host, false) == nil
+	return domains_host_policy(context.Background(), host) == nil
 }
 
 // web_redirect_notice is what the log says at startup of port 80 while HTTPS
@@ -530,6 +531,12 @@ func web_action_abandoned(app string, guard *action_writer, err error) {
 func web_action(c *gin.Context, a *App, name string, e *Entity, routing string) bool {
 	if a == nil {
 		return false
+	}
+	// A file the shell saves for a page is fetched once, by the link it
+	// follows, and that request is never answered with a redirect, which the
+	// top window would follow with the user's cookie wherever the app chose.
+	if web_download_marked(c) {
+		c.Writer = &web_download_writer{ResponseWriter: c.Writer}
 	}
 
 	var user *User
@@ -1023,6 +1030,68 @@ func web_action(c *gin.Context, a *App, name string, e *Entity, routing string) 
 		return true
 	}
 
+	// The request's record of whose storage it has walked, shared by the
+	// multipart check below and the action's writes.
+	measured := &storage_request{}
+
+	// Read the entire multipart body BEFORE running the action: parsing lazily
+	// inside a.file() charges the client's transfer time against the 90s Starlark
+	// timeout. And before the app's databases are opened, so a body still
+	// arriving holds no handle on them. A parse error is left for the handler's
+	// own a.file()/form call to surface.
+	content_type := c.Request.Header.Get("Content-Type")
+	if strings.HasPrefix(content_type, "multipart/form-data") {
+		// Bound the body before parsing it. Content-Length is a hint a client
+		// controls, so it only saves us reading a body we already know is too
+		// big; MaxBytesReader is what actually enforces the ceiling.
+		maximum := web_multipart_maximum(measured, user)
+		if c.Request.ContentLength > maximum {
+			respond_error(c, http.StatusRequestEntityTooLarge, "body_too_large", "errors.body_too_large", nil)
+			return true
+		}
+		// The ceiling replaces the general one web_body_limit set, on the
+		// client's own reader. A body held to the general ceiling - an
+		// anonymous caller's, or one at its quota - keeps the deadline that
+		// ceiling's bodies are held to; only a caller whose quota gives an
+		// upload more room is left the idle bound alone.
+		body := web_body_uncapped(c)
+		if maximum > web_body_maximum+web_multipart_framing {
+			body = web_body_original(c)
+		}
+		// Count what is actually read so a concurrent upload by the same user
+		// sees a smaller ceiling. Innermost, so it meters the network body
+		// rather than what MaxBytesReader let through.
+		if user != nil {
+			counter := &multipart_counter{reader: body, user: user.UID}
+			defer counter.release()
+			body = counter
+		}
+		c.Request.Body = http.MaxBytesReader(c.Writer, body, maximum)
+		// The parsed form's files are removed here, not left to net/http: an
+		// aborted response skips the clean-up it does when a handler returns.
+		defer func() {
+			if c.Request.MultipartForm != nil {
+				_ = c.Request.MultipartForm.RemoveAll()
+			}
+		}()
+		if err := c.Request.ParseMultipartForm(web_multipart_memory); err != nil {
+			// The size failure, and a body still arriving at its deadline, are
+			// answered here: a form cut short is not run as though it were
+			// whole. Every other parse error is still left for the handler's
+			// own a.file()/form call to surface.
+			var exceeded *http.MaxBytesError
+			if errors.As(err, &exceeded) {
+				respond_error(c, http.StatusRequestEntityTooLarge, "body_too_large", "errors.body_too_large", nil)
+				return true
+			}
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
+				return true
+			}
+			debug("Multipart parse: %v", err)
+		}
+	}
+
 	// Set up database connections if needed
 	if av.Database.File != "" {
 		if user != nil {
@@ -1083,7 +1152,6 @@ func web_action(c *gin.Context, a *App, name string, e *Entity, routing string) 
 	// and breaks multipart and form parsing downstream. A body that could not be
 	// read whole - past its ceiling, past its deadline, or cut off - is refused
 	// rather than run as though it had been sent empty.
-	content_type := c.Request.Header.Get("Content-Type")
 	if c.Request.Body != nil && (strings.HasPrefix(content_type, "application/json") || strings.HasPrefix(content_type, "text/")) {
 		raw, err := io.ReadAll(c.Request.Body)
 		if err != nil {
@@ -1122,54 +1190,6 @@ func web_action(c *gin.Context, a *App, name string, e *Entity, routing string) 
 	}
 	if e != nil && e.Class != "" {
 		action.inputs[e.Class] = e.ID
-	}
-
-	// The request's record of whose storage it has walked, shared by the
-	// multipart check below and the action's writes.
-	measured := &storage_request{}
-
-	// Read the entire multipart body BEFORE running the action: parsing lazily
-	// inside a.file() charges the client's transfer time against the 90s Starlark
-	// timeout. A parse error is left for the handler's own a.file()/form call to
-	// surface.
-	if strings.HasPrefix(content_type, "multipart/form-data") {
-		// Bound the body before parsing it. Content-Length is a hint a client
-		// controls, so it only saves us reading a body we already know is too
-		// big; MaxBytesReader is what actually enforces the ceiling.
-		maximum := web_multipart_maximum(measured, user)
-		if c.Request.ContentLength > maximum {
-			respond_error(c, http.StatusRequestEntityTooLarge, "body_too_large", "errors.body_too_large", nil)
-			return true
-		}
-		// Count what is actually read so a concurrent upload by the same user
-		// sees a smaller ceiling. Innermost, so it meters the network body
-		// rather than what MaxBytesReader let through. The ceiling replaces
-		// the general one web_body_limit set, on the client's own reader.
-		body := web_body_original(c)
-		if user != nil {
-			counter := &multipart_counter{reader: body, user: user.UID}
-			defer counter.release()
-			body = counter
-		}
-		c.Request.Body = http.MaxBytesReader(c.Writer, body, maximum)
-		// The parsed form's files are removed here, not left to net/http: an
-		// aborted response skips the clean-up it does when a handler returns.
-		defer func() {
-			if c.Request.MultipartForm != nil {
-				_ = c.Request.MultipartForm.RemoveAll()
-			}
-		}()
-		if err := c.Request.ParseMultipartForm(web_multipart_memory); err != nil {
-			// Only the size failure is answered here. Every other parse error
-			// is still left for the handler's own a.file()/form call to
-			// surface, preserving existing behaviour.
-			var exceeded *http.MaxBytesError
-			if errors.As(err, &exceeded) {
-				respond_error(c, http.StatusRequestEntityTooLarge, "body_too_large", "errors.body_too_large", nil)
-				return true
-			}
-			debug("Multipart parse: %v", err)
-		}
 	}
 
 	// Check which engine the app uses, and run it
@@ -1744,6 +1764,82 @@ func web_body_original(c *gin.Context) io.ReadCloser {
 			if body.idle != nil {
 				body.idle.deadline = time.Time{}
 			}
+			return body.reader
+		}
+	}
+	return c.Request.Body
+}
+
+// web_download_marker is the query parameter the shell adds to the address of
+// a file it saves for a page (shell.js handleDownload): the link it follows,
+// which nothing else builds.
+const web_download_marker = "_download"
+
+// web_download_marked reports whether a request is a file the shell saves,
+// marked with web_download_marker=1, and takes the marker out of its query,
+// so the action reads the query it would read without it.
+func web_download_marked(c *gin.Context) bool {
+	raw := c.Request.URL.RawQuery
+	if raw == "" {
+		return false
+	}
+	marked := false
+	kept := []string{}
+	for _, part := range strings.Split(raw, "&") {
+		key, value, _ := strings.Cut(part, "=")
+		if key == web_download_marker {
+			marked = marked || value == "1"
+			continue
+		}
+		kept = append(kept, part)
+	}
+	if len(kept) < len(strings.Split(raw, "&")) {
+		c.Request.URL.RawQuery = strings.Join(kept, "&")
+	}
+	return marked
+}
+
+// web_download_writer answers a request the shell saves as a file
+// (web_download_marked) with a refusal in place of any redirect its action
+// or the file it serves would answer: the status a redirect asks for becomes
+// 403, its Location is dropped, and so is the body that would go with it. A
+// browser saves no file from a refusal. Not Modified is no redirect, and
+// passes.
+type web_download_writer struct {
+	gin.ResponseWriter
+	refused bool
+}
+
+func (w *web_download_writer) WriteHeader(code int) {
+	if code >= 300 && code < 400 && code != http.StatusNotModified {
+		w.refused = true
+		w.ResponseWriter.Header().Del("Location")
+		w.ResponseWriter.Header().Del("Refresh")
+		code = http.StatusForbidden
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *web_download_writer) Write(data []byte) (int, error) {
+	if w.refused {
+		return len(data), nil
+	}
+	return w.ResponseWriter.Write(data)
+}
+
+func (w *web_download_writer) WriteString(text string) (int, error) {
+	if w.refused {
+		return len(text), nil
+	}
+	return w.ResponseWriter.WriteString(text)
+}
+
+// web_body_uncapped is web_body_original for a route whose own cap is no
+// larger than the general one plus framing: the body keeps the deadline
+// web_body_limit gave it, as a body of that size is held to.
+func web_body_uncapped(c *gin.Context) io.ReadCloser {
+	if value, found := c.Get(web_body_key); found {
+		if body, ok := value.(*web_body); ok {
 			return body.reader
 		}
 	}

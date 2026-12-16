@@ -87,6 +87,7 @@ func api_table() sl.StringDict {
 			"git":        api_git,
 			"group":      api_group,
 			"interests":  api_interests,
+			"lock":       api_lock,
 			"log":        api_log,
 			"message":    api_message,
 			"permission": api_permission,

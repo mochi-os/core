@@ -7,6 +7,7 @@
 package main
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -203,7 +204,7 @@ func TestDavQueryReadsFloatingTimesInTheOwnersZone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := ical_instances(cal, time.Date(2026, 9, 7, 16, 0, 0, 0, time.UTC), time.Date(2026, 9, 7, 17, 0, 0, 0, time.UTC), angeles, false); len(got) != 1 {
+	if got := ical_instances(context.Background(), cal, time.Date(2026, 9, 7, 16, 0, 0, 0, time.UTC), time.Date(2026, 9, 7, 17, 0, 0, 0, time.UTC), angeles, false); len(got) != 1 {
 		t.Errorf("the listing = %v, want the floating hour", got)
 	}
 }
@@ -330,7 +331,7 @@ func TestDavQueryBoundsItsFilters(t *testing.T) {
 	}
 	query := &caldav.CalendarQuery{CompFilter: caldav.CompFilter{Name: ical.CompCalendar, Comps: comps}}
 	budget := ical_budget_query
-	if !dav_query_matches(query, &caldav.CalendarObject{Path: "once.ics", Data: cal}, &budget, time.UTC) {
+	if !dav_query_matches(context.Background(), query, &caldav.CalendarObject{Path: "once.ics", Data: cal}, &budget, time.UTC) {
 		t.Fatal("the event did not match its own month")
 	}
 	if spent := ical_budget_query - budget; spent < 5000 {

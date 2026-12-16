@@ -896,6 +896,12 @@ func TestShellTokenCarriesTheFramesDomainRoute(t *testing.T) {
 	if domain, _ := routed["domain"].(map[string]any); domain["method"] != "app" {
 		t.Errorf("THE POINT: a frame at the routed /feed/post was told domain %v", routed["domain"])
 	}
+	// The route's path, as the page's mochi:domain meta names it outside the
+	// shell: the frame carries no metas, so its requests and its own
+	// resources are placed under the route from this alone.
+	if domain, _ := routed["domain"].(map[string]any); domain["path"] != "/feed/" {
+		t.Errorf("THE POINT: a frame at the routed /feed/post was told the route's path %v, want /feed/", domain["path"])
+	}
 	plain := token(`{"app":"bearertest","address":"/bearertest/"}`)
 	if domain, found := plain["domain"]; !found || domain != nil {
 		t.Errorf("THE POINT: a frame at /bearertest/, which no route serves, was told domain %v (present %t)", domain, found)

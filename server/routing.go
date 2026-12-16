@@ -213,7 +213,29 @@ func xmpp_from_server(s *xmpp_stanza, from jid.JID, to jid.JID) {
 		xmpp_answer(s, xmpp_failure(s, "policy-violation", "modify", ""))
 		return
 	}
+	xmpp_delay_strip(s, to)
 	xmpp_deliver(s, from, to)
+}
+
+// xmpp_delay_strip takes out of a message the times it claims its recipient,
+// or a domain of this server's, stamped it with (XEP-0203, and XEP-0091
+// before it): the sender wrote them, and the time is otherwise taken as
+// theirs to give, placing the message at any time past they choose. Only the
+// recipient's server stamps a message for them, and this one does so itself.
+func xmpp_delay_strip(s *xmpp_stanza, to jid.JID) {
+	if s.name != "message" {
+		return
+	}
+	s.strip(func(c *xmpp_child) bool {
+		if !(c.space == xmpp_ns_delay && c.name == "delay") && !(c.space == "jabber:x:delay" && c.name == "x") {
+			return false
+		}
+		by, err := jid.Parse(c.attribute("from"))
+		if err != nil {
+			return false
+		}
+		return by.Bare().Equal(to.Bare()) || (by.Localpart() == "" && by.Resourcepart() == "" && xmpp_local(by.Domainpart()))
+	})
 }
 
 // xmpp_deliver takes a stanza for an address here: the room service's, the
@@ -310,6 +332,7 @@ func xmpp_from_client(r *xmpp_resource, s *xmpp_stanza) {
 	}
 	switch s.name {
 	case "message":
+		xmpp_delay_strip(s, to)
 		xmpp_client_message(a, r, s, to)
 	case "presence":
 		xmpp_client_presence(a, r, s, to, given)
@@ -618,7 +641,9 @@ func xmpp_message_in(a *xmpp_account, s *xmpp_stanza, from jid.JID, to jid.JID, 
 		name = nick
 	}
 	omemo_read(a.user, a.id, &m, from.Bare(), "", archive)
-	events := xmpp_events(&m, m.Delay, from, conversation, conversation, name, archive, false)
+	// This server is the account's, and stamped nothing on a message it
+	// takes now: a time the message carries is its sender's word.
+	events := xmpp_events(&m, nil, from, conversation, conversation, name, archive, false)
 	// An invitation through a room elsewhere is from the room, which is all
 	// that can be told of who sent it.
 	if mediated && !confirmed {
@@ -1288,7 +1313,8 @@ func xmpp_available(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza) {
 	r.priority = xmpp_priority(p.Priority)
 	r.presence = s.inner
 	r.lock.Unlock()
-	xmpp_broadcast(a, r.full, s.inner, "")
+	xmpp_clients_send(a, r.full, s.inner, "")
+	r.tell()
 	if first {
 		presence_connect(a.user.UID, r.connection, "", "xmpp", "")
 		xmpp_arrived(a, r)
@@ -1300,11 +1326,12 @@ func xmpp_available(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza) {
 	r.lock.Lock()
 	ended := r.ended
 	if ended {
-		r.available = false
+		r.available, r.parting = false, ""
 	}
 	r.lock.Unlock()
 	if ended {
-		xmpp_broadcast(a, r.full, "", "unavailable")
+		xmpp_clients_send(a, r.full, "", "unavailable")
+		r.tell()
 		presence_disconnect(a.user.UID, r.connection)
 	}
 }
@@ -1377,6 +1404,9 @@ func (r *xmpp_resource) unavailable(inner string) {
 	r.lock.Lock()
 	available := r.available
 	r.available = false
+	if available {
+		r.parting = inner
+	}
 	directed := make([]string, 0, len(r.directed))
 	for address := range r.directed {
 		directed = append(directed, address)
@@ -1384,7 +1414,8 @@ func (r *xmpp_resource) unavailable(inner string) {
 	r.directed, r.joining, r.rooms = map[string]bool{}, map[string]xmpp_seat{}, map[string]xmpp_seat{}
 	r.lock.Unlock()
 	if available {
-		xmpp_broadcast(a, r.full, inner, "unavailable")
+		xmpp_clients_send(a, r.full, inner, "unavailable")
+		r.tell()
 		presence_disconnect(a.user.UID, r.connection)
 	}
 	for _, address := range directed {
@@ -1394,9 +1425,68 @@ func (r *xmpp_resource) unavailable(inner string) {
 	}
 }
 
+// The least time between two presences of one client that its account's
+// contacts are sent, and between two askings of the contacts' presence for
+// it: a client changing its presence oftener has its contacts told of its
+// last, and one coming online again soon after keeps what it was told.
+var (
+	xmpp_presence_interval = 5 * time.Second
+	xmpp_probe_interval    = time.Minute
+)
+
+// tell has the account's contacts sent the client's presence as it stands:
+// at once where they were last sent it xmpp_presence_interval ago or longer,
+// else once that has passed, with the presence it has then. A client changing
+// its presence often so has them sent it no oftener, and always its last.
+func (r *xmpp_resource) tell() {
+	r.lock.Lock()
+	if r.telling != nil {
+		r.lock.Unlock()
+		return
+	}
+	if wait := xmpp_presence_interval - time.Since(r.told); wait > 0 {
+		r.telling = time.AfterFunc(wait, func() {
+			guard("XMPP presence", nil, func() {
+				r.lock.Lock()
+				r.telling = nil
+				r.lock.Unlock()
+				r.tell()
+			})
+		})
+		r.lock.Unlock()
+		return
+	}
+	r.told = time.Now()
+	inner, kind := r.presence, ""
+	if !r.available {
+		inner, kind = r.parting, "unavailable"
+	}
+	r.lock.Unlock()
+	xmpp_contacts_send(&xmpp_account{user: r.user, id: r.account, address: r.address}, r.full, inner, kind)
+}
+
+// probe says whether the contacts' presence is asked for a client coming
+// online: not where it was asked for it less than xmpp_probe_interval ago.
+func (r *xmpp_resource) probe() bool {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	if !r.probed.IsZero() && time.Since(r.probed) < xmpp_probe_interval {
+		return false
+	}
+	r.probed = time.Now()
+	return true
+}
+
 // xmpp_broadcast sends presence from one of an account's resources to each
 // contact allowed to see it and to the account's other clients.
 func xmpp_broadcast(a *xmpp_account, from jid.JID, inner string, kind string) {
+	xmpp_contacts_send(a, from, inner, kind)
+	xmpp_clients_send(a, from, inner, kind)
+}
+
+// xmpp_contacts_send sends presence from one of an account's resources to
+// each contact allowed to see it.
+func xmpp_contacts_send(a *xmpp_account, from jid.JID, inner string, kind string) {
 	for _, item := range xmpp_roster(a) {
 		if item.subscription != "from" && item.subscription != "both" {
 			continue
@@ -1407,6 +1497,11 @@ func xmpp_broadcast(a *xmpp_account, from jid.JID, inner string, kind string) {
 		}
 		xmpp_route(xmpp_make("presence", inner, "type", kind), from, to)
 	}
+}
+
+// xmpp_clients_send sends presence from one of an account's resources to the
+// account's other clients.
+func xmpp_clients_send(a *xmpp_account, from jid.JID, inner string, kind string) {
 	text := xmpp_make("presence", inner, "type", kind, "from", from.String(), "to", a.address.String()).text(xmpp_ns_client)
 	for _, r := range xmpp_resources_of(a.address.String()) {
 		if r.full.Equal(from) {
@@ -1422,7 +1517,8 @@ func xmpp_broadcast(a *xmpp_account, from jid.JID, inner string, kind string) {
 }
 
 // xmpp_arrived gives a client that has just come online what it should know:
-// the presence of its contacts, asked for; that of the account's other
+// the presence of its contacts, asked for where it was not asked for the
+// client within xmpp_probe_interval (probe); that of the account's other
 // clients and Mochi's own; the subscription requests waiting; and the
 // messages kept for it. It is given them off its stream's goroutine, which
 // reads its acknowledgements meanwhile, and no faster than it takes them;
@@ -1442,7 +1538,7 @@ func xmpp_arrived(a *xmpp_account, r *xmpp_resource) {
 	go func() {
 		defer xmpp_running.Done()
 		guard("client arrived", nil, func() {
-			if !xmpp_probes(a, r) {
+			if r.probe() && !xmpp_probes(a, r) {
 				return
 			}
 			for _, other := range xmpp_resources_of(a.address.String()) {

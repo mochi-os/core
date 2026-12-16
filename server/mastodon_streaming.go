@@ -1593,6 +1593,7 @@ func mastodon_streaming(c *gin.Context, parts []string) {
 		if err != nil {
 			return
 		}
+		rate_limit_flight_leave(c)
 		defer ws.CloseNow()
 		ctx, cancel := context.WithCancel(c.Request.Context())
 		defer cancel()
@@ -1698,7 +1699,8 @@ func mastodon_streaming(c *gin.Context, parts []string) {
 // user: the feeds app's new, changed and deleted posts become timeline
 // events for the user's streaming connections, and the notifications app's
 // new notifications become notification events and pushes. Run apart from
-// the announcing app, which is not kept waiting.
+// the announcing app, which is not kept waiting, each under a guard, so a
+// failure in one is logged and the server goes on.
 func mastodon_heard(user *User, a *App, key string, content any) {
 	message, _ := content.(map[string]any)
 	if !networks_development || message == nil || user == nil || a == nil {
@@ -1711,13 +1713,15 @@ func mastodon_heard(user *User, a *App, key string, content any) {
 		if signed, _ := db_open("db/users.db").exists("select 1 from tokens where user=? and network='fediverse' and kind=?", user.UID, token_signin); !signed {
 			return
 		}
-		go mastodon_heard_notification(user, mastodon_string(message, "id"))
+		id := mastodon_string(message, "id")
+		go guard("Mastodon notification heard", nil, func() { mastodon_heard_notification(user, id) })
 	case kind == "post/create" || kind == "post/edit" || kind == "post/delete":
 		streams := mastodon_streams_of(user.UID)
 		if len(streams) == 0 {
 			return
 		}
-		go mastodon_heard_post(streams, kind, mastodon_string(message, "post"))
+		post := mastodon_string(message, "post")
+		go guard("Mastodon post heard", nil, func() { mastodon_heard_post(streams, kind, post) })
 	case kind == "" && message["event"] == nil && mastodon_string(message, "id") != "" && message["body"] != nil:
 		// A new message of a conversation, as chat writes it.
 		av := a.active(user)
@@ -1731,7 +1735,8 @@ func mastodon_heard(user *User, a *App, key string, content any) {
 		if len(streams) == 0 {
 			return
 		}
-		go mastodon_heard_direct(streams, mastodon_string(message, "id"))
+		id := mastodon_string(message, "id")
+		go guard("Mastodon message heard", nil, func() { mastodon_heard_direct(streams, id) })
 	}
 }
 

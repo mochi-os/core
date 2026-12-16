@@ -81,10 +81,17 @@ func interests_regenerate(user *User, db *DB) bool {
 	go func() {
 		defer interests_regenerating.Delete(user.UID)
 		defer held.close()
-		summary := interests_generate_summary(user, db)
-		db.exec("replace into settings (key, text, number) values ('interest_summary', ?, ?)", summary, now())
+		guard("interests summary", nil, func() { interests_summarise(user, db) })
 	}()
 	return true
+}
+
+// interests_summarise rebuilds and keeps the account's summary, in the
+// background: a write the database refuses is reported, and the next page
+// load tries again.
+func interests_summarise(user *User, db *DB) {
+	summary := interests_generate_summary(user, db)
+	db.exec_bg("interests summary", "replace into settings (key, text, number) values ('interest_summary', ?, ?)", summary, now())
 }
 
 // mochi.interests.list() -> list: List all user interests sorted by weight descending

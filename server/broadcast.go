@@ -730,8 +730,11 @@ func api_broadcast_subscriber_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, k
 	if key == "" {
 		return sl_error(fn, "key must be non-empty")
 	}
-	if subscriber == "" {
-		return sl_error(fn, "subscriber must be non-empty")
+	if len(key) > broadcast_key_maximum {
+		return sl_error(fn, "key over %d bytes", broadcast_key_maximum)
+	}
+	if !valid(subscriber, "entity") {
+		return sl_error(fn, "subscriber must be an entity")
 	}
 
 	user, _ := principal_storage(t)
@@ -760,6 +763,11 @@ func api_broadcast_subscriber_remove(t *sl.Thread, fn *sl.Builtin, args sl.Tuple
 	if key == "" {
 		return sl_error(fn, "key must be non-empty")
 	}
+	if len(key) > broadcast_key_maximum {
+		return sl_error(fn, "key over %d bytes", broadcast_key_maximum)
+	}
+	// Not held to valid(entity) as add is: a record add stored before it was
+	// checked must still be revocable.
 	if subscriber == "" {
 		return sl_error(fn, "subscriber must be non-empty")
 	}
@@ -1561,14 +1569,17 @@ func (e *Event) broadcast_floor(a *App) error {
 
 // broadcast_gap_dispatch tells the app that the span first..last of the stream
 // entity sends under key from peer is lost for good, so it can fetch again
-// what it needs. The detail names the stream's sender: under one key, as a
-// chat's, every member sends a stream of its own.
+// what it needs. The event's entity is the stream's sender, never the key: any
+// entity may open a stream of its own under any key, so naming the key would
+// let a stranger's gap stand for the container's own stream. The detail
+// carries the key beside the sender; under one key, as a chat's, every member
+// sends a stream of its own.
 func broadcast_gap_dispatch(user *User, a *App, peer, entity, key string, first, last int64) {
 	service := ""
 	if services := app_services(a, user); len(services) > 0 {
 		service = services[0]
 	}
-	error_dispatch(user, a, error_code_broadcast_gap, "unfillable", service, key, nil, func() map[string]any {
+	error_dispatch(user, a, error_code_broadcast_gap, "unfillable", service, entity, nil, func() map[string]any {
 		return map[string]any{"peer": peer, "entity": entity, "key": key, "first": first, "last": last}
 	})
 }
@@ -1590,14 +1601,113 @@ func broadcast_acknowledge_watermark(db *DB, user *User, a *App, from, entity, k
 // arrives.
 const broadcast_resync_timeout = 30 * time.Second
 
-// broadcast_resync_maximum bounds the in-flight map: an entry is deleted on an
-// advance that a deliberately-gapped stream never makes, so the ceiling is what
-// bounds it. Matched to broadcast_stall_maximum - same unsigned key.
+// broadcast_resync_maximum bounds each resync map: an entry is deleted on an
+// advance or an answer that a deliberately-gapped stream never makes, so the
+// ceiling is what bounds it. Matched to broadcast_stall_maximum - same unsigned
+// key.
 const broadcast_resync_maximum = 10000
+
+// broadcast_resync_share is the most entries one peer holds in each resync
+// map. The tag carries an unsigned key noted before any app handler, so a peer
+// inventing a key per event would otherwise fill a map and leave every other
+// peer's gaps unasked.
+const broadcast_resync_share = broadcast_resync_maximum / 10
+
+// broadcast_resync_entry is what a resync map holds of a stream: the peer it
+// comes from and when the entry was made.
+type broadcast_resync_entry interface {
+	source() string
+	made() int64
+}
+
+// broadcast_resync_table is one of the resync maps: entries by
+// broadcast_stream_tag, and how many each peer holds. Guarded by
+// broadcast_resync_lock.
+type broadcast_resync_table[V broadcast_resync_entry] struct {
+	entries map[string]V
+	held    map[string]int
+}
+
+func broadcast_resync_table_new[V broadcast_resync_entry]() *broadcast_resync_table[V] {
+	return &broadcast_resync_table[V]{entries: map[string]V{}, held: map[string]int{}}
+}
+
+func (t *broadcast_resync_table[V]) set(tag string, value V) {
+	if old, found := t.entries[tag]; found {
+		t.release(old.source())
+	}
+	t.entries[tag] = value
+	t.held[value.source()]++
+}
+
+func (t *broadcast_resync_table[V]) remove(tag string) {
+	if old, found := t.entries[tag]; found {
+		delete(t.entries, tag)
+		t.release(old.source())
+	}
+}
+
+func (t *broadcast_resync_table[V]) release(peer string) {
+	if t.held[peer] <= 1 {
+		delete(t.held, peer)
+	} else {
+		t.held[peer]--
+	}
+}
+
+// expire removes the entries made before cutoff.
+func (t *broadcast_resync_table[V]) expire(cutoff int64) {
+	for tag, value := range t.entries {
+		if value.made() < cutoff {
+			t.remove(tag)
+		}
+	}
+}
+
+// admit makes room for a new entry of peer and reports whether there is: none
+// once peer holds its share, as its own streams are all it may crowd out; at
+// the ceiling the expired go first, then the oldest of the peer holding the
+// most, so peers inventing streams under many ids displace one another and not
+// the few a peer with a real gap holds.
+func (t *broadcast_resync_table[V]) admit(peer string, cutoff int64) bool {
+	if t.held[peer] >= broadcast_resync_share || len(t.entries) >= broadcast_resync_maximum {
+		t.expire(cutoff)
+	}
+	if t.held[peer] >= broadcast_resync_share {
+		return false
+	}
+	if len(t.entries) < broadcast_resync_maximum {
+		return true
+	}
+	largest, most := "", 0
+	for other, count := range t.held {
+		if count > most || (count == most && other < largest) {
+			largest, most = other, count
+		}
+	}
+	victim, oldest := "", int64(0)
+	for tag, value := range t.entries {
+		if value.source() == largest && (victim == "" || value.made() < oldest || (value.made() == oldest && tag < victim)) {
+			victim, oldest = tag, value.made()
+		}
+	}
+	t.remove(victim)
+	return true
+}
+
+// broadcast_resync_flag is a stream's resync in flight: the peer it was asked
+// of and when.
+type broadcast_resync_flag struct {
+	peer string
+	at   int64
+}
+
+func (f broadcast_resync_flag) source() string { return f.peer }
+func (f broadcast_resync_flag) made() int64    { return f.at }
 
 var (
 	broadcast_resync_lock     sync.Mutex
-	broadcast_resync_inflight = map[string]int64{} // tag -> request unix time
+	broadcast_resync_inflight = broadcast_resync_table_new[broadcast_resync_flag]()
 )
 
 func broadcast_resync_throttle(user, app, peer, entity, key string) bool {
@@ -1605,44 +1715,50 @@ func broadcast_resync_throttle(user, app, peer, entity, key string) bool {
 	defer broadcast_resync_lock.Unlock()
 	tag := broadcast_stream_tag(user, app, peer, entity, key)
 	now_ts := time.Now().Unix()
-	last, inflight := broadcast_resync_inflight[tag]
+	timeout := int64(broadcast_resync_timeout / time.Second)
+	flag, inflight := broadcast_resync_inflight.entries[tag]
 	if inflight {
 		// Timeout fallback: if the resync reply never arrived
 		// (link flapped, owner offline at the moment), clear the
 		// in-flight flag so the next gap-detection can retry. Keeps
 		// the subsystem from wedging on a lost reply.
-		if now_ts-last < int64(broadcast_resync_timeout/time.Second) {
+		if now_ts-flag.at < timeout {
 			return false
 		}
 	}
-	// Past the ceiling only an already-tracked stream may re-arm: the tag carries
-	// an unsigned broadcast key noted before any app handler, so a peer inventing
-	// a key per event both grew this map and drew a resync request back each time.
-	if !inflight && len(broadcast_resync_inflight) >= broadcast_resync_maximum {
+	// A new stream past the peer's share is refused rather than admitted
+	// untracked: admitting would draw a resync request back for every event of
+	// a stream the peer invents.
+	if !inflight && !broadcast_resync_inflight.admit(peer, now_ts-timeout) {
 		return false
 	}
-	broadcast_resync_inflight[tag] = now_ts
+	broadcast_resync_inflight.set(tag, broadcast_resync_flag{peer: peer, at: now_ts})
 	return true
 }
 
-// broadcast_resync_request is a resync this server asked of a stream: the
-// sequence it asked after, whether it asked where its reading starts, and
-// when. Kept apart from the throttle's flag, which an advance clears, so that
-// a floor still finds the request it answers when a live event lands first.
+// broadcast_resync_request is a resync this server asked of a stream: the peer
+// it was asked of, the sequence it asked after, whether it asked where its
+// reading starts, and when. Kept apart from the throttle's flag, which an
+// advance clears, so that a floor still finds the request it answers when a
+// live event lands first.
 type broadcast_resync_request struct {
+	peer  string
 	after int64
 	start bool
 	asked int64
 }
+
+func (r broadcast_resync_request) source() string { return r.peer }
+func (r broadcast_resync_request) made() int64    { return r.asked }
 
 // broadcast_resync_expiry is how long a resync request may be answered. An
 // answer later than this is dropped, and the gap, still there, is asked again.
 const broadcast_resync_expiry = int64(3600)
 
 // broadcast_resync_requests holds the outstanding requests by
-// broadcast_stream_tag, bounded by broadcast_resync_maximum like the throttle
-// it is written beside. Guarded by broadcast_resync_lock.
-var broadcast_resync_requests = map[string]broadcast_resync_request{}
+// broadcast_stream_tag, bounded like the throttle it is written beside.
+// Guarded by broadcast_resync_lock.
+var broadcast_resync_requests = broadcast_resync_table_new[broadcast_resync_request]()
 
 // broadcast_resync_ask records a resync about to be asked of a stream, the
 // one before it replaced, and reports whether there was room to: one that
@@ -1651,10 +1767,10 @@ func broadcast_resync_ask(user, app, peer, entity, key string, after int64, star
 	broadcast_resync_lock.Lock()
 	defer broadcast_resync_lock.Unlock()
 	tag := broadcast_stream_tag(user, app, peer, entity, key)
-	if _, tracked := broadcast_resync_requests[tag]; !tracked && len(broadcast_resync_requests) >= broadcast_resync_maximum {
+	if _, tracked := broadcast_resync_requests.entries[tag]; !tracked && !broadcast_resync_requests.admit(peer, now()-broadcast_resync_expiry) {
 		return false
 	}
-	broadcast_resync_requests[tag] = broadcast_resync_request{after: after, start: start, asked: now()}
+	broadcast_resync_requests.set(tag, broadcast_resync_request{peer: peer, after: after, start: start, asked: now()})
 	return true
 }
 
@@ -1665,11 +1781,11 @@ func broadcast_resync_answered(user, app, peer, entity, key string) (broadcast_r
 	broadcast_resync_lock.Lock()
 	defer broadcast_resync_lock.Unlock()
 	tag := broadcast_stream_tag(user, app, peer, entity, key)
-	request, ok := broadcast_resync_requests[tag]
+	request, ok := broadcast_resync_requests.entries[tag]
 	if !ok {
 		return request, false
 	}
-	delete(broadcast_resync_requests, tag)
+	broadcast_resync_requests.remove(tag)
 	return request, now()-request.asked <= broadcast_resync_expiry
 }
 
@@ -1679,18 +1795,8 @@ func broadcast_resync_answered(user, app, peer, entity, key string) (broadcast_r
 func broadcast_resync_sweep() {
 	broadcast_resync_lock.Lock()
 	defer broadcast_resync_lock.Unlock()
-	cutoff := time.Now().Unix() - int64(broadcast_resync_timeout/time.Second)
-	for tag, last := range broadcast_resync_inflight {
-		if last < cutoff {
-			delete(broadcast_resync_inflight, tag)
-		}
-	}
-	expired := now() - broadcast_resync_expiry
-	for tag, request := range broadcast_resync_requests {
-		if request.asked < expired {
-			delete(broadcast_resync_requests, tag)
-		}
-	}
+	broadcast_resync_inflight.expire(time.Now().Unix() - int64(broadcast_resync_timeout/time.Second))
+	broadcast_resync_requests.expire(now() - broadcast_resync_expiry)
 }
 
 // broadcast_resync_clear marks the stream's in-flight resync complete. Called
@@ -1698,7 +1804,7 @@ func broadcast_resync_sweep() {
 func broadcast_resync_clear(user, app, peer, entity, key string) {
 	broadcast_resync_lock.Lock()
 	defer broadcast_resync_lock.Unlock()
-	delete(broadcast_resync_inflight, broadcast_stream_tag(user, app, peer, entity, key))
+	broadcast_resync_inflight.remove(broadcast_stream_tag(user, app, peer, entity, key))
 }
 
 // broadcast_resync_jitter_maximum bounds the random delay before a resync

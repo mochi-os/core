@@ -1324,6 +1324,43 @@ func TestClientsAuthenticateAsSuspensionLifts(t *testing.T) {
 		t.Errorf("THE POINT: the session asked to come back = %d %v", status, body)
 	}
 
+	// So is a request whose read of the token, of where its account is
+	// reached or of the account failed, rather than told its token is
+	// unknown, on which a client discards its session and its keys.
+	unreadable := func(db *DB, table string, view string) func() {
+		db.exec("alter table " + table + " rename to " + table + "_away")
+		db.exec("create view " + table + " as " + view + " from (select *, 1 as overflow from " + table + "_away)")
+		return func() {
+			db.exec("drop view " + table)
+			db.exec("alter table " + table + "_away rename to " + table)
+		}
+	}
+	overflow := "abs(-9223372036854775807 - overflow)"
+	networks_database().exec("insert into standins (id, domain, entity, name, user, created) values ('@standing:example.com', 'example.com', 'e', 'Standing', 'u', 1)")
+	for _, read := range []struct {
+		name  string
+		db    *DB
+		table string
+		view  string
+	}{
+		{"token", users, "tokens", "select hash, user, app, name, scopes, action, entity, created, " + overflow + " as expires, kind, client, account, network, jkt, refresh, device, scram, password"},
+		// The domain kept a Matrix domain by a stand-in on it, so the request
+		// reaches the read of where its account is reached.
+		{"account's domain", networks_database(), "actors", "select id, user, network, domain, " + overflow + " as deleted"},
+		{"account", db_user_brief(alice, "user"), "accounts", "select id, type, label, identifier, data, created, " + overflow + " as verified, enabled"},
+	} {
+		restore := unreadable(read.db, read.table, read.view)
+		status, body := whoami()
+		restore()
+		if status != 503 || body["errcode"] != "M_UNKNOWN" {
+			t.Errorf("THE POINT: a request whose read of the %s failed = %d %v", read.name, status, body)
+		}
+		if status, body := whoami(); status != 200 {
+			t.Errorf("THE POINT: the session asked to come back after the %s = %d %v", read.name, status, body)
+		}
+	}
+	networks_database().exec("delete from standins where id='@standing:example.com'")
+
 	user_suspend(alice.UID)
 	saved := clients_deciding
 	t.Cleanup(func() { clients_deciding = saved })
@@ -1344,6 +1381,19 @@ func TestClientsAuthenticateAsSuspensionLifts(t *testing.T) {
 	}
 	if status, body := whoami(); status != 200 {
 		t.Errorf("THE POINT: the session once the suspension was lifted = %d %v", status, body)
+	}
+
+	// A suspended user signing out whose account cannot be read is asked to
+	// come back, not answered as the locked request the sign-out is not.
+	user_suspend(alice.UID)
+	restore := unreadable(db_user_brief(alice, "user"), "accounts", "select id, type, label, identifier, data, created, "+overflow+" as verified, enabled")
+	status, body = clients_request(t, laptop, "POST", "/_matrix/client/v3/logout", map[string]any{})
+	restore()
+	if status != 503 || body["errcode"] != "M_UNKNOWN" {
+		t.Errorf("THE POINT: a suspended user's sign-out whose read of the account failed = %d %v", status, body)
+	}
+	if status, body := clients_request(t, laptop, "POST", "/_matrix/client/v3/logout", map[string]any{}); status != 200 {
+		t.Errorf("CONTROL: the suspended user's sign-out = %d %v", status, body)
 	}
 }
 
@@ -2635,6 +2685,19 @@ func TestClientsSliding(t *testing.T) {
 		t.Errorf("THE POINT: what is new = %v", waited)
 	}
 	next := waited["pos"].(string)
+
+	// A room asked with no timeline is given where paging back starts, and
+	// paging from there gives its newest event first.
+	_, bare := clients_sliding(t, r, "", 0, map[string]any{"conn_id": "bare", "room_subscriptions": map[string]any{string(older.RoomID): map[string]any{"timeline_limit": 0}}})
+	entry, _ = bare["rooms"].(map[string]any)[string(older.RoomID)].(map[string]any)
+	if entry == nil || entry["prev_batch"] == nil {
+		t.Fatalf("CONTROL: a room asked with no timeline = %v", bare)
+	}
+	status, paged := clients_request(t, r, "GET", "/_matrix/client/v3/rooms/"+url.PathEscape(string(older.RoomID))+"/messages?dir=b&limit=1&from="+url.QueryEscape(fmt.Sprint(entry["prev_batch"])), nil)
+	chunk, _ := paged["chunk"].([]any)
+	if status != 200 || len(chunk) != 1 || chunk[0].(map[string]any)["content"].(map[string]any)["body"] != "news" {
+		t.Errorf("THE POINT: paging back from a room given no timeline = %d %v, want its newest event", status, paged)
+	}
 
 	// The previous position is answered again; an unknown one is refused.
 	if status, again := clients_sliding(t, r, position, 0, map[string]any{"conn_id": "main"}); status != 200 || again["rooms"].(map[string]any)[string(older.RoomID)] == nil {
@@ -4287,9 +4350,10 @@ func TestClientsInvitationOutlivesInviter(t *testing.T) {
 // refused before it is read; one the room refuses, from a server with no one
 // in it, leaves nothing here that shows the room or marks it one-to-one; one
 // it takes is declined for good. One to a room no one here is in, in a
-// version this server does not implement, is refused; the first of two
-// servers' invitations to such a room stands, the second neither kept, told
-// nor able to withdraw the first.
+// version this server does not implement, is refused; two servers'
+// invitations to such a room are each kept and told, each withdrawn by its
+// own sender alone, and a join is tried through the room's own server where
+// the latest invitation's is not in the room.
 func TestClientsInvitationsHeld(t *testing.T) {
 	alice, root := create_clients_test_env(t)
 	log := &inbound_log{}
@@ -4371,7 +4435,8 @@ func TestClientsInvitationsHeld(t *testing.T) {
 	if status, body := put(r, elsewhere, invite(r, gomatrixserverlib.RoomVersionPseudoIDs, bob, elsewhere, spec.Invite, []string{}, []string{})); status != 400 || body["errcode"] != "M_INCOMPATIBLE_ROOM_VERSION" || held(elsewhere) {
 		t.Errorf("THE POINT: an invitation in a version this server does not implement = %d %v", status, body)
 	}
-	// The first of two servers' invitations stands.
+	// Each of two servers' invitations is kept and told: nothing here says
+	// which sender is in the room.
 	away := r.room("Away", "invite")
 	status, body := put(r, away, r.event(away, bob, spec.MRoomMember, &invitee, map[string]any{"membership": spec.Invite}))
 	if status != 200 {
@@ -4388,15 +4453,87 @@ func TestClientsInvitationsHeld(t *testing.T) {
 	if status, body := put(stranger, away, invite(stranger, gomatrixserverlib.RoomVersionV10, mallory, away, spec.Invite, []string{}, []string{})); status != 200 || body["event"] == nil {
 		t.Errorf("a second server's invitation = %d %v, want it countersigned", status, body)
 	}
-	if row, _ := networks_database().row("select sender from invites where room=? and user=?", away, invitee); row_string(row, "sender") != bob {
-		t.Errorf("THE POINT: the invitation kept = %v, want bob's", row)
+	senders := func(room string) []string {
+		rows, _ := networks_database().rows("select sender from invites where room=? and user=?", room, invitee)
+		var out []string
+		for _, row := range rows {
+			out = append(out, row_string(row, "sender"))
+		}
+		slices.Sort(out)
+		return out
 	}
-	if told := log.matching(func(e map[string]any) bool { return e["kind"] == "invite" && e["conversation"] == away }); len(told) != 1 {
-		t.Errorf("THE POINT: invitations told = %v, want bob's alone", told)
+	if kept := senders(away); !slices.Equal(kept, []string{bob, mallory}) {
+		t.Errorf("THE POINT: the invitations kept are from %v, want bob's and mallory's", kept)
+	}
+	if told := log.matching(func(e map[string]any) bool { return e["kind"] == "invite" && e["conversation"] == away }); len(told) != 2 {
+		t.Errorf("THE POINT: invitations told = %v, want bob's and mallory's", told)
+	}
+	// Each sender withdraws their own alone: someone who sent none withdraws
+	// nothing, and mallory's withdrawal leaves bob's standing, root still
+	// invited.
+	eve := stranger.user("eve")
+	refused := invite(stranger, gomatrixserverlib.RoomVersionV10, eve, away, spec.Leave, []string{}, []string{})
+	if result, _ := stranger.push(t, "refused", refused)[refused.EventID()].(map[string]any); result["error"] == nil || len(senders(away)) != 2 {
+		t.Errorf("THE POINT: someone who invited no one withdrew an invitation: %v, kept from %v", result, senders(away))
 	}
 	withdrawal := invite(stranger, gomatrixserverlib.RoomVersionV10, mallory, away, spec.Leave, []string{}, []string{})
-	if result, _ := stranger.push(t, "withdrawal", withdrawal)[withdrawal.EventID()].(map[string]any); result["error"] == nil || !held(away) {
-		t.Errorf("THE POINT: the second server withdrew the first's invitation: %v, kept %v", result, held(away))
+	if result, _ := stranger.push(t, "withdrawal", withdrawal)[withdrawal.EventID()].(map[string]any); result == nil || result["error"] != nil || !slices.Equal(senders(away), []string{bob}) {
+		t.Errorf("THE POINT: mallory's withdrawal of her own invitation = %v, kept from %v, want bob's alone", result, senders(away))
+	}
+	if left := log.matching(func(e map[string]any) bool {
+		return e["kind"] == "room" && e["conversation"] == away && e["left"] == true
+	}); len(left) != 0 {
+		t.Errorf("THE POINT: root told he left a room bob's invitation to stands: %v", left)
+	}
+
+	// A join is made through the latest invitation's server, and where that
+	// server is not in the room, through the room's own.
+	pair := r.room("Pair", "invite")
+	status, body = put(r, pair, r.event(pair, bob, spec.MRoomMember, &invitee, map[string]any{"membership": spec.Invite}))
+	if status != 200 {
+		t.Fatalf("invite = %d %v", status, body)
+	}
+	if countersigned, err = r.version.NewEventFromUntrustedJSON(mustjson(body["event"])); err != nil {
+		t.Fatal(err)
+	}
+	r.lock.Lock()
+	r.take(countersigned)
+	r.lock.Unlock()
+	if status, body := put(stranger, pair, invite(stranger, gomatrixserverlib.RoomVersionV10, mallory, pair, spec.Invite, []string{}, []string{})); status != 200 {
+		t.Fatalf("CONTROL: mallory's invitation = %d %v", status, body)
+	}
+	networks_database().exec("update invites set created=created+60 where room=? and sender=?", pair, mallory)
+	if _, err := o.JoinRoomByID(ctx, id.RoomID(pair)); err != nil || rooms_membership(pair, invitee) != spec.Join {
+		t.Errorf("THE POINT: root's join with mallory's the latest invitation = %v, membership %q", err, rooms_membership(pair, invitee))
+	}
+	if held(pair) {
+		t.Errorf("THE POINT: invitations kept once root joined: %v", senders(pair))
+	}
+	// A decline goes through each invitation's server.
+	twice := r.room("Twice", "invite")
+	for _, sent := range []struct {
+		remote *matrix_remote
+		event  gomatrixserverlib.PDU
+	}{{r, r.event(twice, bob, spec.MRoomMember, &invitee, map[string]any{"membership": spec.Invite})}, {stranger, invite(stranger, gomatrixserverlib.RoomVersionV10, mallory, twice, spec.Invite, []string{}, []string{})}} {
+		if status, body := put(sent.remote, twice, sent.event); status != 200 {
+			t.Fatalf("CONTROL: an invitation to decline = %d %v", status, body)
+		}
+	}
+	if _, err := o.LeaveRoom(ctx, id.RoomID(twice)); err != nil {
+		t.Fatal(err)
+	}
+	for _, remote := range []*matrix_remote{r, stranger} {
+		remote.lock.Lock()
+		asked := slices.ContainsFunc(remote.asked, func(request string) bool {
+			return strings.Contains(request, "make_leave/"+url.PathEscape(twice)) || strings.Contains(request, "make_leave/"+twice)
+		})
+		remote.lock.Unlock()
+		if !asked {
+			t.Errorf("THE POINT: the decline was not sent through %s", remote.name)
+		}
+	}
+	if held(twice) {
+		t.Errorf("THE POINT: invitations kept once declined: %v", senders(twice))
 	}
 
 	// An invitation kept from before someone here joined the room speaks for
@@ -6186,6 +6323,9 @@ func TestRulesBounded(t *testing.T) {
 		{"conditions at the bound", "override", map[string]any{"actions": []any{}, "conditions": conditions(rules_conditions_maximum, "x")}, 200},
 		{"conditions past the bound", "override", map[string]any{"actions": []any{}, "conditions": conditions(rules_conditions_maximum+1, "x")}, 400},
 		{"a condition's pattern past the bound", "override", map[string]any{"actions": []any{}, "conditions": conditions(1, strings.Repeat("*a", rules_pattern_maximum))}, 400},
+		{"wildcards at the bound", "content", map[string]any{"actions": []any{}, "pattern": strings.Repeat("a*", rules_wildcards_maximum)}, 200},
+		{"wildcards past the bound", "content", map[string]any{"actions": []any{}, "pattern": strings.Repeat("a*", rules_wildcards_maximum+1)}, 400},
+		{"a condition's wildcards past the bound", "override", map[string]any{"actions": []any{}, "conditions": conditions(1, strings.Repeat("a?", rules_wildcards_maximum+1))}, 400},
 		{"actions within the size", "override", map[string]any{"actions": []any{strings.Repeat("a", rules_body_maximum/2)}, "conditions": conditions(1, "x")}, 200},
 		{"actions past the size", "override", map[string]any{"actions": []any{strings.Repeat("a", rules_body_maximum)}, "conditions": conditions(1, "x")}, 400},
 		{"a condition's value past the size", "override", map[string]any{"actions": []any{}, "conditions": []any{map[string]any{"kind": "event_property_is", "key": "content.body", "value": strings.Repeat("a", rules_body_maximum)}}}, 400},
@@ -6194,6 +6334,75 @@ func TestRulesBounded(t *testing.T) {
 			t.Errorf("THE POINT: a rule with %s = %d, want %d", c.name, status, c.status)
 		}
 	}
+	// The patterns of the user's own rules are bounded together, a rule
+	// replacing one of theirs counted in its place, a condition's pattern as
+	// a rule's own.
+	spent := 0
+	for _, list := range rules_rules("@root:example.com") {
+		for _, rule := range list {
+			if !rule.Default {
+				spent += rules_cost(rule.Pattern, rule.Conditions)
+			}
+		}
+	}
+	filled := func(i int) string {
+		return fmt.Sprintf("%03d", i) + strings.Repeat("b", rules_pattern_maximum-3)
+	}
+	n := 0
+	for ; spent+rules_pattern_maximum <= rules_budget; n++ {
+		if status := put("content", fmt.Sprintf("budget-%d", n), map[string]any{"actions": []any{}, "pattern": filled(n)}); status != 200 {
+			t.Fatalf("a rule within the budget = %d", status)
+		}
+		spent += rules_pattern_maximum
+	}
+	if status := put("content", "past-the-budget", map[string]any{"actions": []any{}, "pattern": filled(n)}); status != 400 {
+		t.Errorf("THE POINT: a rule taking the patterns past the budget = %d", status)
+	}
+	if status := put("override", "past-the-budget", map[string]any{"actions": []any{}, "conditions": conditions(1, filled(n))}); status != 400 {
+		t.Errorf("THE POINT: a rule whose condition takes the patterns past the budget = %d", status)
+	}
+	if status := put("content", "budget-0", map[string]any{"actions": []any{}, "pattern": filled(n)}); status != 200 {
+		t.Errorf("THE POINT: a rule replacing one of the user's at the budget = %d", status)
+	}
+	db := db_user_brief(root, "networks")
+	db.exec("delete from rules where user='@root:example.com' and id like 'budget-%'")
+	// Rules kept past the budget before it was set are left out as read.
+	for i := range rules_budget/rules_pattern_maximum + 2 {
+		db.exec("insert into rules (user, kind, id, priority, body, enabled) values ('@root:example.com', 'content', ?, ?, ?, 1)", fmt.Sprintf("kept-%d", i), i, json_encode(map[string]any{"actions": []any{}, "pattern": filled(i)}))
+	}
+	spent = 0
+	for _, list := range rules_rules("@root:example.com") {
+		for _, rule := range list {
+			if !rule.Default {
+				spent += rules_cost(rule.Pattern, rule.Conditions)
+			}
+		}
+	}
+	if spent > rules_budget {
+		t.Errorf("THE POINT: the rules read hold %d bytes of pattern, past the budget of %d", spent, rules_budget)
+	}
+	db.exec("delete from rules where user='@root:example.com' and id like 'kept-%'")
+	// A pattern searched for in a value, or one with wildcards, is matched
+	// against the value's window alone, a display name too.
+	far := strings.Repeat("x ", rules_window) + "alice"
+	near := "alice " + strings.Repeat("x ", rules_window)
+	if rules_word("alice", far) || rules_word("ali*", far) || rules_glob("*alice", far) {
+		t.Error("THE POINT: a pattern was matched past the value's window")
+	}
+	if !rules_word("alice", near) || !rules_word("ali*", near) || !rules_glob("alice*", near) || !rules_glob(strings.Repeat("x*", rules_wildcards_maximum/2), far) {
+		t.Error("a pattern within the value's window was not matched")
+	}
+	if rules_glob(strings.Repeat("x*", rules_wildcards_maximum+1), far) || rules_word(strings.Repeat("x*", rules_wildcards_maximum+1), far) {
+		t.Error("THE POINT: a pattern with more wildcards than a rule may hold was matched")
+	}
+	shown := &rules_context{fields: map[string]any{"content.body": far}, name: "alice"}
+	if shown.condition(map[string]any{"kind": "contains_display_name"}) {
+		t.Error("THE POINT: a display name was found past the value's window")
+	}
+	if cut := rules_windowed(strings.Repeat("a", rules_window-1) + "é"); len(cut) != rules_window-1 {
+		t.Errorf("the window cut a character: %d bytes", len(cut))
+	}
+
 	// A rule's actions, a default rule's too, are bounded the same way.
 	for _, rule := range []string{"override/.m.rule.master", "override/actions-within-the-size"} {
 		path := "/_matrix/client/v3/pushrules/global/" + rule + "/actions"
@@ -6206,7 +6415,6 @@ func TestRulesBounded(t *testing.T) {
 	}
 	// A rule kept past the size before rules were sized is left out, a
 	// default rule's change with it, and one kept as null is read as none.
-	db := db_user_brief(root, "networks")
 	large := json_encode(map[string]any{"actions": []any{strings.Repeat("a", rules_body_maximum)}, "conditions": []any{}})
 	db.exec("insert into rules (user, kind, id, priority, body, enabled) values ('@root:example.com', 'override', 'kept-large', 0, ?, 1)", large)
 	db.exec("update rules set body=? where user='@root:example.com' and kind='override' and id='.m.rule.master'", large)

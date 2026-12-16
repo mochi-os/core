@@ -352,6 +352,7 @@ func directories_evict(top windows.Handle, name string, alien *directories_alien
 		return err
 	}
 	trust.moved[len(trust.moved)-1].top = true
+	directories_inscribe(trust.places[len(trust.places)-1], name, trust.moved[len(trust.moved)-1])
 	return directories_evicted
 }
 
@@ -1319,6 +1320,65 @@ func ini_folder(path string) error {
 	return nil
 }
 
+// ini_strays removes from the directory holding path, mochi.conf at the
+// installer's path, each file at a name ini_create writes its copy under
+// (ini_temporary) that an interrupted start left: a regular file of one name
+// the server's accounts own, judged and deleted through one handle opened
+// relative to the walked directory. Anything else at such a name, which
+// another account may make, is passed over: the names ini_create writes are
+// random, so it stops nothing.
+func ini_strays(path string) {
+	_, trust, err := directories_present()
+	if err != nil {
+		return
+	}
+	_, folder, handle, _, err := ini_walk(path, trust)
+	if err != nil {
+		return
+	}
+	defer windows.CloseHandle(handle)
+	listed, err := directories_enumerate(handle, folder)
+	if err != nil {
+		return
+	}
+	for _, entry := range listed {
+		if !ini_temporary(path, entry.name) {
+			continue
+		}
+		stray, err := directories_relative(handle, entry.name, directories_reading|windows.DELETE, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE)
+		if err != nil {
+			continue
+		}
+		object, err := directories_examine(stray, trust)
+		if err == nil && object.persistent && !object.reparse() && object.attributes&(ini_directory|ini_device) == 0 && object.links == 1 && directories_trusted(object.owner, trust.owners) {
+			directories_remove(stray)
+		}
+		windows.CloseHandle(stray)
+	}
+}
+
+// ini_pending refuses to make mochi.conf at path, the installer's, while a
+// place an earlier start moved something beside it into is still pending
+// (directories_recall), naming each as ini_judged would: that start may have
+// moved the operator's own mochi.conf out and stopped before it said so, and
+// a configuration made from the default now would have the next start run
+// on it, with the operator's settings in a directory they are told to check.
+func ini_pending(path string) error {
+	_, trust, err := directories_present()
+	if err != nil {
+		return err
+	}
+	absolute, folder, handle, _, err := ini_walk(path, trust)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(handle)
+	trust.kept = absolute
+	defer trust.release()
+	directories_recall(handle, folder, filepath.Base(absolute), trust)
+	return directories_announced(nil, trust)
+}
+
 // ini_check refuses path, mochi.conf at the installer's path or the default
 // it is made from, as ini_judge does.
 func ini_check(path string) error {
@@ -1386,18 +1446,8 @@ func ini_judged(path string, secret bool, setting string, trust *directories_tru
 	if errors.As(refusal, &exposed) {
 		before := len(trust.moved)
 		err := directories_dispose(handle, name, path, directories_stranger(path, exposed.reason, directories_proprietor(object.owner, object.account), true), trust)
-		if moved := len(trust.moved); moved > before {
-			// mochi.conf goes back to its path; a file [files] domains
-			// names, into the data directory, the setting pointed at it.
-			move := &trust.moved[moved-1]
-			move.checked = ini_frozen(trust.places[len(trust.places)-1], move.place, name, trust)
-			move.copy, move.setting = absolute, setting
-			if setting != "" {
-				move.copy = ""
-				if move.checked != "" {
-					move.copy = ini_destination(name, trust)
-				}
-			}
+		if len(trust.moved) > before {
+			ini_returned(name, absolute, setting, true, trust)
 		}
 		return directories_announced(err, trust)
 	}
@@ -1410,15 +1460,42 @@ func ini_judged(path string, secret bool, setting string, trust *directories_tru
 		return directories_announced(err, trust)
 	}
 	switch moved := len(trust.moved); {
-	case moved > before && setting != "":
-		trust.moved[moved-1].setting = setting
-		trust.moved[moved-1].copy = ini_destination(name, trust)
-	case moved == before && secret:
+	case moved > before:
+		ini_returned(name, absolute, setting, false, trust)
+	case secret:
 		if err := directories_secret(path, object, trust.accounts); err != nil {
 			return directories_announced(err, trust)
 		}
 	}
 	return directories_announced(nil, trust)
+}
+
+// ini_frozen_maximum bounds the copy ini_frozen makes of what was moved.
+const ini_frozen_maximum = 16 << 20
+
+// ini_returned gives the last move trust made, of name, from absolute, a file
+// ini_judged moved out, its way back: own, the server's own file moved for
+// what another account could do to it (ini_exposed), or another account's,
+// which is put back only if the operator put it there. Either way the copy
+// the server made of it in its place (ini_frozen) is what the operator
+// checks and copies back, never what was moved, which that account may
+// still hold open and change after the check. mochi.conf and its default go
+// back to their path; a file [files] domains names, setting saying what
+// names it, into the data directory, the setting pointed at it, only from
+// such a copy. The place's record is written again with all of it
+// (directories_inscribe).
+func ini_returned(name, absolute, setting string, own bool, trust *directories_trust) {
+	place := trust.places[len(trust.places)-1]
+	move := &trust.moved[len(trust.moved)-1]
+	move.checked = ini_frozen(place, move.place, name, trust)
+	move.own, move.setting, move.copy = own, setting, absolute
+	if setting != "" {
+		move.copy = ""
+		if move.checked != "" {
+			move.copy = ini_destination(name, trust)
+		}
+	}
+	directories_inscribe(place, name, *move)
 }
 
 // ini_frozen copies name, moved into place, the place open as handle, at
@@ -1440,12 +1517,23 @@ func ini_frozen(handle windows.Handle, place, name string, trust *directories_tr
 	if err != nil || object.reparse() || object.directory() || object.attributes&ini_device != 0 {
 		return ""
 	}
+	// Another account's file is copied too, so its size is bounded: no
+	// configuration, certificate or key comes near it.
+	var information windows.ByHandleFileInformation
+	if windows.GetFileInformationByHandle(source, &information) != nil || int64(information.FileSizeHigh)<<32|int64(information.FileSizeLow) > ini_frozen_maximum {
+		return ""
+	}
 	frozen := name + "-checked"
 	destination := directories_join(place, frozen)
 	if err := directories_copy(source, directories_join(place, name), handle, frozen, destination, trust); err != nil {
 		return ""
 	}
 	return destination
+}
+
+// directories_base is the last name in path, a Windows path.
+func directories_base(path string) string {
+	return path[strings.LastIndexAny(path, `\/`)+1:]
 }
 
 // ini_elsewhere is what the operator uses instead of path, a configured file
@@ -3019,14 +3107,108 @@ func directories_expel(entry windows.Handle, name string, alien *directories_ali
 	if err != nil {
 		return directories_homeless(alien, holding, err, directories_held(err), directories_forbidden(err))
 	}
+	// Recorded before the move, so a start that stops between the two leaves
+	// the next one the way back (directories_recalled).
+	move := directories_movement{path: alien.path, reason: alien.reason, made: alien.made, place: place, restore: alien.restore, directory: directory}
+	record := directories_inscribe(made, name, move)
 	if err := directories_rename(entry, made, name); err != nil {
+		if record != "" {
+			directories_erase(made, record)
+		}
 		directories_remove(made)
 		windows.CloseHandle(made)
 		return directories_unmoved(alien, err, directories_held(err), directories_forbidden(err))
 	}
 	trust.places = append(trust.places, made)
-	trust.moved = append(trust.moved, directories_movement{path: alien.path, reason: alien.reason, made: alien.made, place: place, restore: alien.restore, directory: directory})
+	trust.moved = append(trust.moved, move)
 	return nil
+}
+
+// directories_inscribe writes the record of move, of name, into the place
+// open as place (directories_noting), replacing an earlier record of it, and
+// returns the record's name; empty when it could not be written, which stops
+// no move: a place without a record is named for the operator to check
+// before deleting anything (directories_reported). Only the server's
+// accounts can change a place.
+func directories_inscribe(place windows.Handle, name string, move directories_movement) string {
+	record := directories_record(name)
+	file, err := directories_relative(place, record, windows.GENERIC_WRITE|directories_reading, windows.FILE_OVERWRITE_IF, windows.FILE_NON_DIRECTORY_FILE)
+	if err != nil {
+		return ""
+	}
+	defer windows.CloseHandle(file)
+	data := directories_noting(move, name)
+	for written := 0; written < len(data); {
+		var count uint32
+		if err := windows.WriteFile(file, data[written:], &count, nil); err != nil || count == 0 {
+			return ""
+		}
+		written += int(count)
+	}
+	if err := windows.FlushFileBuffers(file); err != nil {
+		return ""
+	}
+	return record
+}
+
+// directories_erase deletes name, a file the server made in the directory
+// parent has open, through a handle of its own.
+func directories_erase(parent windows.Handle, name string) {
+	file, err := directories_relative(parent, name, directories_reading|windows.DELETE, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE)
+	if err != nil {
+		return
+	}
+	directories_remove(file)
+	windows.CloseHandle(file)
+}
+
+// directories_recollected is the move the record in the place open as
+// handle, at path, says went into it (directories_noted), and the name what
+// was moved has there, which held, what the place holds, must list: read
+// through a handle of its own, a regular file of one name the server's
+// accounts own, of at most directories_record_maximum bytes. The copy the
+// record names (ini_frozen) is kept only while the place still holds it, and
+// with it the copy's destination for a file [files] domains names. False
+// when the place holds no such record.
+func directories_recollected(handle windows.Handle, path string, held []directories_listed, trust *directories_trust) (directories_movement, string, bool) {
+	names := map[string]bool{}
+	for _, entry := range held {
+		names[strings.ToLower(entry.name)] = true
+	}
+	for _, record := range []string{"~record", "~record~"} {
+		if !names[record] {
+			continue
+		}
+		file, err := directories_relative(handle, record, directories_reading|windows.FILE_READ_DATA, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE)
+		if err != nil {
+			continue
+		}
+		object, err := directories_examine(file, trust)
+		data := []byte{}
+		if err == nil && !object.reparse() && object.links == 1 && directories_trusted(object.owner, trust.owners) {
+			buffer := make([]byte, directories_record_maximum+1)
+			for len(data) <= directories_record_maximum {
+				var read uint32
+				if windows.ReadFile(file, buffer[:directories_record_maximum+1-len(data)], &read, nil) != nil || read == 0 {
+					break
+				}
+				data = append(data, buffer[:read]...)
+			}
+		}
+		windows.CloseHandle(file)
+		move, name, ok := directories_noted(data, path)
+		if !ok || strings.EqualFold(name, record) || !names[strings.ToLower(name)] {
+			continue
+		}
+		if move.checked != "" && !names[strings.ToLower(name+"-checked")] {
+			move.checked = ""
+			if move.setting != "" {
+				move.copy = ""
+			}
+		}
+		return move, name, true
+	}
+	return directories_movement{}, "", false
 }
 
 // directories_announced is the refusal of the start trust judged when it
@@ -3047,7 +3229,40 @@ func directories_announced(err error, trust *directories_trust) error {
 		windows.CloseHandle(place)
 	}
 	trust.places = nil
-	return directories_reported(trust.moved, err)
+	reported := directories_reported(trust.moved, err)
+	// The whole report is also written where what it names was moved, which
+	// only the server's accounts and the administrators can read, so an event
+	// log entry can name it however many entries were moved (main_event).
+	var report *directories_report
+	if trust.haven != 0 && errors.As(reported, &report) {
+		report.file = directories_account(trust.haven, trust.refuge, reported.Error())
+		report.count = len(trust.moved)
+	}
+	return reported
+}
+
+// directories_account writes text, a start's report, to a new file of a
+// random name in the shelter open as haven, at refuge, and returns its path;
+// empty when it could not be written whole.
+func directories_account(haven windows.Handle, refuge, text string) string {
+	name := "report-" + directories_unique() + ".txt"
+	file, err := directories_relative(haven, name, windows.GENERIC_WRITE|directories_reading, windows.FILE_CREATE, windows.FILE_NON_DIRECTORY_FILE)
+	if err != nil {
+		return ""
+	}
+	defer windows.CloseHandle(file)
+	data := []byte(text + "\r\n")
+	for written := 0; written < len(data); {
+		var count uint32
+		if err := windows.WriteFile(file, data[written:], &count, nil); err != nil || count == 0 {
+			return ""
+		}
+		written += int(count)
+	}
+	if err := windows.FlushFileBuffers(file); err != nil {
+		return ""
+	}
+	return directories_join(refuge, name)
 }
 
 // directories_recall looks through the directory parent has open, at path,
@@ -3114,9 +3329,28 @@ func directories_recalled(shelter windows.Handle, holding, name string, trust *d
 		windows.CloseHandle(handle)
 		return
 	}
-	moved := held[0]
 	trust.places = append(trust.places, handle)
-	trust.moved = append(trust.moved, directories_movement{path: moved.name, place: place, made: directories_maker(handle, moved.name, trust), directory: moved.attributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0, earlier: true})
+	// The record the start that moved it wrote says what it was, why it was
+	// moved and the way back, as that start would have said.
+	if move, name, found := directories_recollected(handle, place, held, trust); found {
+		if made := directories_maker(handle, name, trust); made != "" {
+			move.made = made
+		}
+		trust.moved = append(trust.moved, move)
+		return
+	}
+	// Without one, what was moved is what is neither a record nor a copy the
+	// server made of it, and is named for the operator to check before
+	// deleting anything.
+	moved := held[0]
+	for _, entry := range held {
+		lower := strings.ToLower(entry.name)
+		if lower != "~record" && lower != "~record~" && !strings.HasSuffix(lower, "-checked") {
+			moved = entry
+			break
+		}
+	}
+	trust.moved = append(trust.moved, directories_movement{path: moved.name, place: place, made: directories_maker(handle, moved.name, trust), directory: moved.attributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0, earlier: true, unrecorded: true})
 }
 
 // directories_trusting is a directories_trust for accounts, the accounts

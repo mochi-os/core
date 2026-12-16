@@ -62,6 +62,7 @@ type message_record struct {
 	state   int
 	reason  string         // the refusal, in message_refused
 	waiting []reply_target // copies that arrived while it ran
+	entity  string         // the entity whose message made the record; "" for a broadcast announcement
 }
 
 // message_source is one peer's share of the records: its ids, oldest first.
@@ -147,13 +148,14 @@ func message_seen_evict() {
 // and settle with message_end; message_running adds reply to the copies waiting
 // on the one running, or, with a reason, finds no room for it and leaves the
 // caller to answer that; message_applied and message_refused say how the first
-// copy ended, reason being the refusal.
-func message_begin(id, peer string, reply reply_target) (int, string) {
+// copy ended, reason being the refusal. entity is the message's sender, kept on
+// a record this makes (message_own).
+func message_begin(id, peer, entity string, reply reply_target) (int, string) {
 	seen_messages_lock.Lock()
 	defer seen_messages_lock.Unlock()
 	record := seen_messages[id]
 	if record == nil {
-		message_record_add(id, peer, message_running)
+		message_record_add(id, peer, message_running).entity = entity
 		return message_new, ""
 	}
 	switch record.state {
@@ -181,6 +183,16 @@ func message_state(id string) (int, string) {
 		return message_new, ""
 	}
 	return record.state, record.reason
+}
+
+// message_own reports whether id's record was made by a message from entity:
+// a copy the sender itself sent again, rather than a frame carrying an id
+// another entity's message or a broadcast announcement made.
+func message_own(id, entity string) bool {
+	seen_messages_lock.Lock()
+	defer seen_messages_lock.Unlock()
+	record := seen_messages[id]
+	return record != nil && entity != "" && record.entity == entity
 }
 
 // message_end settles a message message_begin marked running, with the failure

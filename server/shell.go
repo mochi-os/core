@@ -475,7 +475,9 @@ func web_shell_token(c *gin.Context) {
 }
 
 // shell_domain is the domain route a page at path on host is served by, as a
-// frame's init carries it - its method, and for an entity route the entity's
+// frame's init carries it - its method; for an app or entity route the path
+// the route serves, ending "/", which a page outside the shell reads from its
+// mochi:domain meta (web_inject_meta_tags); and for an entity route the entity's
 // id, fingerprint and class - or nil where none serves it.
 func shell_domain(host string, address *url.URL) gin.H {
 	match := domain_serving(host, address)
@@ -483,6 +485,16 @@ func shell_domain(host string, address *url.URL) gin.H {
 		return nil
 	}
 	domain := gin.H{"method": match.route.Method}
+	if match.route.Method == "entity" || match.route.Method == "app" {
+		path := "/"
+		if match.route.Path != "" {
+			path = match.route.Path
+			if !strings.HasSuffix(path, "/") {
+				path += "/"
+			}
+		}
+		domain["path"] = path
+	}
 	if match.route.Method == "entity" {
 		if e := entity_by_any(match.route.Target); e != nil {
 			domain["entity"] = e.ID

@@ -57,6 +57,17 @@ var (
 		window:  300,
 	}
 
+	// The sign-in steps whose success is what is bounded, never given back
+	// (rate_limit_login_charge): the first step, a code request and a passkey
+	// or provider sign-in's begin. 30 a minute per address, sized for many
+	// people signing in behind one address, each spending two or three, and
+	// apart from rate_limit_login, so neither use starves the other.
+	rate_limit_starts = &rate_limiter{
+		entries: make(map[string]*rate_limit_entry),
+		limit:   30,
+		window:  60,
+	}
+
 	// Matrix profile lookups of someone on another server made without
 	// signing in, which the specification lets anyone make: 30 per minute
 	// per address. Each has this server resolve and reach a server the caller
@@ -82,6 +93,15 @@ var (
 		entries: make(map[string]*rate_limit_entry),
 		limit:   100,
 		window:  1,
+	}
+
+	// Claims verified and entity proofs signed on /mochi/2/messages: 6,000 a
+	// minute per peer across all its streams (Receiver.sign). The per-stream
+	// budgets bound one stream, and a peer may open rate_limit_p2p's streams.
+	rate_limit_p2p_signatures = &rate_limiter{
+		entries: make(map[string]*rate_limit_entry),
+		limit:   6000,
+		window:  60,
 	}
 
 	// Pubsub inbound rate limiter: 20 per second per peer. Applies to
@@ -941,13 +961,12 @@ func rate_limit_flight_release(address string) {
 
 // rate_limit_flight_middleware refuses a request from an address that already
 // has rate_limit_flight_maximum in flight, and counts each other one until its
-// handler returns. A websocket is not counted: it is held for the life of the
-// connection by design, and each user may hold only websockets_maximum.
+// handler returns, or, for a websocket, until it is accepted
+// (rate_limit_flight_leave): a websocket is held for the life of the
+// connection by design, and each user may hold only websockets_maximum. A
+// request's Upgrade header exempts nothing by itself: one nothing upgrades is
+// counted to its end like any other.
 func rate_limit_flight_middleware(c *gin.Context) {
-	if c.GetHeader("Upgrade") != "" {
-		c.Next()
-		return
-	}
 	address := rate_limit_client_key(c)
 	if !rate_limit_flight_take(address, rate_limit_flight_maximum) {
 		audit_rate_limit(rate_limit_client_ip(c), "flight")
@@ -955,8 +974,26 @@ func rate_limit_flight_middleware(c *gin.Context) {
 		c.Abort()
 		return
 	}
-	defer rate_limit_flight_release(address)
+	var once sync.Once
+	release := func() { once.Do(func() { rate_limit_flight_release(address) }) }
+	c.Set(rate_limit_flight_key, release)
+	defer release()
 	c.Next()
+}
+
+// rate_limit_flight_key is where rate_limit_flight_middleware leaves a
+// request's release in its context.
+const rate_limit_flight_key = "rate_limit_flight_release"
+
+// rate_limit_flight_leave gives back the in-flight count of a request whose
+// connection a websocket handler has just accepted, once however often it is
+// called.
+func rate_limit_flight_leave(c *gin.Context) {
+	if value, found := c.Get(rate_limit_flight_key); found {
+		if release, ok := value.(func()); ok {
+			release()
+		}
+	}
 }
 
 // Per-account login throttle for the guessable factors, keyed by uid so it
@@ -1203,9 +1240,94 @@ func account_failures_clear(uid string) {
 	db_open("db/sessions.db").exec("delete from failures where user=?", uid)
 }
 
-// account_failures_sweep drops the counts already forgotten.
+// account_failures_sweep drops the counts already forgotten, and the
+// authenticator locks whose run and trips are.
 func account_failures_sweep() {
-	db_open("db/sessions.db").exec_bg("failures sweep", "delete from failures where updated<?", now()-account_failures_expiry)
+	cutoff := now() - account_failures_expiry
+	sessions := db_open("db/sessions.db")
+	sessions.exec_bg("failures sweep", "delete from failures where updated<?", cutoff)
+	sessions.exec_bg("lockouts sweep", "delete from lockouts where updated<? and expires<?", cutoff, cutoff)
+}
+
+// An authenticator code made after another factor proved the sign-in is still
+// a guess, and whoever makes it already holds that factor (the account's
+// mailbox, its provider, or its passkey), which clears the failures count. So
+// those codes have a run of their own in lockouts, which no other factor
+// clears: once account_failures_maximum are wrong in a row the authenticator
+// is refused for account_lockout_base, doubling with each further trip up to
+// account_lockout_maximum, and the owner is told by email. A right code ends
+// the run but not the trips, which are forgotten account_failures_expiry after
+// the last lock ends with no wrong code since. Variables, not constants, so
+// tests can adjust them.
+var (
+	account_lockout_base    int64 = 3600   // seconds
+	account_lockout_maximum int64 = 604800 // seconds
+)
+
+// account_lockout_until answers when the authenticator lock on an account
+// ends, or 0 when it is not locked. A lock that cannot be read is taken as
+// held: it is a refusal that could not be checked.
+func account_lockout_until(uid string) int64 {
+	if uid == "" {
+		return 0
+	}
+	row, err := db_open("db/sessions.db").row("select expires from lockouts where user=? and expires>?", uid, now())
+	if err != nil {
+		warn("Authenticator lock for %q could not be read: %v", uid, err)
+		return now() + account_lockout_base
+	}
+	if row == nil {
+		return 0
+	}
+	return row_int(row, "expires")
+}
+
+// account_lockout_length is how long the trips'th lock lasts.
+func account_lockout_length(trips int64) int64 {
+	length := account_lockout_base
+	for i := int64(1); i < trips && length < account_lockout_maximum; i++ {
+		length *= 2
+	}
+	return min(length, account_lockout_maximum)
+}
+
+// account_lockout_add counts one wrong authenticator code made after another
+// factor, and answers when the lock it tripped ends, or 0 when it tripped
+// none. A run and its trips long forgotten start again.
+func account_lockout_add(uid string) int64 {
+	if uid == "" {
+		return 0
+	}
+	moment := now()
+	cutoff := moment - account_failures_expiry
+	sessions := db_open("db/sessions.db")
+	row, err := sessions.row("insert into lockouts (user, count, trips, expires, updated) values (?, 1, 0, 0, ?) on conflict(user) do update set count=case when lockouts.updated<? and lockouts.expires<? then 1 else lockouts.count+1 end, trips=case when lockouts.updated<? and lockouts.expires<? then 0 else lockouts.trips end, updated=excluded.updated returning count, trips",
+		uid, moment, cutoff, cutoff, cutoff, cutoff)
+	if err != nil || row == nil {
+		warn("Authenticator run for %q could not be counted: %v", uid, err)
+		return 0
+	}
+	if row_int(row, "count") < int64(account_failures_maximum) {
+		return 0
+	}
+	trips := row_int(row, "trips") + 1
+	expires := moment + account_lockout_length(trips)
+	// Only the guess that reached the run trips it, however many arrive
+	// together: the others find the count already started again.
+	row, err = sessions.row("update lockouts set count=0, trips=?, expires=?, updated=? where user=? and count>=? returning trips", trips, expires, moment, uid, account_failures_maximum)
+	if err != nil || row == nil {
+		return 0
+	}
+	return expires
+}
+
+// account_lockout_clear ends the run after a right authenticator code; the
+// trips stay, so a guesser the owner interrupts meets the next lock doubled.
+func account_lockout_clear(uid string) {
+	if uid == "" {
+		return
+	}
+	db_open("db/sessions.db").exec_bg("lockout clear", "update lockouts set count=0 where user=?", uid)
 }
 
 // rate_limit_password charges one password tried at another network's sign-in
@@ -1265,7 +1387,7 @@ func rate_limit_password_retry(ip string, domain string) int {
 // buys no more of them.
 func rate_limit_login_middleware(c *gin.Context) {
 	key := rate_limit_client_key(c)
-	if !rate_limit_login_admit(c, key) {
+	if !rate_limit_login_admit(c, rate_limit_login, key) {
 		return
 	}
 
@@ -1276,26 +1398,30 @@ func rate_limit_login_middleware(c *gin.Context) {
 	}
 }
 
-// rate_limit_login_charge is rate_limit_login_middleware for the routes whose
-// success is itself what the limit bounds, so it is never given back: the
-// first step answers for any address whether it has an account and which
-// factors it signs in with, a code request mails the address it names, and a
-// passkey or provider sign-in's begin stores a ceremony for anyone who asks.
+// rate_limit_login_charge bounds the sign-in routes whose success is itself
+// what is bounded, so it is never given back: the first step answers for any
+// address whether it has an account and which factors it signs in with, a
+// code request mails the address it names, and a passkey or provider sign-in's
+// begin stores a ceremony for anyone who asks. They are charged to
+// rate_limit_starts, apart from the failures rate_limit_login counts, so
+// honest sign-ins from a shared address leave room for a mistyped code, and
+// wrong codes for the people starting.
 func rate_limit_login_charge(c *gin.Context) {
-	if rate_limit_login_admit(c, rate_limit_client_key(c)) {
+	if rate_limit_login_admit(c, rate_limit_starts, rate_limit_client_key(c)) {
 		c.Next()
 	}
 }
 
-// rate_limit_login_admit charges one request to the address's sign-in limit,
-// answering the refusal and auditing the address once it has had its tries.
-func rate_limit_login_admit(c *gin.Context, key string) bool {
-	if rate_limit_login.allow(key) {
+// rate_limit_login_admit charges one request to limiter, the address's
+// sign-in limit, answering the refusal and auditing the address once it has
+// had its tries.
+func rate_limit_login_admit(c *gin.Context, limiter *rate_limiter, key string) bool {
+	if limiter.allow(key) {
 		return true
 	}
 	ip := rate_limit_client_ip(c)
 	audit_rate_limit(ip, "login")
-	audit_repeated_failures(ip, rate_limit_login.limit, "login")
+	audit_repeated_failures(ip, limiter.limit, "login")
 	respond_error(c, http.StatusTooManyRequests, "too_many_login_attempts_please_try_again_later", "errors.too_many_logins", nil)
 	c.Abort()
 	return false
@@ -1331,10 +1457,12 @@ func ratelimit_sweep() {
 	account_stepup.cleanup()
 	account_failures_sweep()
 	rate_limit_login.cleanup()
+	rate_limit_starts.cleanup()
 	rate_limit_code.cleanup()
 	rate_limit_verification.cleanup()
 	rate_limit_verification_sender.cleanup()
 	rate_limit_p2p.cleanup()
+	rate_limit_p2p_signatures.cleanup()
 	rate_limit_pubsub_in.cleanup()
 	rate_limit_pubsub_host.cleanup()
 	rate_limit_pubsub_control.cleanup()
@@ -1359,6 +1487,8 @@ func ratelimit_sweep() {
 	rate_limit_broadcast_app.cleanup()
 	rate_limit_broadcast_resync.cleanup()
 	rate_limit_git_archive.cleanup()
+	domains_automatic_lookups.cleanup()
+	domains_automatic_share.cleanup()
 	// Keyed on values a caller chooses, so the map grows from remote
 	// input until swept. rate_limit_stream_client is keyed on the app
 	// AND the client address, so its ceiling is the address space.

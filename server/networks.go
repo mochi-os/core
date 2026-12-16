@@ -1011,8 +1011,20 @@ type network_reservation struct {
 	address  string
 	lock     sync.Mutex
 	taken    map[string]int
+	charged  map[string][]string
 	verified map[string]bool
 	settled  bool
+}
+
+// charge records a request to host charged to the strangers' budget for it
+// (rate_limit_provoked) under key, to be given back if the request verifies
+// as the host's own (verify).
+func (r *network_reservation) charge(host string, key string) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	if !r.settled && !r.verified[host] {
+		r.charged[host] = append(r.charged[host], key)
+	}
 }
 
 // take takes a unit for a request to host, saying whether one was taken, or
@@ -1120,12 +1132,21 @@ func (r *network_reservation) holding(host string) int {
 }
 
 // verify gives back what the request took for host, now that it has
-// verified as the host's own.
+// verified as the host's own: its units of the address's share, and what it
+// spent of the strangers' budget for the host, charged instead to the
+// server's own budget for it (rate_limit_host), as its later requests there
+// are (network_admit). So strangers at any number of addresses exhaust only
+// the strangers' budget, never what the host's own server needs.
 func (r *network_reservation) verify(host string) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 	network_pending_end(host+"|"+r.address, r.taken[host], true)
 	delete(r.taken, host)
+	for _, key := range r.charged[host] {
+		rate_limit_provoked.refund(key)
+		rate_limit_host.spend(strings.TrimSuffix(key, "|provoked"), 1)
+	}
+	delete(r.charged, host)
 	r.verified[host] = true
 }
 
@@ -1180,6 +1201,7 @@ func (r *network_reservation) settle() {
 		network_pending_end(host+"|"+r.address, n, false)
 	}
 	r.taken = map[string]int{}
+	r.charged = map[string][]string{}
 	r.settled = true
 }
 
@@ -1269,7 +1291,7 @@ func network_provoker_context(ctx context.Context, address string, sender bool) 
 	}
 	provoker := network_provoker{address: address}
 	if sender && address != "" {
-		provoker.reservation = &network_reservation{address: address, taken: map[string]int{}, verified: map[string]bool{}}
+		provoker.reservation = &network_reservation{address: address, taken: map[string]int{}, charged: map[string][]string{}, verified: map[string]bool{}}
 	}
 	return context.WithValue(ctx, network_provoked_key{}, provoker)
 }
@@ -1538,7 +1560,10 @@ func network_send(ctx context.Context, user *User, network string, key string, r
 // members here talk through it. A stranger at a known address spends their
 // own share first, so one refused there leaves the host's budget as it was;
 // a sender's request takes a unit of it, given back where the host's budget
-// refuses the request after all, or the request verifies as the host's own.
+// refuses the request after all, or the request verifies as the host's own;
+// one verified as the host's own is charged to the server's own budget for
+// the host, and what it spent of the strangers' before it verified moves
+// there too (network_reservation.verify).
 // A redirect on the host a fetch was admitted to, the fetch's hop-th there
 // (zero for the fetch's own request), takes its unit of a sender's share as
 // network_reservation.hop does, and is charged to the host's budget as any
@@ -1547,13 +1572,14 @@ func network_admit(ctx context.Context, host string, key string, hop int) error 
 	if domain_served(host) {
 		return nil
 	}
-	limiter, what := rate_limit_host, "requests per minute to "+host
+	own, owned := rate_limit_host, "requests per minute to "+host
+	limiter, base, what := own, key, owned
 	provoker, provoked := network_provoker_of(ctx)
 	address := provoker.address
 	if provoked {
 		limiter, key, what = rate_limit_provoked, key+"|provoked", "requests per minute others caused to "+host
 	}
-	held := false
+	held, verified := false, false
 	var err error
 	switch share := key + "|" + address; {
 	case !provoked || address == "":
@@ -1561,18 +1587,29 @@ func network_admit(ctx context.Context, host string, key string, hop int) error 
 		if held, err = provoker.reservation.hop(host, hop <= network_hop_allowance); err != nil {
 			return err
 		}
+		verified = !held
 	case provoker.reservation != nil:
 		if held, err = provoker.reservation.take(ctx, host); err != nil {
 			return err
 		}
+		verified = !held
 	case !limiter.admit(share, network_share):
 		return &RateLimitError{Retry: limiter.retry(share), detail: strconv.Itoa(network_share) + " requests per minute " + address + " caused to " + host}
+	}
+	// A sender's request verified as the host's own server is charged to
+	// the server's own budget for the host, not the strangers': what
+	// strangers spend never holds back the host's own deliveries.
+	if verified {
+		limiter, key, what = own, base, owned
 	}
 	if !limiter.allow(key) {
 		if held {
 			provoker.reservation.give(host)
 		}
 		return rate_limit_refuse(limiter, key, what)
+	}
+	if held {
+		provoker.reservation.charge(host, key)
 	}
 	return nil
 }

@@ -227,26 +227,44 @@ func TestLoginLimitCountsFailuresOnly(t *testing.T) {
 }
 
 // The sign-in's first step and the code request are charged for every answer:
-// a success there is the probe or the mail the limit bounds.
+// a success there is the probe or the mail the limit bounds. They have a limit
+// of their own, apart from the failures rate_limit_login counts, so neither
+// spends the other's.
 func TestLoginChargeCountsSuccesses(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	saved := rate_limit_login
+	saved, starts := rate_limit_login, rate_limit_starts
 	rate_limit_login = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 3, window: 300}
-	t.Cleanup(func() { rate_limit_login = saved })
+	rate_limit_starts = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 5, window: 60}
+	t.Cleanup(func() { rate_limit_login, rate_limit_starts = saved, starts })
 	engine := gin.New()
 	engine.POST("/", rate_limit_login_charge, func(c *gin.Context) { c.Status(http.StatusOK) })
-	send := func() int {
+	engine.POST("/verify", rate_limit_login_middleware, func(c *gin.Context) { c.Status(http.StatusUnauthorized) })
+	send := func(path string) int {
 		w := httptest.NewRecorder()
-		engine.ServeHTTP(w, httptest.NewRequest("POST", "/", nil))
+		engine.ServeHTTP(w, httptest.NewRequest("POST", path, nil))
 		return w.Code
 	}
-	for i := 0; i < 3; i++ {
-		if code := send(); code != http.StatusOK {
-			t.Fatalf("CONTROL: request %d within the limit: %d", i, code)
+	for i := 0; i < 5; i++ {
+		if code := send("/"); code != http.StatusOK {
+			t.Fatalf("THE POINT: start %d within its own limit, past the failures' limit: %d", i, code)
 		}
 	}
-	if code := send(); code != http.StatusTooManyRequests {
+	if code := send("/"); code != http.StatusTooManyRequests {
 		t.Errorf("THE POINT: successes past the limit were not refused: %d", code)
+	}
+	// The starts spent none of the failures' limit, nor the failures any of
+	// the starts'.
+	for i := 0; i < 3; i++ {
+		if code := send("/verify"); code != http.StatusUnauthorized {
+			t.Errorf("THE POINT: wrong code %d after the starts were spent got %d, want 401", i, code)
+		}
+	}
+	if code := send("/verify"); code != http.StatusTooManyRequests {
+		t.Errorf("a wrong code past the failures' limit got %d, want 429", code)
+	}
+	rate_limit_starts = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 5, window: 60}
+	if code := send("/"); code != http.StatusOK {
+		t.Errorf("THE POINT: a start after the failures were spent got %d, want 200", code)
 	}
 }
 

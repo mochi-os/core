@@ -104,12 +104,18 @@ func token_delete(hash string) bool {
 	users := db_open("db/users.db")
 	sessions := db_open("db/sessions.db")
 	rows, _ := users.rows("select hash from tokens where password=?", hash)
-	for _, row := range rows {
-		sessions.exec("delete from accesses where hash=?", row_string(row, "hash"))
-	}
 	ended, _ := users.rows("select hash, user from tokens where (hash=? or password=?) and kind=? and network='fediverse'", hash, hash, token_signin)
-	users.exec("delete from tokens where hash=? or password=?", hash, hash)
-	sessions.exec("delete from accesses where hash=?", hash)
+	// A delete refused (a busy or full database) answers false, and ends
+	// nothing the token still opens; it never panics, as the hourly sweep
+	// (tokens_sweep) calls this on a goroutine of its own.
+	if err := users.exec_e("delete from tokens where hash=? or password=?", hash, hash); err != nil {
+		warn("Token %q could not be deleted: %v", hash, err)
+		return false
+	}
+	for _, row := range rows {
+		sessions.exec_bg("token delete", "delete from accesses where hash=?", row_string(row, "hash"))
+	}
+	sessions.exec_bg("token delete", "delete from accesses where hash=?", hash)
 	xmpp_password_ended(hash)
 	for _, row := range ended {
 		mastodon_token_ended(row_string(row, "user"), row_string(row, "hash"))
@@ -117,10 +123,11 @@ func token_delete(hash string) bool {
 	return true
 }
 
-// tokens_manager sweeps ended sign-ins every hour.
+// tokens_manager sweeps ended sign-ins every hour, each pass under guard so a
+// write that fails in what a deletion ends costs that pass, not the server.
 func tokens_manager() {
 	for range time.Tick(time.Hour) {
-		tokens_sweep()
+		guard("tokens sweep", nil, tokens_sweep)
 	}
 }
 

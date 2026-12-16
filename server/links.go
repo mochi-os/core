@@ -327,13 +327,13 @@ func delivery_xmpp(db *DB, d *delivery) delivery_outcome {
 	}
 	s, err := xmpp_parse(d.Body)
 	if err != nil {
-		db.exec("delete from deliveries where id=?", d.ID)
+		db.exec_bg("delivery", "delete from deliveries where id=?", d.ID)
 		return delivery_dropped
 	}
 	from, err := jid.Parse(s.get("from"))
 	to, err2 := jid.Parse(s.get("to"))
 	if err != nil || err2 != nil {
-		db.exec("delete from deliveries where id=?", d.ID)
+		db.exec_bg("delivery", "delete from deliveries where id=?", d.ID)
 		return delivery_dropped
 	}
 	if !network_enabled("xmpp") {
@@ -344,7 +344,7 @@ func delivery_xmpp(db *DB, d *delivery) delivery_outcome {
 	// account, and with it the domain, has gone since.
 	if !xmpp_sending(from.Domainpart()) || host_allowed(nil, "xmpp", to.Domainpart()) != nil {
 		debug("Delivery to %s dropped: %s is not served here, or is blocked", d.Address, from.Domainpart())
-		db.exec("delete from deliveries where id=?", d.ID)
+		db.exec_bg("delivery", "delete from deliveries where id=?", d.ID)
 		return delivery_dropped
 	}
 	if xmpp_local(to.Domainpart()) {
@@ -353,7 +353,7 @@ func delivery_xmpp(db *DB, d *delivery) delivery_outcome {
 	} else if !xmpp_confirmed(s, from, to) {
 		return delivery_failed_attempt(db, d, to.Domainpart()+" did not answer")
 	}
-	db.exec("delete from deliveries where id=?", d.ID)
+	db.exec_bg("delivery", "delete from deliveries where id=?", d.ID)
 	delivery_host_alive(d.Host)
 	delivery_sent.Add(1)
 	// An approval is followed by the account's presence, now the contact's
@@ -915,11 +915,12 @@ func xmpp_links_manager() {
 	}
 }
 
-// xmpp_links_upkeep is a pass of xmpp_links_manager.
+// xmpp_links_upkeep is a pass of xmpp_links_manager. Each account's part is
+// its own pass, so one whose database fails is passed over and the accounts
+// after it, and the rest of the pass, still run.
 func xmpp_links_upkeep() {
 	for _, a := range xmpp_hosted() {
-		db_user_brief(a.user, "networks").exec("delete from offline where account=? and created<?", a.id, now()-30*86400)
-		xmpp_pending_expire(a)
+		guard("XMPP upkeep of "+a.address.String(), nil, func() { xmpp_account_upkeep(a) })
 	}
 	xmpp_accepted_prune()
 	xmpp_written_prune()
@@ -943,4 +944,12 @@ func xmpp_links_upkeep() {
 		}
 		l.lock.Unlock()
 	}
+}
+
+// xmpp_account_upkeep is an account's part of xmpp_links_upkeep: the messages
+// kept for its clients past thirty days go, as do the subscription requests
+// it has not answered in as long.
+func xmpp_account_upkeep(a *xmpp_account) {
+	db_user_brief(a.user, "networks").exec_bg("XMPP offline expiry", "delete from offline where account=? and created<?", a.id, now()-30*86400)
+	xmpp_pending_expire(a)
 }

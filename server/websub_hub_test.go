@@ -176,6 +176,33 @@ func TestWebsubIntentIsAStrangers(t *testing.T) {
 	}
 }
 
+// A publish runs on a timer goroutine of its own, which a panic would end
+// with the process: a write it cannot make is reported, never a panic, and
+// an edition no delivery was queued for is not kept.
+func TestWebsubDistributeSurvivesARefusedWrite(t *testing.T) {
+	_, topic := create_websub_hub_topic(t)
+	reader := create_websub_reader(t)
+	db := networks_database()
+	websub_subscriber(topic, reader.server.URL+"/1", "s1")
+	db.exec("create trigger refuse before insert on dispatches begin select raise(fail, 'refused'); end")
+	func() {
+		defer func() {
+			if fault := recover(); fault != nil {
+				t.Fatalf("THE POINT: websub_distribute panicked on a write it could not make: %v", fault)
+			}
+		}()
+		websub_distribute(topic)
+	}()
+	if n := db.integer("select count(*) from editions where topic=?", topic); n != 0 {
+		t.Errorf("%d editions kept with no delivery queued for them", n)
+	}
+	db.exec("drop trigger refuse")
+	websub_distribute(topic)
+	if n := db.integer("select count(*) from dispatches where topic=?", topic); n != 1 {
+		t.Errorf("CONTROL: %d deliveries queued once the write was allowed, want 1", n)
+	}
+}
+
 // TestWebsubHubQueue: a publish keeps its document once and queues a
 // delivery to each subscriber, sending nothing itself; a publish while one
 // waits replaces it and lets the old document go; a failed delivery stays

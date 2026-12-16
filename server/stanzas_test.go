@@ -142,6 +142,12 @@ func create_xmpp_server_env(t *testing.T) *xmpp_env {
 		return d.DialContext(ctx, "tcp", address)
 	}
 	xmpp_pause = 200 * time.Millisecond
+	// A client's presence goes to its contacts, and their presence is asked
+	// for it, each time, as the tests of what goes where expect; the tests
+	// of how often set the intervals they test.
+	saved_presence, saved_probe := xmpp_presence_interval, xmpp_probe_interval
+	xmpp_presence_interval, xmpp_probe_interval = 0, 0
+	t.Cleanup(func() { xmpp_presence_interval, xmpp_probe_interval = saved_presence, saved_probe })
 
 	client, _ := net.Listen("tcp", "127.0.0.1:0")
 	server, _ := net.Listen("tcp", "127.0.0.1:0")

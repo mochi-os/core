@@ -596,6 +596,19 @@ func TestDeleteWaitsForARepack(t *testing.T) {
 		t.Errorf("THE POINT: the repository was deleted under a running repack (%v)", err)
 	case <-time.After(300 * time.Millisecond):
 	}
+	// #93: the delete waits holding nothing else, so the owner's pushes go
+	// on, and it has told the repack to stop.
+	if !early {
+		push := git_push_lock(owner.UID)
+		if !push.TryLock() {
+			t.Error("THE POINT: a delete waiting for a repack holds the owner's push lock")
+		} else {
+			push.Unlock()
+		}
+		if !git_repack_stopping(path) {
+			t.Error("THE POINT: a delete waiting for a repack did not tell it to stop")
+		}
+	}
 	close(release)
 	<-finished
 	if !early {
@@ -606,6 +619,64 @@ func TestDeleteWaitsForARepack(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Errorf("THE POINT: the deleted repository's directory is there after its repack closed (%v)", err)
+	}
+	if git_repack_stopping(path) {
+		t.Error("the delete left its stop mark behind")
+	}
+	// Polled: anything else that took the lock meanwhile (a repack the read
+	// started) lets it go on finding the repository gone.
+	kept := true
+	for deadline := time.Now().Add(5 * time.Second); kept && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		git_repository_locks.lock.Lock()
+		_, kept = git_repository_locks.entries[path]
+		git_repository_locks.lock.Unlock()
+	}
+	if kept {
+		t.Error("THE POINT: the deleted repository's lock is kept once nobody holds it")
+	}
+}
+
+// TestRepackStopsForADelete is #93: a repack of a repository git_delete is
+// removing stops between its steps and within the pack, writing nothing, so
+// the delete waits for it only briefly.
+func TestRepackStopsForADelete(t *testing.T) {
+	id, owner, repo, _ := read_env(t, "repackstops")
+	path := git_repo_path(owner, test_app, id)
+	read_branch(t, repo, "main", read_commit(t, repo, nil, read_snapshot(t, repo, map[string]read_file{"a": read_text("a"), "b": read_text("b")}), "first"))
+	loose := git_loose_count(path)
+	t.Cleanup(func() { git_repack_stops.Delete(path) })
+
+	git_repack_stops.Store(path, true)
+	if err := git_repack(path); !errors.Is(err, pack.ErrStopped) {
+		t.Errorf("THE POINT: a repack of a repository being deleted answered %v, want it stopped", err)
+	}
+
+	// Within the pack: the delta search and the writing ask too.
+	durable := git_durable{Filesystem: git_live{Filesystem: osfs.New(path)}, root: path}
+	opened, err := git.Open(git_large_open(durable, filesystem.Options{LargeObjectThreshold: git_held_maximum}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git_repack_stops.Delete(path)
+	reachable, names, err := git_reachable(opened.Storer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git_repack_stops.Store(path, true)
+	if err := git_pack(opened.Storer, reachable, names, nil); !errors.Is(err, pack.ErrStopped) {
+		t.Errorf("THE POINT: the pack of a repository being deleted answered %v, want it stopped", err)
+	}
+	if packs := store_packs(t, path); len(packs) != 0 || git_loose_count(path) != loose {
+		t.Errorf("a stopped repack wrote %v and left %d loose objects, want none and %d", packs, git_loose_count(path), loose)
+	}
+
+	// Control: unmarked, the same repository packs.
+	git_repack_stops.Delete(path)
+	if err := git_repack(path); err != nil {
+		t.Fatalf("CONTROL: repack: %v", err)
+	}
+	if len(store_packs(t, path)) == 0 {
+		t.Error("CONTROL: the repack wrote no pack")
 	}
 }
 

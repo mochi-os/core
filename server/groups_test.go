@@ -9,6 +9,8 @@ package main
 
 import (
 	"fmt"
+	goroutines "runtime/debug"
+	"slices"
 	"testing"
 )
 
@@ -93,5 +95,70 @@ func TestGroupWalksReachTheTopOfTheNesting(t *testing.T) {
 	}
 	if members := db.group_members("g15", true); len(members) != 1 {
 		t.Errorf("group_members(g15, recursive) through a loop = %v, want u1 once", members)
+	}
+}
+
+// A group's members, nested at any depth, are listed without the walk growing
+// the goroutine's stack with the depth: a stack past its limit ends the
+// process, which no recover sees. Here the limit is 4 MiB and the chain a
+// hundred thousand groups deep, which a walk calling itself per level runs
+// past.
+func TestGroupMembersWalkKeepsItsOwnStack(t *testing.T) {
+	db := group_graph(t, nil)
+	db.exec("with recursive n(i) as (select 1 union all select i+1 from n where i<100000) insert into group_members (parent, member, type, created) select 'g'||(i+1), 'g'||i, 'group', 0 from n")
+	db.row_write(reg_members, map[string]any{"parent": "g1", "member": "u1", "type": "user", "created": now()})
+	limit := goroutines.SetMaxStack(4 << 20)
+	defer goroutines.SetMaxStack(limit)
+	members := db.group_members("g100001", true)
+	if len(members) != 1 || members[0]["member"] != "u1" {
+		t.Errorf("THE POINT: group_members(g100001, recursive) = %v, want u1, a hundred thousand groups down", members)
+	}
+}
+
+// The members are listed depth first, each group's in the order the table
+// gives them, every user once: a member group's users where it stands among
+// its container's members, as the walk that called itself per group listed
+// them.
+func TestGroupMembersKeepTheirOrder(t *testing.T) {
+	db := group_graph(t, nil)
+	for _, edge := range [][3]string{
+		{"top", "u1", "user"}, {"top", "a", "group"}, {"top", "u2", "user"}, {"top", "b", "group"}, {"top", "u5", "user"},
+		{"a", "u3", "user"}, {"a", "b", "group"},
+		{"b", "u4", "user"}, {"b", "u1", "user"}, {"b", "a", "group"},
+	} {
+		db.row_write(reg_members, map[string]any{"parent": edge[0], "member": edge[1], "type": edge[2], "created": now()})
+	}
+	var got []string
+	for _, member := range db.group_members("top", true) {
+		got = append(got, member["member"].(string))
+	}
+	// The walk as it was, calling itself per group.
+	var want []string
+	expanded := map[string]bool{}
+	var expand func(group string)
+	expand = func(group string) {
+		if expanded[group] {
+			return
+		}
+		expanded[group] = true
+		var members []GroupMember
+		if err := db.scans(&members, "select member, type from group_members where parent=?", group); err != nil {
+			t.Fatal(err)
+		}
+		for _, member := range members {
+			switch {
+			case member.Type == "group":
+				expand(member.Member)
+			case !slices.Contains(want, member.Member):
+				want = append(want, member.Member)
+			}
+		}
+	}
+	expand("top")
+	if len(want) != 5 {
+		t.Fatalf("CONTROL: the walk as it was listed %v, want five users", want)
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("group_members(top, recursive) = %v, want %v", got, want)
 	}
 }

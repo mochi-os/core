@@ -180,7 +180,7 @@ func webmention_manager() {
 		case <-tick.C:
 		case <-webmention_wakeup:
 		}
-		webmention_work()
+		guard("webmention work", nil, webmention_work)
 	}
 }
 
@@ -203,29 +203,42 @@ func webmention_work() {
 	for _, row := range rows {
 		id := row_int(row, "id")
 		claimed := now() + 600
-		db.exec("update webmentions set next=? where id=?", claimed, id)
+		// A mention that could not be claimed is not tried: another round
+		// could take it too.
+		if err := db.exec_e("update webmentions set next=? where id=?", claimed, id); err != nil {
+			warn("Webmention %d could not be claimed: %v", id, err)
+			continue
+		}
 		wait.Add(1)
 		slots <- struct{}{}
 		go func(row map[string]any) {
 			defer wait.Done()
 			defer func() { <-slots }()
-			var again bool
-			if row_string(row, "direction") == "received" {
-				again = webmention_check(row)
-			} else {
-				again = webmention_tell(row)
-			}
-			attempts := row_int(row, "attempts") + 1
-			// A mention sent again meanwhile moved its time back: it stays,
-			// to be tried afresh.
-			if again && attempts < webmention_attempts {
-				db.exec("update webmentions set attempts=?, next=? where id=? and next=?", attempts, now()+int64(60<<attempts), id, claimed)
-				return
-			}
-			db.exec("delete from webmentions where id=? and next=?", id, claimed)
+			guard("webmention", nil, func() { webmention_attempt(db, row, id, claimed) })
 		}(row)
 	}
 	wait.Wait()
+}
+
+// webmention_attempt tries one claimed mention, and moves it on: to its next
+// try, twice as long away, when it failed for a reason that may pass, or out
+// once done with. Background writes: one the database refuses is reported,
+// and the claim lapses for a later round to take the mention again.
+func webmention_attempt(db *DB, row map[string]any, id, claimed int64) {
+	var again bool
+	if row_string(row, "direction") == "received" {
+		again = webmention_check(row)
+	} else {
+		again = webmention_tell(row)
+	}
+	attempts := row_int(row, "attempts") + 1
+	// A mention sent again meanwhile moved its time back: it stays, to be
+	// tried afresh.
+	if again && attempts < webmention_attempts {
+		db.exec_bg("webmention", "update webmentions set attempts=?, next=? where id=? and next=?", attempts, now()+int64(60<<attempts), id, claimed)
+		return
+	}
+	db.exec_bg("webmention", "delete from webmentions where id=? and next=?", id, claimed)
 }
 
 // webmention_fetch reads a page for a user through the host policy, in the
@@ -250,9 +263,12 @@ func webmention_fetch(base context.Context, user *User, page string) (int, strin
 
 // webmention_check confirms a received mention and hands it to the app:
 // a source that is gone, or no longer links to the target, as a deletion.
-// The source is the sender's choice, so it is fetched as a stranger's request
-// (network_stranger), charged to the sender's address's share, never to the
-// budget the server's own requests to its host draw on. Answers whether to
+// The source is the sender's choice, so it is fetched as a sender's request
+// (network_sender), charged to the sender's address's share, never to the
+// budget the server's own requests to its host draw on; a source that links
+// to the target verifies the mention, and gives back what it took
+// (network_verified), so a relay sending many genuine mentions from one
+// address spends the share only on those that do not. Answers whether to
 // try again, which a failure to reach the source or a server error asks for.
 func webmention_check(row map[string]any) bool {
 	user, a := user_by_uid(row_string(row, "user")), app_by_id(row_string(row, "app"))
@@ -260,7 +276,9 @@ func webmention_check(row map[string]any) bool {
 		return false
 	}
 	source, target := row_string(row, "source"), row_string(row, "target")
-	status, final, _, body, err := webmention_fetch(network_stranger(context.Background(), row_string(row, "address")), user, source)
+	ctx := network_sender(context.Background(), row_string(row, "address"))
+	defer network_settled(ctx)
+	status, final, _, body, err := webmention_fetch(ctx, user, source)
 	if err != nil || status >= 500 || status == http.StatusTooManyRequests {
 		return true
 	}
@@ -279,6 +297,9 @@ func webmention_check(row map[string]any) bool {
 		if !webmention_links(document, base, target) {
 			mention["deleted"] = true
 		} else {
+			if address, err := url.Parse(final); err == nil {
+				network_verified(ctx, address.Hostname())
+			}
 			for k, v := range webmention_entry(document, base, source, target) {
 				mention[k] = v
 			}

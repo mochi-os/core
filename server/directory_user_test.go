@@ -81,6 +81,29 @@ func TestDirectoryUserLifecycle(t *testing.T) {
 	}
 }
 
+// The queue's resolution calls confirm and forget on the Sender's read loop,
+// which nothing recovers: a write the user's database refuses is reported, not
+// raised.
+func TestDirectoryUserResolutionSurvivesARefusedWrite(t *testing.T) {
+	user := test_directory_user(t)
+	entity := strings.Repeat("a", 50)
+	peer := "12D3KooWTestPeerOne"
+	directory_user_learn(user, entity, peer)
+	db := db_user(user, "user")
+	db.exec("create trigger refuse_update before update on directory begin select raise(fail, 'refused'); end")
+	db.exec("create trigger refuse_delete before delete on directory begin select raise(fail, 'refused'); end")
+	defer func() {
+		if fault := recover(); fault != nil {
+			t.Fatalf("THE POINT: a refused write in the learned directory's resolution panicked: %v", fault)
+		}
+	}()
+	directory_user_confirm(user, entity, peer)
+	directory_user_forget(user, entity, peer)
+	if rows := directory_user_peers(user, entity); len(rows) != 1 {
+		t.Errorf("CONTROL: the refused delete removed the row: %v", rows)
+	}
+}
+
 func TestDirectoryUserCap(t *testing.T) {
 	user := test_directory_user(t)
 	db := db_user(user, "user")

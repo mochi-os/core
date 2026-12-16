@@ -248,7 +248,7 @@ func xrpc_authorize(c *gin.Context, level xrpc_level, scope string) *xrpc_sessio
 		return nil
 	}
 	if t.JKT != "" {
-		key, ok := signin_proof(c, raw, true)
+		key, ok := signin_proof(c, raw, true, t.JKT)
 		if !ok {
 			return nil
 		}

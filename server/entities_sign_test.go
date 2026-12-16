@@ -48,8 +48,9 @@ func TestEntitySignNeedsAPermission(t *testing.T) {
 
 // TestEntitySignIsRestricted. A consent dialog cannot grant a restricted
 // permission, which is the point: signing as the user is not something an app
-// should be able to ask for at a moment of its choosing. Wikis therefore has
-// to arrive holding it, and its apps_default entry is the only way it can.
+// should be able to ask for at a moment of its choosing. Wikis and Words
+// therefore have to arrive holding it, and their apps_default entries are the
+// only way they can.
 func TestEntitySignIsRestricted(t *testing.T) {
 	if !permission_restricted("entity/sign") {
 		t.Error("entity/sign is not restricted, so any app can obtain it from a consent dialog")
@@ -58,19 +59,29 @@ func TestEntitySignIsRestricted(t *testing.T) {
 		t.Error("entity/sign is administrator-only; wikis signs comments for ordinary users")
 	}
 
-	found := false
-	for _, app := range apps_default {
-		if app.Name != "Wikis" {
-			continue
-		}
-		for _, g := range app.Permissions {
-			if g.Permission == "entity/sign" {
-				found = true
+	signers := map[string]string{
+		"Wikis": "its comment signing is dead",
+		// games.star signs a relayed snapshot only where the app holds the
+		// permission, and a replica takes a signed one only from the player
+		// it names: without it a words game of three or four lets one player
+		// write another's resignation.
+		"Words": "THE POINT: its relayed snapshots go unsigned",
+	}
+	for name, loss := range signers {
+		found := false
+		for _, app := range apps_default {
+			if app.Name != name {
+				continue
+			}
+			for _, g := range app.Permissions {
+				if g.Permission == "entity/sign" {
+					found = true
+				}
 			}
 		}
-	}
-	if !found {
-		t.Error("Wikis has no entity/sign default grant; with the permission restricted its comment signing is dead and the user cannot re-grant it")
+		if !found {
+			t.Errorf("%s has no entity/sign default grant; with the permission restricted %s and the user cannot re-grant it", name, loss)
+		}
 	}
 }
 

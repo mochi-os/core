@@ -115,7 +115,7 @@ type DB struct {
 }
 
 const (
-	schema_version = 62
+	schema_version = 66
 )
 
 // withdrawals_schema is the current shape of directory.db's withdrawals
@@ -390,6 +390,11 @@ func db_create(names ...string) {
 		sessions.exec("create table if not exists failures (user text primary key, count integer not null default 0, updated integer not null)")
 		sessions.exec("create index if not exists failures_updated on failures(updated)")
 
+		// The run of wrong authenticator codes made after another factor, which
+		// that factor does not clear, and the lock it trips (ratelimit.go).
+		sessions.exec("create table if not exists lockouts (user text primary key, count integer not null default 0, trips integer not null default 0, expires integer not null default 0, updated integer not null)")
+		sessions.exec("create index if not exists lockouts_updated on lockouts(updated)")
+
 		// Why a restore failed, kept a few minutes under its upload's session so
 		// the waiting page can say after the account is gone (auth_restore.go).
 		sessions.exec("create table if not exists restores (session text primary key, reason text not null, expires integer not null)")
@@ -546,9 +551,10 @@ func db_create(names ...string) {
 	if lay("schedule") {
 		// Scheduled events
 		schedule := db_open("db/schedule.db")
-		schedule.exec("create table if not exists schedule (id integer primary key autoincrement, user text not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null, started int not null default 0)")
+		schedule.exec("create table if not exists schedule (id integer primary key autoincrement, user text not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null, started int not null default 0, claimed int not null default 0)")
 		schedule.exec("create index if not exists schedule_due on schedule(due)")
 		schedule.exec("create index if not exists schedule_app_event on schedule(app, event)")
+		schedule.exec("create index if not exists schedule_ready on schedule(max(due, claimed))")
 	}
 
 	if lay("external") {
@@ -2074,7 +2080,7 @@ func db_manager() {
 		db_wal_watchdog()
 		db_integrity_watchdog()
 		queue_watchdog()
-		qid_prune_due(now)
+		guard("qid prune", nil, func() { qid_prune_due(now) })
 		pass := now-db_vacuum_last >= db_vacuum_period
 		live := db_evict(now, pass)
 
@@ -2567,6 +2573,14 @@ func db_upgrade() {
 			db_upgrade_61()
 		case 62:
 			db_upgrade_62()
+		case 63:
+			db_upgrade_63()
+		case 64:
+			db_upgrade_64()
+		case 65:
+			db_upgrade_65()
+		case 66:
+			db_upgrade_66()
 		default:
 			panic(fmt.Sprintf("No upgrade path for schema version %d", next))
 		}
@@ -3543,11 +3557,13 @@ func transaction_args(fn *sl.Builtin, args sl.Tuple) (string, []any, error) {
 
 // db_parameters turns the values a database call was given after its
 // statement into the statement's parameters. A list or tuple given alone is
-// the parameter list. Beside other values, a list the caller built is spread
-// into place, and a tuple is refused: an array a peer sent arrives as a
-// tuple, and spread where the app expected one value it would push every
-// later parameter into the next column, which an empty tuple elsewhere can
-// keep in count, so the write lands under another row's key.
+// the parameter list. Beside other values each value is one parameter, and a
+// list or tuple is refused: an array a peer or a client sent arrives as a
+// tuple when core decoded it and as a list when the app's json.decode did, and
+// spread where the app expected one value it would push every later parameter
+// into the next column, which an empty array elsewhere can keep in count, so
+// the write lands under another row's key. A caller binding an "in (...)" list
+// beside other values builds the one list: [a, b] + values + [c].
 func db_parameters(values sl.Tuple) ([]any, error) {
 	if len(values) == 1 {
 		switch values[0].(type) {
@@ -3558,10 +3574,8 @@ func db_parameters(values sl.Tuple) ([]any, error) {
 	parameters := make([]any, 0, len(values))
 	for i, value := range values {
 		switch value.(type) {
-		case sl.Tuple:
-			return nil, fmt.Errorf("parameter %d is a tuple: pass one value, or the parameters as a list", i+1)
-		case *sl.List:
-			parameters = append(parameters, sl_decode(value).([]any)...)
+		case *sl.List, sl.Tuple:
+			return nil, fmt.Errorf("parameter %d is a %s: pass one value for each placeholder, or every parameter in one list", i+1, value.Type())
 		default:
 			parameters = append(parameters, sl_decode(value))
 		}
@@ -5586,6 +5600,114 @@ func db_upgrade_62() {
 		}
 		directory.exec("create index if not exists tombstones_unlisted on tombstones( received ) where listed=0")
 	}
+}
+
+// db_upgrade_63 keeps in sessions.db each account's run of wrong
+// authenticator codes made after another factor proved the sign-in, which
+// that factor does not clear, and the lock the run trips, which doubles with
+// each trip.
+func db_upgrade_63() {
+	sessions := db_open("db/sessions.db")
+	sessions.exec("create table if not exists lockouts (user text primary key, count integer not null default 0, trips integer not null default 0, expires integer not null default 0, updated integer not null)")
+	sessions.exec("create index if not exists lockouts_updated on lockouts(updated)")
+}
+
+// db_upgrade_64 moves directory.db's received stamps from seconds to
+// microseconds, the unit entry_received now stamps in, one per write. Rows and
+// withdrawals at 0 stay there, served first. A stamp already past the seconds
+// range is left, so a step run again changes nothing; a directory.db with
+// neither table has nothing to change. A requester's cursor on this node,
+// in seconds, reads the whole of it once more.
+func db_upgrade_64() {
+	directory := db_open("db/directory.db")
+	for _, table := range []string{"entries", "tombstones"} {
+		found, err := directory.exists("select 1 from sqlite_master where type='table' and name=?", table)
+		if err != nil {
+			panic(fmt.Sprintf("Schema upgrade 64: %s table lookup: %v", table, err))
+		}
+		if found {
+			directory.exec("update " + table + " set received=received*1000000 where received>0 and received<100000000000")
+		}
+	}
+}
+
+// db_upgrade_65 indexes networks.db's Matrix queue by the domain each row is
+// sent from, outbox_origin, by which every request sent reads the domains
+// still sent as (federation_senders), and keys its invitations by their
+// sender as well as their room and user, so each server's invitation to a
+// room is kept beside another's (rooms_invite_received). SQLite changes no
+// primary key in place, so the invitations are rebuilt, keeping every row. A
+// networks.db with no queue or no invitations has nothing to change there,
+// and invitations keyed so already are left as they are; federation_create
+// lays the same for new installs.
+func db_upgrade_65() {
+	networks := db_open("db/networks.db")
+	found, err := networks.exists("select 1 from sqlite_master where type='table' and name='outbox'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 65: outbox table lookup: %v", err))
+	}
+	if found {
+		networks.exec("create index if not exists outbox_origin on outbox(origin)")
+	}
+	found, err = networks.exists("select 1 from sqlite_master where type='table' and name='invites'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 65: invites table lookup: %v", err))
+	}
+	if !found {
+		return
+	}
+	keyed, err := networks.exists("select 1 from pragma_table_info('invites') where name='sender' and pk>0")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 65: invites key lookup: %v", err))
+	}
+	if keyed {
+		return
+	}
+	// One transaction, so a start cut short finds the table as it was and
+	// the step runs again.
+	tx, err := networks.internal.Begin()
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 65: %v", err))
+	}
+	defer tx.Rollback()
+	step := func(query string) {
+		if _, err := tx.Exec(query); err != nil {
+			panic(fmt.Sprintf("Schema upgrade 65: %v", err))
+		}
+	}
+	step("create table rebuilt (room text not null, user text not null, version text not null, sender text not null, body text not null, state text not null, created integer not null, primary key (room, user, sender))")
+	step("insert into rebuilt (room, user, version, sender, body, state, created) select room, user, version, sender, body, state, created from invites")
+	step("drop table invites")
+	step("alter table rebuilt rename to invites")
+	if err := tx.Commit(); err != nil {
+		panic(fmt.Sprintf("Schema upgrade 65: %v", err))
+	}
+	networks.stmts_close()
+}
+
+// db_upgrade_66 gives schedule.db's schedule claimed, when a claimed one-shot
+// may be claimed again (0 for a row never claimed), and indexes the rows by
+// when they are ready, max(due, claimed). A claim held a one-shot by moving its
+// due, so an app that keyed its own rows on the due it asked for (calendars'
+// reminders) lost them whenever a run was deferred; due now stays as asked.
+// Rows a claim held before take 0 and are ready at the due the old claim set.
+// A schedule.db with no schedule table has nothing to change; db_create lays
+// the same for new installs.
+func db_upgrade_66() {
+	schedule := db_open("db/schedule.db")
+	found, err := schedule.exists("select 1 from sqlite_master where type='table' and name='schedule'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 66: schedule table lookup: %v", err))
+	}
+	if !found {
+		return
+	}
+	if exists, err := schedule.exists("select 1 from pragma_table_info('schedule') where name='claimed'"); err != nil {
+		panic(fmt.Sprintf("Schema upgrade 66: schedule column lookup: %v", err))
+	} else if !exists {
+		schedule.exec("alter table schedule add column claimed int not null default 0")
+	}
+	schedule.exec("create index if not exists schedule_ready on schedule(max(due, claimed))")
 }
 
 // db_upgrade_12 adds the handle registry to users.db; db_create carries the

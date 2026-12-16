@@ -822,7 +822,7 @@ func TestGitAuthenticateRefusesInactiveAccounts(t *testing.T) {
 		context, _ := gin.CreateTestContext(recorder)
 		context.Request = httptest.NewRequest("POST", "/", nil)
 		context.Request.SetBasicAuth(uid, token)
-		return git_authenticate(context, app)
+		return git_authenticate(context, app, nil)
 	}
 
 	if user := authenticate("git-active"); user == nil {
@@ -1244,6 +1244,23 @@ func push_encode(t *testing.T, store *memory.Storage, obj interface {
 		t.Fatalf("store: %v", err)
 	}
 	return hash
+}
+
+// push_raw_tree is a tree's entries encoded in the order given, as a client
+// may send them: go-git's own encoder refuses entries out of its order.
+type push_raw_tree []object.TreeEntry
+
+func (entries push_raw_tree) Encode(encoded plumbing.EncodedObject) error {
+	encoded.SetType(plumbing.TreeObject)
+	writer, err := encoded.Writer()
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		fmt.Fprintf(writer, "%o %s\x00", entry.Mode, entry.Name)
+		writer.Write(entry.Hash[:])
+	}
+	return writer.Close()
 }
 
 // TestPushRefusesAPackMissingAnObject. A push was checked only for its new
@@ -1684,8 +1701,13 @@ func TestPushRefusesATreeGitRefuses(t *testing.T) {
 	}
 	push := func(branch string, nested bool, entries ...object.TreeEntry) string {
 		t.Helper()
-		tree := push_encode(t, store, &object.Tree{Entries: entries})
+		tree := push_encode(t, store, push_raw_tree(entries))
 		hashes := []plumbing.Hash{content, tree}
+		for _, entry := range entries {
+			if entry.Mode == filemode.Dir {
+				hashes = append(hashes, entry.Hash)
+			}
+		}
 		if nested {
 			tree = push_encode(t, store, &object.Tree{Entries: []object.TreeEntry{{Name: "inner", Mode: filemode.Dir, Hash: tree}}})
 			hashes = append(hashes, tree)
@@ -1714,16 +1736,14 @@ func TestPushRefusesATreeGitRefuses(t *testing.T) {
 		"hfs":          {file(".g‌it")},
 		"twice":        {file("a.txt"), file("a.txt")},
 		"unknown mode": {{Name: "a.txt", Mode: filemode.FileMode(0100600), Hash: content}},
-		// Names go-git's tree walker refuses (pathutil.ValidTreePath), so
-		// that every diff and archive of a commit holding one failed.
-		"control":           {file("a\x01b")},
-		"tab":               {file("a\tb")},
-		"newline":           {file("a\nb")},
-		"delete":            {file("a\x7fb")},
-		"backslash dot dot": {file(`..\x`)},
-		"backslash dot git": {file(`x\.git`)},
-		"backslash only":    {file(`\`)},
-		"ntfs stream":       {file(".git::$INDEX_ALLOCATION")},
+		// #97: git's fsck refuses entries out of its order, and a listing's
+		// pages rely on it; a directory sorts as its name with "/" after it.
+		"unsorted":           {file("b"), file("a")},
+		"directory unsorted": {{Name: "a", Mode: filemode.Dir, Hash: push_encode(t, store, &object.Tree{Entries: []object.TreeEntry{file("x")}})}, file("a.c")},
+		"backslash dot dot":  {file(`..\x`)},
+		"backslash dot git":  {file(`x\.git`)},
+		"backslash only":     {file(`\`)},
+		"ntfs stream":        {file(".git::$INDEX_ALLOCATION")},
 	}
 	for label, entries := range cases {
 		if got := push("bad-"+strings.ReplaceAll(label, " ", "-"), false, entries...); got != "tree has an invalid entry" {
@@ -1738,6 +1758,41 @@ func TestPushRefusesATreeGitRefuses(t *testing.T) {
 	}
 	if got := push("backslash", false, file(`a\b`), file("é ü")); got != "ok" {
 		t.Errorf("CONTROL: a tree of a name holding a backslash and one of letters and a space was answered %q", got)
+	}
+	// #98: git and its fsck take a name holding a control character, and
+	// real histories hold them: the Finder's custom icon file is "Icon\r".
+	if got := push("control", false, file("Icon\r"), file("a\x01b"), file("a\tb"), file("a\nb"), file("a\x7fb")); got != "ok" {
+		t.Errorf("THE POINT: a tree of names holding control characters was answered %q", got)
+	}
+	if got := push("ordered", false, file("a.c"), object.TreeEntry{Name: "a", Mode: filemode.Dir, Hash: push_encode(t, store, &object.Tree{Entries: []object.TreeEntry{file("x")}})}); got != "ok" {
+		t.Errorf("CONTROL: a tree of a.c before the directory a, in git's order, was answered %q", got)
+	}
+
+	// #96: a tree an earlier push's pack held, which nothing it named
+	// reached, is checked when a later push's commit names it without
+	// carrying it.
+	invalid := push_encode(t, store, &object.Tree{Entries: []object.TreeEntry{file("..")}})
+	valid := push_encode(t, store, &object.Tree{Entries: []object.TreeEntry{file("c.txt")}})
+	carrier := push_encode(t, store, &object.Commit{Author: signature, Committer: signature, Message: "carrier", TreeHash: valid})
+	var out bytes.Buffer
+	if _, err := packfile.NewEncoder(&out, store, false).Encode([]plumbing.Hash{content, valid, invalid, carrier}, 0); err != nil {
+		t.Fatalf("encode pack: %v", err)
+	}
+	name := plumbing.NewBranchReferenceName("carrier")
+	if got := push_send_pack(t, user, "entries", out.Bytes(), &packp.Command{Name: name, Old: plumbing.ZeroHash, New: carrier})[name.String()]; got != "ok" {
+		t.Fatalf("CONTROL: the push carrying an unnamed tree was answered %q", got)
+	}
+	if push_store(t, user, "entries").HasEncodedObject(invalid) != nil {
+		t.Fatal("CONTROL: the unnamed tree was not stored")
+	}
+	later := push_encode(t, store, &object.Commit{Author: signature, Committer: signature, Message: "later", TreeHash: invalid})
+	out.Reset()
+	if _, err := packfile.NewEncoder(&out, store, false).Encode([]plumbing.Hash{later}, 0); err != nil {
+		t.Fatalf("encode pack: %v", err)
+	}
+	name = plumbing.NewBranchReferenceName("later")
+	if got := push_send_pack(t, user, "entries", out.Bytes(), &packp.Command{Name: name, Old: plumbing.ZeroHash, New: later})[name.String()]; got != "tree has an invalid entry" {
+		t.Errorf("THE POINT: a commit naming an invalid tree an earlier push left stored was answered %q", got)
 	}
 }
 

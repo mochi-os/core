@@ -193,6 +193,7 @@ func websocket_connection(c *gin.Context) {
 	if err != nil {
 		return
 	}
+	rate_limit_flight_leave(c)
 	id := uid()
 	defer websocket_terminate(ws, u, key, id)
 	websocket_open(u, key, id, ws, app, session_hash(web_cookie_get(c, "session", "")))

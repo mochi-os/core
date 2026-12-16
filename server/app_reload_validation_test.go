@@ -97,6 +97,26 @@ func TestReloadStillAppliesAValidManifest(t *testing.T) {
 	}
 }
 
+// TestReloadAppliesHandlerBlocks: the errors and hooks handlers a development
+// app declares take effect on its next request, as its events do, rather than
+// at the next restart.
+func TestReloadAppliesHandlerBlocks(t *testing.T) {
+	av := reload_app(t, `{"version":"1.1","label":"reloaded","architecture":{"engine":"starlark","version":`+itoa(app_version_maximum)+`},`+
+		`"errors":{"broadcast/gap":{"function":"error_broadcast_gap"}},"hooks":{"group/changed":{"function":"hook_group_changed"}}}`)
+
+	reload_now(av)
+
+	if av.Label != "reloaded" {
+		t.Fatalf("CONTROL: reload did not apply a valid manifest (label %q)", av.Label)
+	}
+	if got := av.Errors["broadcast/gap"].Function; got != "error_broadcast_gap" {
+		t.Errorf("THE POINT: the reloaded errors handler is %q, want error_broadcast_gap", got)
+	}
+	if got := av.Hooks["group/changed"].Function; got != "hook_group_changed" {
+		t.Errorf("THE POINT: the reloaded hooks handler is %q, want hook_group_changed", got)
+	}
+}
+
 // TestReloadValidatesBeforeMakingExecuteAbsolute: manifest_validate checks
 // Execute entries as relative filepaths, so running it after the conversion
 // would reject every app - av.base is rooted.

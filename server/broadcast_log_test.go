@@ -225,7 +225,7 @@ func TestBroadcastLogAppendConcurrentNoDuplicates(t *testing.T) {
 func TestBroadcastResyncThrottle(t *testing.T) {
 	// Reset the global cache between subtests.
 	broadcast_resync_lock.Lock()
-	broadcast_resync_inflight = map[string]int64{}
+	broadcast_resync_inflight = broadcast_resync_table_new[broadcast_resync_flag]()
 	broadcast_resync_lock.Unlock()
 
 	if !broadcast_resync_throttle("u1", "feeds", "peerA", "e", "k") {

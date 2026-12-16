@@ -188,6 +188,38 @@ func TestDeliverySends(t *testing.T) {
 	}
 }
 
+// TestDeliveryWorkerSurvivesAFailedWrite: a worker's writes are background
+// writes, so a queue that refuses them costs the row's settling, not the
+// process; the row stays claimed for delivery_claim_timeout to hand back.
+func TestDeliveryWorkerSurvivesAFailedWrite(t *testing.T) {
+	alice := create_delivery_test_env(t)
+	box := create_inbox(t, alice)
+	deliver(alice, "f1", "fediverse", []string{box.server.URL + "/inbox"}, []byte(`{}`))
+	db := db_open("db/networks.db")
+	db.exec("create trigger refuse_delete before delete on deliveries begin select raise(fail, 'refused'); end")
+	db.exec("create trigger refuse_hosts before insert on hosts begin select raise(fail, 'refused'); end")
+	t.Cleanup(func() {
+		db.exec("drop trigger if exists refuse_delete")
+		db.exec("drop trigger if exists refuse_hosts")
+	})
+	func() {
+		defer func() {
+			if fault := recover(); fault != nil {
+				t.Fatalf("THE POINT: a refused write in the delivery worker panicked: %v", fault)
+			}
+		}()
+		if tried := delivery_host(inbox_host(box)); tried != 1 {
+			t.Errorf("the pass tried %d rows, want 1", tried)
+		}
+	}()
+	if box.count() != 1 {
+		t.Errorf("CONTROL: the inbox got %d requests, want 1", box.count())
+	}
+	if rows := delivery_rows(t); len(rows) != 1 || rows[0]["claimed"].(int64) == 0 {
+		t.Errorf("the row whose delete was refused is %v, want it kept and claimed", rows)
+	}
+}
+
 // TestDeliveryBackoffAndDeadHost: a failing inbox backs its rows off and counts
 // against its host; from delivery_dead_failures the host is dead, its rows are
 // not claimed until the probe time, one row then probes, and the rest wait for

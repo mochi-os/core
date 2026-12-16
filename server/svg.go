@@ -69,12 +69,14 @@ const content_policy = "sandbox; default-src 'none'; media-src 'self'"
 // named: no sniffing, content_policy, and a download for any type
 // content_type_inline refuses. A protocol that names a stricter inline list
 // passes it as inline, and a type the list leaves out downloads too; no list
-// can admit a type content_type_inline refuses. name, when given, is the file
-// name the disposition suggests.
+// can admit a type content_type_inline refuses. A PDF always downloads: the
+// browsers' own viewers do not show one in a sandboxed document, so inline it
+// would open blocked or blank, and the reader's viewer shows the download.
+// name, when given, is the file name the disposition suggests.
 func content_headers(c *gin.Context, kind string, name string, inline []string) {
 	base := content_type_base(kind)
 	disposition := "attachment"
-	if content_type_inline(base) && (inline == nil || slices.Contains(inline, base)) {
+	if content_type_inline(base) && base != "application/pdf" && (inline == nil || slices.Contains(inline, base)) {
 		disposition = "inline"
 	}
 	if name != "" {

@@ -28,9 +28,10 @@ import (
 // before its handler runs, but the one whose one-time value is its gate.
 func TestSystemPostsRefuseOtherSites(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	saved := rate_limit_login
+	saved, starts := rate_limit_login, rate_limit_starts
 	rate_limit_login = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1000, window: 300}
-	t.Cleanup(func() { rate_limit_login = saved })
+	rate_limit_starts = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1000, window: 300}
+	t.Cleanup(func() { rate_limit_login, rate_limit_starts = saved, starts })
 	router := gin.New()
 	web_system_routes(router)
 	exempt := map[string]bool{"/_/auth/oauth/confirm": true}

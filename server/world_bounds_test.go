@@ -138,13 +138,14 @@ func TestWorldRecentIsPruned(t *testing.T) {
 		t.Fatalf("read world.go: %v", err)
 	}
 	manager := string(source)
-	start := strings.Index(manager, "func world_manager()")
+	// world_manager runs world_sweep under guard (TestBackgroundManagersAreGuarded).
+	start := strings.Index(manager, "func world_sweep()")
 	end := strings.Index(manager[start:], "\n}\n")
 	if start < 0 || end < 0 {
-		t.Fatal("could not isolate world_manager")
+		t.Fatal("could not isolate world_sweep")
 	}
 	if !strings.Contains(manager[start:start+end], "world_recent_prune()") {
-		t.Error("world_manager does not call world_recent_prune, so the map is never swept in a running server")
+		t.Error("world_sweep does not call world_recent_prune, so the map is never swept in a running server")
 	}
 }
 

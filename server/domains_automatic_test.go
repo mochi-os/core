@@ -24,6 +24,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,10 +53,15 @@ const (
 // carrier-grade NAT and unique local addresses, one under mixed.example.org
 // to a private and the public address, one under nowhere.example.com not at
 // all, and any other elsewhere. Every lookup is counted. The window and the
-// lookups kept start empty, and the clock is the test's to move.
+// lookups kept start empty, the lookup budget is past what a test spends, and
+// the clock is the test's to move.
 func create_automatic_test_env(t *testing.T) (*time.Time, *int) {
 	t.Helper()
 	create_domains_test_env(t)
+	saved_lookups, saved_share := domains_automatic_lookups, domains_automatic_share
+	domains_automatic_lookups = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 100000, window: 60}
+	domains_automatic_share = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 100000, window: 60}
+	t.Cleanup(func() { domains_automatic_lookups, domains_automatic_share = saved_lookups, saved_share })
 	clock := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	lookups := 0
 	saved_lookup, saved_interfaces, saved_now, saved_machine := domains_automatic_lookup, domain_interfaces, domains_automatic_now, domains_machine_names
@@ -280,29 +287,123 @@ func TestAutomaticHTTPSOneNamePerSite(t *testing.T) {
 	if d := domain_get("b.here8.com"); d != nil {
 		t.Errorf("THE POINT: a second name under here8.com was registered: %+v", d)
 	}
+
+	// The row is written verified and automatic in one statement: no reader,
+	// and no stop between two writes, ever finds it open. Here a row written
+	// open is refused, as a reader would have seen it.
+	domains := db_open("db/domains.db")
+	domains.exec("create trigger refuse before insert on domains when new.automatic=0 begin select raise(fail, 'open'); end")
+	domains_automatic_register("a.here10.com")
+	domains.exec("drop trigger refuse")
+	if d := domain_get("a.here10.com"); d == nil || d.Automatic != 1 || d.Verified != 1 {
+		t.Errorf("THE POINT: an automatic domain was written open before it was marked automatic: %+v", d)
+	}
 }
 
-// TestAutomaticHTTPSRedirect: port 80 sends a name with no row that resolves
-// here on to HTTPS, where its first handshake sets it up, taking no place by
-// the redirect itself; a name resolving elsewhere is not redirected.
+// TestAutomaticHTTPSRedirect: port 80 answers any Host anyone sends, so it
+// looks no name with no row up and takes no place: such a name is answered
+// 404 until a handshake naming it has taken it up, and sent on to HTTPS
+// after; a name resolving elsewhere is not redirected.
 func TestAutomaticHTTPSRedirect(t *testing.T) {
-	create_automatic_test_env(t)
+	_, lookups := create_automatic_test_env(t)
 	acme_manager(t)
-	for host, want := range map[string]string{
-		"www.here.example.com":      "https://www.here.example.com/some/path?x=1",
-		"www.elsewhere.example.com": "",
-		"box.private.example.org":   "",
-	} {
+	redirect := func(host string) string {
 		request := httptest.NewRequest("GET", "/some/path?x=1", nil)
 		request.Host = host
 		recorder := httptest.NewRecorder()
 		web_redirect_https(recorder, request)
-		if got := recorder.Header().Get("Location"); got != want {
-			t.Errorf("THE POINT: %s on port 80: %d to %q, want %q", host, recorder.Code, got, want)
+		return recorder.Header().Get("Location")
+	}
+	for _, host := range []string{"www.here.example.com", "www.elsewhere.example.com", "box.private.example.org"} {
+		if got := redirect(host); got != "" {
+			t.Errorf("THE POINT: %s on port 80, not taken up, was sent to %q", host, got)
 		}
+	}
+	if *lookups != 0 {
+		t.Errorf("THE POINT: port 80 looked up %d names", *lookups)
 	}
 	if n := automatic_taken(); n != 0 {
 		t.Errorf("THE POINT: the redirect took %d places", n)
+	}
+	if err := automatic_take("www.here.example.com"); err != nil {
+		t.Fatalf("CONTROL: the name was not taken up: %v", err)
+	}
+	if got := redirect("www.here.example.com"); got != "https://www.here.example.com/some/path?x=1" {
+		t.Errorf("THE POINT: a name taken up was sent to %q on port 80", got)
+	}
+}
+
+// TestAutomaticHTTPSBoundsLookups: the names with no row anyone may name in a
+// handshake are looked up within a budget for the server and a share of it
+// for each address, past which a name is refused without a lookup, a name
+// taken up already spending neither; and a burst of handshakes naming one
+// name waits on one lookup.
+func TestAutomaticHTTPSBoundsLookups(t *testing.T) {
+	_, lookups := create_automatic_test_env(t)
+	domains_automatic_lookups = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 4, window: 60}
+	domains_automatic_share = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 2, window: 60}
+	ctx := context.Background()
+	reach := func(name string, source string) error {
+		_, err := domains_automatic_reaches(ctx, name, source)
+		return err
+	}
+	for i := range 3 {
+		err := reach(fmt.Sprintf("www.elsewhere%d.example.com", i), "192.0.2.1")
+		if (i < 2) != (err == nil) {
+			t.Errorf("THE POINT: the first address's lookup %d: %v, want its share of two", i+1, err)
+		}
+	}
+	for i := range 3 {
+		err := reach(fmt.Sprintf("www.other%d.example.com", i), "192.0.2.2")
+		if (i < 2) != (err == nil) {
+			t.Errorf("THE POINT: the second address's lookup %d: %v, want the server's four spent after two", i+1, err)
+		}
+	}
+	if *lookups != 4 {
+		t.Errorf("THE POINT: %d lookups made, want the budget's four", *lookups)
+	}
+	if err := reach("www.elsewhere0.example.com", "192.0.2.3"); err != nil {
+		t.Errorf("a name whose outcome is kept was refused with the budget spent: %v", err)
+	}
+	if err := automatic_take("www.here.example.com"); err == nil {
+		t.Error("CONTROL: a name was taken up with the budget spent")
+	}
+	domains_automatic_lock.Lock()
+	domains_automatic_names["www.here4.com"] = domains_automatic_entry{taken: domains_automatic_now()}
+	domains_automatic_lock.Unlock()
+	if err := reach("www.here4.com", "192.0.2.1"); err != nil {
+		t.Errorf("THE POINT: a name taken up was refused a lookup with the budget spent: %v", err)
+	}
+
+	// A burst naming one name: one lookup, every handshake answered by it.
+	domains_automatic_lookups = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 100, window: 60}
+	domains_automatic_share = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 100, window: 60}
+	var made atomic.Int32
+	release := make(chan struct{})
+	domains_automatic_lookup = func(ctx context.Context, name string) ([]string, error) {
+		made.Add(1)
+		<-release
+		return []string{automatic_machine}, nil
+	}
+	var wait sync.WaitGroup
+	var reached atomic.Int32
+	for range 8 {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			if found, err := domains_automatic_reaches(ctx, "www.burst.here5.com", "192.0.2.4"); found && err == nil {
+				reached.Add(1)
+			}
+		}()
+	}
+	for made.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	wait.Wait()
+	if made.Load() != 1 || reached.Load() != 8 {
+		t.Errorf("THE POINT: a burst of eight handshakes naming one name made %d lookups, %d answered as reaching here; want one lookup, all eight", made.Load(), reached.Load())
 	}
 }
 
@@ -527,7 +628,7 @@ func TestAutomaticHTTPSRegistersOnIssue(t *testing.T) {
 		t.Errorf("THE POINT: a name whose order failed is ordered again within the window: %v", err)
 	}
 	*clock = clock.Add(domains_automatic_window)
-	if err := domains_host_policy(context.Background(), "shop.here1.com"); err != nil {
+	if err := domains_host_allowed(context.Background(), "shop.here1.com", false); err != nil {
 		t.Errorf("once its window passed, the name may be ordered again: %v", err)
 	}
 

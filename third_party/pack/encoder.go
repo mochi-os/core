@@ -2,8 +2,8 @@
 // 2018 Sourced Technologies, S.L.; licensed under the Apache License 2.0 in
 // LICENSE beside this file.
 //
-// Changed for Mochi: Names, Search, Related and Maximum, handed to the delta
-// selector, and Reuse, which copies an entry as a pack on disk stores it.
+// Changed for Mochi: Names, Search, Related, Maximum and Stop, handed to the
+// delta selector, and Reuse, which copies an entry as a pack on disk stores it.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -11,6 +11,7 @@ package pack
 
 import (
 	"compress/zlib"
+	"errors"
 	"fmt"
 	"io"
 
@@ -55,6 +56,13 @@ type Encoder struct {
 	// memory, with an index of the base. 0 searches every object.
 	Maximum int64
 
+	// Changed for Mochi: Stop, asked before each object the selector reads
+	// or searches and each the pack writes, ends Encode with ErrStopped when
+	// it answers true: a pack nobody will keep, such as a repack of a
+	// repository being deleted, stops without writing the rest. nil never
+	// stops.
+	Stop func() bool
+
 	selector *deltaSelector
 	w        *offsetWriter
 	zw       *zlib.Writer
@@ -62,6 +70,9 @@ type Encoder struct {
 
 	useRefDeltas bool
 }
+
+// Changed for Mochi: ErrStopped is Encode's error when Stop answered true.
+var ErrStopped = errors.New("pack encoding stopped")
 
 // Changed for Mochi: Entry is an object as a pack on disk stores it.
 type Entry struct {
@@ -105,6 +116,7 @@ func (e *Encoder) Encode(
 	e.selector.search = e.Search
 	e.selector.related = e.Related
 	e.selector.maximum = e.Maximum
+	e.selector.stop = e.Stop
 	objects, err := e.selector.ObjectsToPack(hashes, packWindow)
 	if err != nil {
 		return plumbing.ZeroHash, err
@@ -119,6 +131,9 @@ func (e *Encoder) encode(objects []*ObjectToPack) (plumbing.Hash, error) {
 	}
 
 	for _, o := range objects {
+		if e.selector.stopped() {
+			return plumbing.ZeroHash, ErrStopped
+		}
 		if err := e.entry(o); err != nil {
 			return plumbing.ZeroHash, err
 		}

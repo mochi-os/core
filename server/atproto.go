@@ -1064,9 +1064,11 @@ func atproto_repair_soon(host string) {
 		only := atproto_repair_hosts
 		atproto_repair_hosts = map[string]bool{}
 		atproto_repair_lock.Unlock()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-		atproto_repair_for(ctx, only)
+		guard("Bluesky relay repair", nil, func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			atproto_repair_for(ctx, only)
+		})
 	})
 }
 
@@ -1505,7 +1507,7 @@ func stream_listened(host string) bool {
 // each host, which stream_host_last reads: a relay resuming from it through a
 // host quiet for longer is not told its cursor is ahead of the stream.
 func stream_cleanup() {
-	networks_database().exec("delete from firehose where created<? and sequence not in (select max(sequence) from firehose group by host)", now()-stream_age)
+	networks_database().exec_bg("stream cleanup", "delete from firehose where created<? and sequence not in (select max(sequence) from firehose group by host)", now()-stream_age)
 }
 
 // atproto_subscribed, where set, runs once a subscription's handshake is
@@ -1545,6 +1547,7 @@ func atproto_subscribe(c *gin.Context) {
 	if err != nil {
 		return
 	}
+	rate_limit_flight_leave(c)
 	ctx, cancel := context.WithCancel(c.Request.Context())
 	defer cancel()
 	defer ws.Close(websocket.StatusNormalClosure, "")
@@ -2081,7 +2084,13 @@ func atproto_sync_blob(c *gin.Context) {
 		return
 	}
 	content_headers(c, kind, "", nil)
-	c.Header("Cache-Control", "public, max-age=31536000, immutable")
+	// A deactivated repository's blob is served only to the account itself
+	// and the administrator, so no cache may keep it for anyone else.
+	if atproto_deactivated(row) {
+		c.Header("Cache-Control", "private, no-store")
+	} else {
+		c.Header("Cache-Control", "public, max-age=31536000, immutable")
+	}
 	c.Data(http.StatusOK, kind, data)
 }
 
@@ -2131,11 +2140,10 @@ func atproto_sync_repos(c *gin.Context) {
 	repos := []map[string]any{}
 	answer := map[string]any{}
 	domains := atproto_domains_here(c)
-	marks := strings.TrimSuffix(strings.Repeat("?,", len(domains)), ",")
-	for len(repos) < limit && len(domains) > 0 {
-		rows, _ := networks_database().rows("select identities.did as did from identities join actors on actors.id=identities.account and actors.user=identities.user and actors.network='bluesky' where actors.domain in ("+marks+") and identities.did>? order by identities.did limit 500", append(append([]any{}, domains...), after)...)
-		for _, row := range rows {
-			after = row_string(row, "did")
+	for len(repos) < limit {
+		dids := atproto_identities_here(domains, after)
+		for _, did := range dids {
+			after = did
 			_, account, r := atproto_identity(after)
 			if r == nil || !signin_arrived(c, account) {
 				continue
@@ -2151,7 +2159,7 @@ func atproto_sync_repos(c *gin.Context) {
 				break
 			}
 		}
-		if len(rows) < 500 {
+		if len(dids) < atproto_identities_page {
 			break
 		}
 	}
@@ -2170,6 +2178,27 @@ func atproto_domains_here(c *gin.Context) []any {
 		}
 	}
 	return domains
+}
+
+// atproto_identities_page is how many identities atproto_identities_here
+// reads at once.
+const atproto_identities_page = 500
+
+// atproto_identities_here lists, a page at a time after a did, the
+// identities of the Bluesky accounts on domains (atproto_domains_here), so a
+// read answered at one host opens no account reached at another, and its
+// work, and the time it takes, are that host's alone.
+func atproto_identities_here(domains []any, after string) []string {
+	if len(domains) == 0 {
+		return nil
+	}
+	marks := strings.TrimSuffix(strings.Repeat("?,", len(domains)), ",")
+	rows, _ := networks_database().rows("select identities.did as did from identities join actors on actors.id=identities.account and actors.user=identities.user and actors.network='bluesky' where actors.domain in ("+marks+") and identities.did>? order by identities.did limit ?", append(append([]any{}, domains...), after, atproto_identities_page)...)
+	dids := make([]string, 0, len(rows))
+	for _, row := range rows {
+		dids = append(dids, row_string(row, "did"))
+	}
+	return dids
 }
 
 // === Following and the graph (phase 19) ===
@@ -2475,20 +2504,36 @@ func atproto_generator_document(c *gin.Context) {
 	})
 }
 
+// atproto_generators_maximum bounds the generator records one
+// describeFeedGenerator lists, which has no pages.
+var atproto_generators_maximum = 1000
+
 // atproto_generators lists the generator records of the accounts reached
 // where the request arrived (signin_arrived), as describeFeedGenerator wants
-// them: those of another domain the server answers are not listed.
+// them, up to atproto_generators_maximum: those of another domain the server
+// answers are not listed, nor their accounts read (atproto_identities_here).
 func atproto_generators(c *gin.Context) []map[string]any {
 	feeds := []map[string]any{}
-	rows, _ := networks_database().rows("select did from identities order by did")
-	for _, row := range rows {
-		user, account, r := atproto_identity(row_string(row, "did"))
-		if r == nil || atproto_status(account) != "" || !signin_arrived(c, account) {
-			continue
+	domains := atproto_domains_here(c)
+	after := ""
+	for len(feeds) < atproto_generators_maximum {
+		dids := atproto_identities_here(domains, after)
+		for _, did := range dids {
+			after = did
+			user, account, r := atproto_identity(did)
+			if r == nil || atproto_status(account) != "" || !signin_arrived(c, account) {
+				continue
+			}
+			items, _ := repository_records(user, r.account, "app.bsky.feed.generator", min(100, atproto_generators_maximum-len(feeds)), "", false)
+			for _, item := range items {
+				feeds = append(feeds, map[string]any{"uri": "at://" + r.did + "/app.bsky.feed.generator/" + item["rkey"].(string)})
+			}
+			if len(feeds) >= atproto_generators_maximum {
+				break
+			}
 		}
-		items, _ := repository_records(user, r.account, "app.bsky.feed.generator", 100, "", false)
-		for _, item := range items {
-			feeds = append(feeds, map[string]any{"uri": "at://" + r.did + "/app.bsky.feed.generator/" + item["rkey"].(string)})
+		if len(dids) < atproto_identities_page {
+			break
 		}
 	}
 	return feeds

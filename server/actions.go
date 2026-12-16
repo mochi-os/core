@@ -333,13 +333,24 @@ func response_unset(header http.Header) {
 
 // Display an error as a simple HTML page
 func (a *Action) error(code int, format string, values ...any) {
-	message := fmt.Sprintf(format, values...)
+	a.error_labelled(code, fmt.Sprintf(format, values...), "")
+}
+
+// error_labelled answers an error with message, and to a JSON request the
+// label key it was resolved from beside it ({"error": ..., "label": key}), so
+// a client tells one refusal from another sharing its status by the key, never
+// by the translated text. label "" leaves the key out.
+func (a *Action) error_labelled(code int, message string, label string) {
 	response_unset(a.web.Writer.Header())
 
 	// Return JSON for API requests, HTML for browser requests
 	if strings.Contains(a.web.GetHeader("Accept"), "application/json") ||
 		strings.HasPrefix(a.web.GetHeader("Content-Type"), "application/json") {
-		a.web.JSON(code, gin.H{"error": message})
+		body := gin.H{"error": message}
+		if label != "" {
+			body["label"] = label
+		}
+		a.web.JSON(code, body)
 		return
 	}
 
@@ -585,7 +596,11 @@ func (aa *ActionAccess) sl_require(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, 
 		return sl_error(fn, "no system database")
 	}
 	defer db.close()
-	if !db.access_check(owner, user, role, resource, operation) {
+	allowed, err := db.access_check(owner, user, role, resource, operation)
+	if err != nil {
+		return sl_error(fn, "%v", err)
+	}
+	if !allowed {
 		return sl_error(fn, "access denied")
 	}
 
@@ -657,7 +672,8 @@ func (a *Action) sl_error(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 // a.error.label(status, key, **kwargs) -> None: Resolve a label key from the
 // calling app's labels/<lang>.conf and return it as the HTTP error message.
 // kwargs become ICU MessageFormat substitutions; the language is the caller's
-// preference or Accept-Language. Pass log=False to suppress the log line.
+// preference or Accept-Language. A JSON answer carries the key as "label"
+// beside "error". Pass log=False to suppress the log line.
 func (a *Action) sl_error_label(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if len(args) < 2 {
 		return sl_error(fn, "syntax: <status: int>, <key: string>, **kwargs")
@@ -704,7 +720,7 @@ func (a *Action) sl_error_label(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwa
 	if log_it {
 		debug("sl_error_label() %d %s -> %s", int(code), key, message)
 	}
-	a.error(int(code), "%s", message)
+	a.error_labelled(int(code), message, key)
 	return sl.None, nil
 }
 

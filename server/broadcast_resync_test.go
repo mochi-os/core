@@ -536,3 +536,76 @@ func TestWorkerTaskRunsInOrderAndRecovers(t *testing.T) {
 		t.Errorf("tasks ran as %v, want in the order given", got)
 	}
 }
+
+// worker_wedge holds the (user, app) worker on a task until the test ends and
+// fills its inbox behind it, as a slow handler with a backlog does.
+func worker_wedge(t *testing.T, user, app string) {
+	t.Helper()
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	started := make(chan struct{})
+	if !worker_dispatch(user, app, &worker_frame{task: func() { close(started); <-release }}) {
+		t.Fatal("dispatch")
+	}
+	<-started
+	for i := 0; i < peer_worker_inbox()+1; i++ {
+		if !worker_inbox_offer(user, app, &worker_frame{task: func() {}}) {
+			return
+		}
+	}
+	t.Fatal("CONTROL: the inbox never filled")
+}
+
+// TestWorkerTaskBoundsTheHandOver is #83: the timeout started once the task
+// was in the inbox, and the hand-over blocked for as long as the inbox stayed
+// full, so a worker that never drained held its caller, broadcast_manager's
+// pass, for good. The hand-over counts against the timeout, and a task that
+// never reached the inbox never runs.
+func TestWorkerTaskBoundsTheHandOver(t *testing.T) {
+	setup_replication_test(t)
+	worker_wedge(t, "u-task-full", "taskapp")
+	ran := make(chan struct{}, 1)
+	finished := make(chan bool, 1)
+	go func() {
+		finished <- worker_task("u-task-full", "taskapp", 100*time.Millisecond, func() { ran <- struct{}{} })
+	}()
+	select {
+	case ok := <-finished:
+		if ok {
+			t.Error("a task that never reached the inbox reported finished")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("THE POINT: worker_task waited past its timeout for room in a full inbox")
+	}
+}
+
+// TestBroadcastPendingGCPassesOverALateApp is #83: one (user, app) whose
+// worker does not finish a stream in time is passed over for the rest of the
+// pass, not waited on once for each of its streams.
+func TestBroadcastPendingGCPassesOverALateApp(t *testing.T) {
+	gc_worker_setup(t, "u-gc-late", "gclateapp", "key1", "key2", "key3")
+	saved := broadcast_pending_gc_wait
+	broadcast_pending_gc_wait = 100 * time.Millisecond
+	t.Cleanup(func() { broadcast_pending_gc_wait = saved })
+	capture := log_captured(t)
+	worker_wedge(t, "u-gc-late", "gclateapp")
+	finished := make(chan int, 1)
+	go func() { finished <- broadcast_pending_gc(false) }()
+	select {
+	case skipped := <-finished:
+		if skipped != 0 {
+			t.Errorf("skipped %d gaps on a wedged worker", skipped)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("THE POINT: the GC waited on a wedged worker past its timeout")
+	}
+	late := 0
+	for _, line := range capture.lines {
+		if strings.Contains(line, "did not finish it in time") {
+			late++
+		}
+	}
+	if late != 1 {
+		t.Errorf("THE POINT: the GC waited on the late app %d times, want once", late)
+	}
+}

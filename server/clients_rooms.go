@@ -438,7 +438,9 @@ func clients_readable_narrowed(judge *clients_judge, narrowing *clients_narrowin
 // clients_recent is the latest of a room's timeline between two positions
 // that a judge lets its user read, oldest first and up to a limit, whether
 // more of it came before, and the position paging back from it goes on from:
-// the earliest given, or where the reading stopped short of one more.
+// the earliest given, or where the reading stopped short of one more. For a
+// limit of 0 the one event read is given up, and paging back starts where
+// the reading did, so it gives that event first.
 func clients_recent(judge *clients_judge, after int64, before int64, limit int) ([]clients_entry, bool, int64) {
 	timeline, reached, more := clients_readable(judge, after, before, limit+1, true)
 	cut := len(timeline) > limit
@@ -447,7 +449,10 @@ func clients_recent(judge *clients_judge, after int64, before int64, limit int) 
 	}
 	slices.Reverse(timeline)
 	back := reached
-	if (cut || !more) && len(timeline) > 0 {
+	switch {
+	case cut && len(timeline) == 0:
+		back = before
+	case (cut || !more) && len(timeline) > 0:
 		back = timeline[0].position
 	}
 	return timeline, more, back

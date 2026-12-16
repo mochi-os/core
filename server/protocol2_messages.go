@@ -143,11 +143,24 @@ type Receiver struct {
 	// sent anything. Touched only from the reader goroutine, so unguarded.
 	claims      int
 	proves      int
-	backing     bool            // the sender's caps listed feature_backing: it counts proves as back does
-	proved      map[string]bool // entities this stream proved: true until a message to it backs the proof
-	undecodable int             // message frames answered for not decoding (refuse)
-	ready       bool            // a message frame has arrived; the read deadline rolls per frame
-	delivered   bool            // a message has been handed to a worker
+	credited    map[string]bool            // claimed entities whose claim a delivered message has returned (credit)
+	proved      map[string]*receiver_proof // entities this stream proved, with the proof given
+	undecodable int                        // message frames answered for not decoding (refuse)
+	ready       bool                       // a message frame has arrived; the read deadline rolls per frame
+	delivered   bool                       // a message has been handed to a worker
+
+	// The address class of the connection (event_network), for the events its
+	// messages become.
+	network string
+	relayed bool
+}
+
+// receiver_proof is a proof this stream gave of one of this host's entities:
+// the signature, given again for a repeated prove without a second lookup or
+// signature, and whether a message to the entity has backed it.
+type receiver_proof struct {
+	signature []byte
+	backed    bool
 }
 
 // wire_deadline is the part of a real libp2p stream that bounds a read. The
@@ -203,6 +216,7 @@ func receive_messages_guarded(s p2p_network.Stream) {
 		written:   make(chan struct{}),
 		claimed:   map[string]bool{},
 	}
+	r.network, r.relayed = event_network(s.Conn().RemoteMultiaddr())
 
 	// One sender needs one stream; a peer holding more is holding slots of a
 	// protocol whose inbound limit every other server shares.
@@ -316,7 +330,6 @@ func (r *Receiver) read_loop() bool {
 				return false
 			}
 			r.offered = f.Challenge
-			r.backing = contains_string(f.Features, feature_backing)
 			r.caps_seen.Store(true)
 			peer_hello(r.peer)
 			continue
@@ -369,25 +382,20 @@ func (r *Receiver) refuse(failure *frame_undecodable) bool {
 }
 
 // back returns one prove to the budget when a message is the first to an
-// entity this stream proved since that proof: what the proof was asked for. Any
-// message at all used to, so a peer alternating a prove with an empty message
-// had this host sign with its users' keys at wire speed. A sender that lists
-// feature_backing counts by the same rule (Sender.write_one), so the two
-// budgets stay in step. One of an earlier build counts every message as
-// backing a prove, and proves again a recipient whose prove failed each time
-// it retries the row: held to this rule its stream would be reset past
-// messages_proves_maximum such retries, so every message returns one as before.
+// entity this stream proved: what the proof was asked for. Once an entity, a
+// stream: a prove repeated for an entity already proved is answered from the
+// proof given (Receiver.prove) and returns nothing, so a peer alternating
+// proves with messages to one entity spends its budget and has its stream
+// reset. Every sender counts by the same rule (Sender.write_one), whatever its
+// caps list, so the two budgets stay in step; an earlier build that refunded
+// every message for a sender not listing feature_backing let that sender have
+// this host sign at wire speed.
 func (r *Receiver) back(to string) {
-	if !r.backing {
-		if r.proves > 0 {
-			r.proves--
-		}
+	proof := r.proved[to]
+	if to == "" || proof == nil || proof.backed {
 		return
 	}
-	if to == "" || !r.proved[to] {
-		return
-	}
-	r.proved[to] = false
+	proof.backed = true
 	if r.proves > 0 {
 		r.proves--
 	}
@@ -419,6 +427,18 @@ func (r *Receiver) handle(f *Frame) bool {
 			r.stream.Reset()
 			return false
 		}
+		r.lock.Lock()
+		_, again := r.claimed[f.From]
+		held := len(r.claimed)
+		r.lock.Unlock()
+		if !again && held >= messages_claimed_maximum {
+			info("Messages: claims for too many entities peer=%q session=%s — over %d", r.peer, r.session, messages_claimed_maximum)
+			r.stream.Reset()
+			return false
+		}
+		if !r.sign() {
+			return false
+		}
 		if err := claim_verify(f.From, r.challenge, f.Signature, net_id, protocol_messages); err != nil {
 			// A claim that does not verify is not a retry, it is a peer spending
 			// our signature checks on nothing. Matches /mochi/2/stream, which used
@@ -443,8 +463,7 @@ func (r *Receiver) handle(f *Frame) bool {
 			r.stream.Reset()
 			return false
 		}
-		r.prove(f.To)
-		return true
+		return r.prove(f.To)
 
 	case frame_type_message:
 		// Backs a prove whatever becomes of the message: the sending side
@@ -486,16 +505,49 @@ func (r *Receiver) handle(f *Frame) bool {
 	return true
 }
 
-// credit returns one claim budget once a message shows the peer is doing the
-// work that budget exists to gate: a message from the claimed entity that a
-// handler takes, or a copy of one it took. Floored at zero - it is an allowance
-// for claims the peer has not backed, not a running total. A message that goes
-// nowhere returns nothing, or a peer alternating a claim for a minted entity
-// with junk from it grows `claimed` without limit.
-func (r *Receiver) credit() {
+// credit returns an entity's claim to the budget once a message shows the peer
+// is doing the work that budget exists to gate: a message from the claimed
+// entity that a handler takes, or a copy of one that entity sent and a handler
+// took (message_own). Once an entity, a stream, and floored at zero - it is an
+// allowance for claims the peer has not backed, not a running total. A message
+// that goes nowhere returns nothing, nor does a copy of an id another entity's
+// message or a broadcast announcement made, or a peer alternating a claim for a
+// minted entity with such frames grows `claimed` without limit.
+func (r *Receiver) credit(entity string) {
+	r.lock.Lock()
+	claimed := r.claimed[entity]
+	r.lock.Unlock()
+	if !claimed || r.credited[entity] {
+		return
+	}
+	if r.credited == nil {
+		r.credited = map[string]bool{}
+	}
+	r.credited[entity] = true
 	if r.claims > 0 {
 		r.claims--
 	}
+}
+
+// sign charges one claim verified or one entity proof signed to the peer's
+// budget (p2p_signature_allowed). Answers false, having reset the stream, when
+// the budget is spent.
+func (r *Receiver) sign() bool {
+	if p2p_signature_allowed(r.peer) {
+		return true
+	}
+	info("Messages: signature budget spent peer=%q session=%s — over %d a minute", r.peer, r.session, rate_limit_p2p_signatures.limit)
+	r.stream.Reset()
+	return false
+}
+
+// p2p_signature_allowed charges one claim verified or one entity proof signed,
+// on either protocol, to the peer's budget across all its streams
+// (rate_limit_p2p_signatures): the per-stream budgets bound one stream, and a
+// peer may open many. Configured bootstraps are not charged, as for the stream
+// limit.
+func p2p_signature_allowed(peer string) bool {
+	return peer_is_bootstrap(peer) || rate_limit_p2p_signatures.allow(peer)
 }
 
 // dispatch_message checks one message frame's claim, decides whether it can be
@@ -520,7 +572,9 @@ func (r *Receiver) dispatch_message(f *Frame) {
 	if tracked {
 		switch state, reason := message_state(f.ID); state {
 		case message_applied:
-			r.credit()
+			if message_own(f.ID, f.From) {
+				r.credit(f.From)
+			}
 			r.reply(&Frame{Type: frame_type_ack, Replies: []string{f.ID}})
 			return
 		case message_refused:
@@ -573,17 +627,21 @@ func (r *Receiver) dispatch_message(f *Frame) {
 	// copy arriving while the first still runs waits for its outcome: acked now,
 	// a later retryable failure of the first would lose the message.
 	if tracked {
-		switch state, reason := message_begin(f.ID, r.peer, reply); state {
+		switch state, reason := message_begin(f.ID, r.peer, f.From, reply); state {
 		case message_running:
 			if reason != "" {
 				reply.fail(reason)
 				return
 			}
 			debug("Messages: message %q is running, the copy waits peer=%q", f.ID, r.peer)
-			r.credit()
+			if message_own(f.ID, f.From) {
+				r.credit(f.From)
+			}
 			return
 		case message_applied:
-			r.credit()
+			if message_own(f.ID, f.From) {
+				r.credit(f.From)
+			}
 			reply.ack()
 			return
 		case message_refused:
@@ -597,11 +655,13 @@ func (r *Receiver) dispatch_message(f *Frame) {
 		key = user.UID
 	}
 	wf := &worker_frame{
-		frame:  f,
-		peer:   r.peer, // sender's libp2p peer ID
-		user:   user,
-		reply:  reply,
-		marked: tracked,
+		frame:   f,
+		peer:    r.peer, // sender's libp2p peer ID
+		user:    user,
+		reply:   reply,
+		marked:  tracked,
+		network: r.network,
+		relayed: r.relayed,
 	}
 	if !worker_dispatch(key, a.id, wf) {
 		worker_fail(wf, fail_buffer_full)
@@ -612,7 +672,7 @@ func (r *Receiver) dispatch_message(f *Frame) {
 		// The claim did the thing a claim is for, so its budget comes back.
 		// Without this a peer speaking for more entities than the cap loses
 		// delivery part-way through a session.
-		r.credit()
+		r.credit(f.From)
 	}
 }
 
@@ -620,33 +680,46 @@ func (r *Receiver) dispatch_message(f *Frame) {
 // not hosted here; fail_transient that users.db would not say, which the
 // sender retries; fail_unproven means it is but the key is missing, which must
 // not be downgraded into serving the entity unauthenticated. A proof given is
-// recorded, for the message to the entity that backs it (Receiver.back).
-func (r *Receiver) prove(entity string) {
+// recorded, for the message to the entity that backs it (Receiver.back), and
+// given again from the record for a repeated prove: one lookup and one
+// signature per entity a stream, however often it is asked. A repeat still
+// counts against the prove budget and is never backed, so it is still bounded,
+// while a sender whose first answer was dropped (reply) still gets its proof.
+// Answers false when the peer's signature budget is spent and the stream reset.
+func (r *Receiver) prove(entity string) bool {
+	if proof := r.proved[entity]; proof != nil {
+		r.reply(&Frame{Type: frame_type_claim, From: entity, Signature: proof.signature})
+		return true
+	}
 	if entity == "" || !valid(entity, "entity") {
 		r.reply(&Frame{Type: frame_type_fail, From: entity, Reason: fail_unknown_user})
-		return
+		return true
+	}
+	if !r.sign() {
+		return false
 	}
 	owner, err := user_owner(entity)
 	if err != nil {
 		info("Messages: unable to read the owner of entity %q for peer=%q session=%s: %v", entity, r.peer, r.session, err)
 		r.reply(&Frame{Type: frame_type_fail, From: entity, Reason: fail_transient})
-		return
+		return true
 	}
 	if owner == nil {
 		r.reply(&Frame{Type: frame_type_fail, From: entity, Reason: fail_unknown_user})
-		return
+		return true
 	}
 	signature := responder_sign(entity, r.offered, r.peer, protocol_messages)
 	if signature == nil {
 		info("Messages: cannot prove entity %q to peer=%q session=%s", entity, r.peer, r.session)
 		r.reply(&Frame{Type: frame_type_fail, From: entity, Reason: fail_unproven})
-		return
+		return true
 	}
 	if r.proved == nil {
-		r.proved = map[string]bool{}
+		r.proved = map[string]*receiver_proof{}
 	}
-	r.proved[entity] = true
+	r.proved[entity] = &receiver_proof{signature: signature}
 	r.reply(&Frame{Type: frame_type_claim, From: entity, Signature: signature})
+	return true
 }
 
 // reply posts a frame onto the per-stream replies channel, dropping it if the

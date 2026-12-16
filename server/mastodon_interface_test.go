@@ -822,6 +822,28 @@ func TestMastodonSnapshotsPrune(t *testing.T) {
 			t.Errorf("THE POINT: the %s %s kept %v, want %v", c.kind, c.key, kept, c.kept)
 		}
 	}
+
+	// A person blocked as they are unfollowed, or muted as they stop
+	// following, keeps what the lists show them from; one no list shows any
+	// more does not.
+	blocking := "https://remote.example/users/blocking"
+	muting := "https://remote.example/users/muting"
+	leaving := "https://remote.example/users/leaving"
+	for _, person := range []string{blocking, muting, leaving} {
+		keep("account", person, now())
+		user.exec("insert into following (account, actor, inbox, activity, accepted, created) values ('f1', ?, 'https://remote.example/inbox', 'x', 1, 1)", person)
+	}
+	blocked_add(alice, blocking)
+	user.exec("insert into muted (actor, created) values (?, 1)", muting)
+	for _, person := range []string{muting, leaving} {
+		user.exec("delete from following where actor=?", person)
+		mastodon_forget(alice, person)
+	}
+	for person, kept := range map[string]bool{blocking: true, muting: true, leaving: false} {
+		if (count("account", person) == 1) != kept {
+			t.Errorf("THE POINT: the account of %s kept %v, want %v", person, !kept, kept)
+		}
+	}
 }
 
 // TestMastodonPushPolicy: a push subscription asking for notifications only

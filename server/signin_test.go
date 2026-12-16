@@ -941,6 +941,19 @@ func TestSigninBlueskyClient(t *testing.T) {
 	if held, w := validate(access, "DPoP", f.proof(t, "GET", "/api/v1/accounts/verify_credentials", access)); held != nil || w.Code != 503 || w.Header().Get("Retry-After") == "" {
 		t.Errorf("THE POINT: a proof past the window's most: %d %q", w.Code, w.Header().Get("Retry-After"))
 	}
+	// A proof by a key the token is not bound to is refused as not the
+	// token's, before it is charged to its key or kept: a token's holder with
+	// keys of their own would otherwise fill the window for every client.
+	stranger := jwk_thumbprint(bluesky_jwk(&other.key.PublicKey))
+	if held, w := validate(access, "DPoP", other.proof(t, "GET", "/api/v1/accounts/verify_credentials", access)); held != nil || w.Code != 401 {
+		t.Errorf("THE POINT: a proof by another key was charged to the window: %d", w.Code)
+	}
+	rate_limit_proofs.lock.Lock()
+	charged := rate_limit_proofs.entries[stranger+" "+rate_limit_domain("example.com")]
+	rate_limit_proofs.lock.Unlock()
+	if charged != nil {
+		t.Error("THE POINT: a proof by another key was charged to that key's quota")
+	}
 	signin_proofs_maximum = maximum
 	if held, _ := validate(access, "DPoP", replay); held != nil {
 		t.Error("THE POINT: a full window forgot a proof it held")
@@ -1889,6 +1902,14 @@ func TestSigninRequestsLimited(t *testing.T) {
 	if w := push(); w.Code != 429 {
 		t.Errorf("THE POINT: a pushed request past the limit: %d", w.Code)
 	}
+	// Past the limit the client is not resolved at all: one named by a
+	// document would have the server fetch it for an anonymous caller.
+	if w, _ := signin_call("GET", "/oauth/authorize?client_id=unknown&redirect_uri=https%3A%2F%2Ftusky.example%2Fcb&response_type=code", "", nil); w.Code != 429 {
+		t.Errorf("THE POINT: a request past the limit resolved its client first: %d", w.Code)
+	}
+	if w, _ := signin_call("POST", "/oauth/par", "client_id=unknown&redirect_uri=https%3A%2F%2Ftusky.example%2Fcb&response_type=code", nil); w.Code != 429 {
+		t.Errorf("THE POINT: a push past the limit authenticated its client first: %d", w.Code)
+	}
 	// One pushed is charged as it is pushed, and taken up it takes its own
 	// place, so it is not charged again.
 	if w, _ := signin_call("GET", "/oauth/authorize?client_id="+client+"&request_uri="+url.QueryEscape(pushed), "", nil); w.Code != 302 || !strings.Contains(w.Header().Get("Location"), "oauth/consent?request=") {
@@ -2294,13 +2315,18 @@ func TestClientDocumentIsAStrangers(t *testing.T) {
 		}
 	}))
 	t.Cleanup(server.Close)
-	saved_host, saved_provoked, saved_share, saved_documents := rate_limit_host, rate_limit_provoked, network_share, client_documents
+	saved_host, saved_provoked, saved_share, saved_documents, saved_sets := rate_limit_host, rate_limit_provoked, network_share, client_documents, client_key_sets
 	rate_limit_host = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1, window: 60}
 	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 100, window: 60}
 	network_share, client_documents = 1, map[string]*client_document{}
 	t.Cleanup(func() {
-		rate_limit_host, rate_limit_provoked, network_share, client_documents = saved_host, saved_provoked, saved_share, saved_documents
+		rate_limit_host, rate_limit_provoked, network_share, client_documents, client_key_sets = saved_host, saved_provoked, saved_share, saved_documents, saved_sets
 	})
+	// Each fetch below is the first: a key set fetched is kept.
+	client_keys := func(c *gin.Context, cl *signin_client) ([]map[string]any, error) {
+		client_key_sets = map[string]*client_key_set{}
+		return client_keys(c, cl, "")
+	}
 	address, _ := url.Parse(server.URL)
 	if !rate_limit_host.allow(url_host(address.Hostname())) {
 		t.Fatal("CONTROL: the server's own budget for the host was spent before the test spent it")
@@ -2323,6 +2349,56 @@ func TestClientDocumentIsAStrangers(t *testing.T) {
 	}
 	if _, err := client_keys(from("192.0.2.3"), cl); err != nil {
 		t.Errorf("CONTROL: another address's fetch of the keys: %v", err)
+	}
+}
+
+// A URL client's key set is kept as long as its document, so its every token,
+// pushed request and revocation does not fetch it again from the asking
+// address's share; an assertion naming a key the set lacks fetches it again,
+// at most once a minute, and a set past its document's lifetime is fetched
+// again.
+func TestClientKeysAreKept(t *testing.T) {
+	create_signin_test_env(t)
+	var fetches atomic.Int32
+	set := `{"keys":[{"kty":"EC","crv":"P-256","kid":"one","x":"AA","y":"AA"}]}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetches.Add(1)
+		fmt.Fprint(w, set)
+	}))
+	t.Cleanup(server.Close)
+	saved_provoked, saved_share, saved_sets := rate_limit_provoked, network_share, client_key_sets
+	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 100, window: 60}
+	network_share, client_key_sets = 100, map[string]*client_key_set{}
+	t.Cleanup(func() { rate_limit_provoked, network_share, client_key_sets = saved_provoked, saved_share, saved_sets })
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "http://example.com/oauth/token", nil)
+	c.Request.RemoteAddr = "192.0.2.1:1234"
+	cl := &signin_client{ID: server.URL + "/client.json", KeysURL: server.URL + "/keys.json"}
+	keys := func(kid string) string {
+		t.Helper()
+		got, err := client_keys(c, cl, kid)
+		if err != nil {
+			t.Fatalf("CONTROL: the keys: %v", err)
+		}
+		return fmt.Sprint(got[0]["kid"])
+	}
+	keys("one")
+	keys("one")
+	keys("")
+	if n := fetches.Load(); n != 1 {
+		t.Errorf("THE POINT: three assertions fetched the key set %d times, want once", n)
+	}
+	set = `{"keys":[{"kty":"EC","crv":"P-256","kid":"two","x":"AA","y":"AA"}]}`
+	if kid := keys("two"); kid != "one" || fetches.Load() != 1 {
+		t.Errorf("THE POINT: a key the set lacks fetched it again within a minute of the last fetch (%s, %d fetches)", kid, fetches.Load())
+	}
+	client_key_sets[cl.KeysURL].fetched = now() - client_keys_refresh - 1
+	if kid := keys("two"); kid != "two" || fetches.Load() != 2 {
+		t.Errorf("THE POINT: a key the set lacks did not fetch it again (%s, %d fetches)", kid, fetches.Load())
+	}
+	client_key_sets[cl.KeysURL].fetched = now() - client_document_lifetime - 1
+	if keys("two"); fetches.Load() != 3 {
+		t.Errorf("THE POINT: a set past its document's lifetime was not fetched again (%d fetches)", fetches.Load())
 	}
 }
 
@@ -2433,6 +2509,15 @@ func TestSigninRegistrationBounded(t *testing.T) {
 	if w, answer := signin_call("POST", "/oauth/token", "grant_type=client_credentials&client_id="+client+"&client_secret="+secret+"&scope=write", nil); w.Code != 400 || answer["error"] != "invalid_scope" {
 		t.Errorf("THE POINT: an app token for a scope not registered: %d %v", w.Code, answer)
 	}
+	// A scope under a registered one, past the length a registration's
+	// scopes may have, is refused and keeps nothing.
+	under := "read:" + strings.Repeat("x", client_field_maximum)
+	if w, answer := signin_call("POST", "/oauth/token", "grant_type=client_credentials&client_id="+client+"&client_secret="+secret+"&scope="+under, nil); w.Code != 400 || answer["error"] != "invalid_scope" {
+		t.Errorf("THE POINT: an app token for an overlong scope: %d %v", w.Code, answer)
+	}
+	if kept, _ := networks.exists("select 1 from tokens where client=? and length(scopes)>?", client, client_field_maximum); kept {
+		t.Error("THE POINT: an overlong scope was kept")
+	}
 
 	old := now() - client_unused - 1
 	for _, id := range []string{"idle", "signed", "own"} {
@@ -2440,6 +2525,17 @@ func TestSigninRegistrationBounded(t *testing.T) {
 	}
 	db_open("db/users.db").exec("insert into tokens (hash, user, app, created, kind, client) values ('sweep-signed', ?, '', ?, ?, 'signed')", alice.UID, now(), token_signin)
 	networks.exec("insert into tokens (hash, client, scopes, created) values ('sweep-own', 'own', '', ?)", now())
+	// A read of the sign-ins that fails removes nothing: the sweep cannot
+	// tell an unused registration from one in use.
+	users := db_open("db/users.db")
+	users.exec("alter table tokens rename to away")
+	client_sweep()
+	users.exec("alter table away rename to tokens")
+	for _, id := range []string{"idle", "signed", "own"} {
+		if client_read(id) == nil {
+			t.Errorf("THE POINT: a sweep whose read of the sign-ins failed removed %s", id)
+		}
+	}
 	client_sweep()
 	// A registration holding only its own token goes with it: anyone may
 	// mint one for a registration they made.

@@ -12,6 +12,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
 	"math/rand/v2"
 	"sync"
@@ -58,6 +59,11 @@ const (
 	// its record hourly, so an hour bounds relay to currently-active
 	// peers.
 	peer_record_relay_maximum_age = 3600
+
+	// peer_record_refresh_interval is how stale peers.db's time for a record
+	// may grow before its subject's announcing it again is written there; the
+	// time held in memory is refreshed on every announcement.
+	peer_record_refresh_interval = 600
 
 	// peer_record_relay_jitter — relaying waits a random fraction of
 	// this (seconds) before answering, so simultaneous holders spread
@@ -172,16 +178,48 @@ func peer_record_newer(id string, sequence uint64) bool {
 // this from a relayed record, which any peer may carry. A record newer than the
 // one held has its addresses applied, as source introduced them, and is kept
 // once they have made its subject a peer the registry holds, so a record counts
-// under the same ceiling as its peer. Reports whether the record was valid and
-// newer.
+// under the same ceiling as its peer. The record held, announced again by its
+// subject, is refreshed (peer_record_refresh) and its addresses applied:
+// libp2p signs a new record only when the addresses change, so a server whose
+// addresses hold announces the same one every hour. Reports whether the record
+// was valid and newer, or the one held refreshed.
 func peer_record_apply(origin, encoded, source string) bool {
 	id, addresses, sequence, data, ok := peer_record_verify(encoded)
-	if !ok || id != origin || !peer_record_newer(id, sequence) {
+	if !ok || id != origin {
 		return false
+	}
+	if !peer_record_newer(id, sequence) {
+		if !peer_record_refresh(id, sequence, data) {
+			return false
+		}
+		peer_apply_addresses(id, addresses, source)
+		return true
 	}
 	peer_apply_addresses(id, addresses, source)
 	if peer_held(id) {
 		peer_record_store(id, sequence, data)
+	}
+	return true
+}
+
+// peer_record_refresh marks the record held for id as announced again now,
+// where data is that very record, so it stays relayable (peer_record_relayable)
+// and the sweep keeps it, and reports whether it was. Only for the subject's
+// own announcement (peer_record_apply): a third party's relay of a record
+// refreshes nothing, or a replayed relay would keep a dead peer's record fresh.
+func peer_record_refresh(id string, sequence uint64, data []byte) bool {
+	peer_records_lock.Lock()
+	stored, found := peer_records[id]
+	if !found || stored.Sequence != sequence || !bytes.Equal(stored.Envelope, data) {
+		peer_records_lock.Unlock()
+		return false
+	}
+	saved := stored.Updated
+	stored.Updated = now()
+	peer_records[id] = stored
+	peer_records_lock.Unlock()
+	if saved < now()-peer_record_refresh_interval {
+		peer_record_save(id, data, sequence)
 	}
 	return true
 }

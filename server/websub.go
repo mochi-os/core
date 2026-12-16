@@ -572,7 +572,7 @@ func websub_announce(topic string) {
 		websub_waiting_lock.Lock()
 		delete(websub_waiting, topic)
 		websub_waiting_lock.Unlock()
-		websub_distribute(topic)
+		guard("websub distribute", nil, func() { websub_distribute(topic) })
 	})
 }
 
@@ -607,10 +607,20 @@ func websub_distribute(topic string) {
 	if kind == "" {
 		kind = "application/rss+xml"
 	}
+	// Each write stops the distribution when it fails: dispatches naming an
+	// edition that was not kept would send nothing, and the next publish
+	// distributes the feed as it then is.
 	edition, t := uid(), now()
-	db.exec("insert into editions (id, topic, type, content, created) values (?, ?, ?, ?, ?)", edition, topic, kind, content, t)
-	db.exec("insert into dispatches (topic, callback, host, edition, next, created) select topic, callback, host, ?, ?, ? from subscribers where topic=? and expires>? on conflict(topic, callback) do update set host=excluded.host, edition=excluded.edition, next=case when dispatches.attempts=0 then excluded.next else dispatches.next end, created=case when dispatches.attempts=0 then excluded.created else dispatches.created end", edition, t, t, topic, t)
-	db.exec("delete from editions where topic=? and id!=? and not exists (select 1 from dispatches where edition=editions.id)", topic, edition)
+	if err := db.exec_e("insert into editions (id, topic, type, content, created) values (?, ?, ?, ?, ?)", edition, topic, kind, content, t); err != nil {
+		warn("WebSub could not keep an edition of %q: %v", topic, err)
+		return
+	}
+	if err := db.exec_e("insert into dispatches (topic, callback, host, edition, next, created) select topic, callback, host, ?, ?, ? from subscribers where topic=? and expires>? on conflict(topic, callback) do update set host=excluded.host, edition=excluded.edition, next=case when dispatches.attempts=0 then excluded.next else dispatches.next end, created=case when dispatches.attempts=0 then excluded.created else dispatches.created end", edition, t, t, topic, t); err != nil {
+		warn("WebSub could not queue an edition of %q: %v", topic, err)
+		db.exec_bg("websub distribute", "delete from editions where id=? and not exists (select 1 from dispatches where edition=editions.id)", edition)
+		return
+	}
+	db.exec_bg("websub distribute", "delete from editions where topic=? and id!=? and not exists (select 1 from dispatches where edition=editions.id)", topic, edition)
 	websub_wake()
 }
 
@@ -1009,11 +1019,11 @@ func api_websub_unsubscribe(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs 
 		return sl.None, nil
 	}
 	db.exec("update websub set state='leaving', asked=? where id=?", now(), row_string(row, "id"))
-	go func() {
+	go guard("websub unsubscribe", nil, func() {
 		if err := websub_ask(row, "unsubscribe"); err != nil {
-			db.exec("delete from websub where id=?", row_string(row, "id"))
+			db.exec_bg("websub unsubscribe", "delete from websub where id=?", row_string(row, "id"))
 		}
-	}()
+	})
 	return sl.None, nil
 }
 

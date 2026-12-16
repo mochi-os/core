@@ -13,6 +13,32 @@ import (
 	"time"
 )
 
+// A run is settled as it unwinds, a panicking handler's included, and at
+// startup: a settle the database refuses is reported and leaves the row
+// started for the next start, not a panic out of the deferred call.
+func TestScheduleSettleSurvivesARefusedWrite(t *testing.T) {
+	data_dir = t.TempDir()
+	os.MkdirAll(data_dir+"/db", 0755)
+	db := db_open("db/schedule.db")
+	db.exec("create table schedule (id integer primary key, user int not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null, started int not null default 0)")
+	db.exec("insert into schedule (id, user, app, due, event, data, interval, created, started) values (1, 'u1', 'a', 1, 'once', '', 0, 1, 5), (2, 'u1', 'a', 1, 'tick', '', 300, 1, 5)")
+	db.exec("create trigger refuse_delete before delete on schedule begin select raise(abort, 'refused'); end")
+	db.exec("create trigger refuse_update before update on schedule begin select raise(abort, 'refused'); end")
+	for _, se := range []ScheduledEvent{{ID: 1, Interval: 0}, {ID: 2, Interval: 300}} {
+		func() {
+			defer func() {
+				if fault := recover(); fault != nil {
+					t.Errorf("THE POINT: settling row %d panicked on a refused write: %v", se.ID, fault)
+				}
+			}()
+			schedule_settle(&se)
+		}()
+	}
+	if count := db.integer("select count(*) from schedule where started=5"); count != 2 {
+		t.Errorf("CONTROL: %d rows left started, want both, the writes having been refused", count)
+	}
+}
+
 // schedule_update_due updates the due time for a scheduled event (test helper)
 func schedule_update_due(id int64, due int64) {
 	db := schedule_db()
@@ -26,7 +52,7 @@ func TestScheduleDatabase(t *testing.T) {
 
 	// Create schedule database
 	db := db_open("db/schedule.db")
-	db.exec("create table schedule (id integer primary key, user int not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null, started int not null default 0)")
+	db.exec("create table schedule (id integer primary key, user int not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null, started int not null default 0, claimed int not null default 0)")
 	db.exec("create index schedule_due on schedule(due)")
 	db.exec("create index schedule_app_event on schedule(app, event)")
 
@@ -394,12 +420,13 @@ func TestScheduleClaimBeforeExecute(t *testing.T) {
 	os.MkdirAll(data_dir+"/db", 0755)
 
 	db := db_open("db/schedule.db")
-	db.exec("create table schedule (id integer primary key, user int not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null, started int not null default 0)")
+	db.exec("create table schedule (id integer primary key, user int not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null, started int not null default 0, claimed int not null default 0)")
 	db.exec("create index schedule_due on schedule(due)")
 
 	t.Run("one-shot event held on claim", func(t *testing.T) {
 		data, _ := json.Marshal(map[string]any{})
-		id, _ := schedule_create("u0", "test-app", now(), "one_shot", string(data), 0)
+		due := now()
+		id, _ := schedule_create("u0", "test-app", due, "one_shot", string(data), 0)
 
 		if schedule_get(id) == nil {
 			t.Fatal("expected event to exist before claim")
@@ -412,12 +439,27 @@ func TestScheduleClaimBeforeExecute(t *testing.T) {
 		if se == nil {
 			t.Fatal("the claim deleted the one-shot; schedule_run deletes it, after the check")
 		}
-		if se.Due < now()+schedule_retry_seconds-1 {
-			t.Errorf("held due = %d, want at least now+%d", se.Due, schedule_retry_seconds)
+		if se.Claimed < now()+schedule_retry_seconds-1 || se.ready() != se.Claimed {
+			t.Errorf("held until %d (ready %d), want at least now+%d", se.Claimed, se.ready(), schedule_retry_seconds)
+		}
+		if se.Due != due {
+			t.Errorf("THE POINT: the claim moved the one-shot's due from %d to %d; the app keys its rows on the due it asked for", due, se.Due)
 		}
 		if schedule_claim(id, 0) {
 			t.Error("a held one-shot was claimed again")
 		}
+		for _, held := range schedule_due(now()) {
+			if held.ID == id {
+				t.Error("a held one-shot was answered as due")
+			}
+		}
+		// A job due before the claim lapses is next, though the held one's
+		// due is earlier: the manager sleeps until the next one is ready.
+		sooner, _ := schedule_create("u0", "test-app", now()+30, "sooner", string(data), 0)
+		if next := schedule_next(); next == nil || next.ID != sooner {
+			t.Errorf("THE POINT: the next job is %+v, want job %d, ready before the held one's claim lapses", next, sooner)
+		}
+		schedule_delete(sooner)
 	})
 
 	t.Run("recurring event due updated on claim", func(t *testing.T) {
@@ -450,7 +492,7 @@ func TestScheduleEdgeCases(t *testing.T) {
 	os.MkdirAll(data_dir+"/db", 0755)
 
 	db := db_open("db/schedule.db")
-	db.exec("create table schedule (id integer primary key, user int not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null, started int not null default 0)")
+	db.exec("create table schedule (id integer primary key, user int not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null, started int not null default 0, claimed int not null default 0)")
 
 	t.Run("empty data", func(t *testing.T) {
 		id, _ := schedule_create("u1", "test-app", now()+100, "event", "", 0)
@@ -523,7 +565,7 @@ func TestScheduleManagerTiming(t *testing.T) {
 		os.MkdirAll(data_dir+"/db", 0755)
 
 		db := db_open("db/schedule.db")
-		db.exec("create table schedule (id integer primary key, user int not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null, started int not null default 0)")
+		db.exec("create table schedule (id integer primary key, user int not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null, started int not null default 0, claimed int not null default 0)")
 		db.exec("create index schedule_due on schedule(due)")
 
 		// Create event 30 seconds from now
@@ -549,7 +591,7 @@ func TestScheduleConcurrency(t *testing.T) {
 	os.MkdirAll(data_dir+"/db", 0755)
 
 	db := db_open("db/schedule.db")
-	db.exec("create table schedule (id integer primary key, user int not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null, started int not null default 0)")
+	db.exec("create table schedule (id integer primary key, user int not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null, started int not null default 0, claimed int not null default 0)")
 	db.exec("create index schedule_due on schedule(due)")
 
 	t.Run("concurrent creates", func(t *testing.T) {

@@ -342,6 +342,7 @@ var api_account = sls.FromStringDict(sl.String("mochi.account"), sl.StringDict{
 	"notify":        sl.NewBuiltin("mochi.account.notify", api_account_notify),
 	"object":        api_account_object,
 	"password":      sl.NewBuiltin("mochi.account.password", api_account_password),
+	"picture":       sl.NewBuiltin("mochi.account.picture", api_account_picture),
 	"posts":         sl.NewBuiltin("mochi.account.posts", api_account_posts),
 	"presence":      sl.NewBuiltin("mochi.account.presence", api_account_presence),
 	"profile":       sl.NewBuiltin("mochi.account.profile", api_account_profile),
@@ -1858,7 +1859,7 @@ func account_changed(user *User, account string) {
 		account_changing_lock.Lock()
 		delete(account_changing, key)
 		account_changing_lock.Unlock()
-		account_change_send(user, account)
+		guard("account change", nil, func() { account_change_send(user, account) })
 	})
 }
 
@@ -2611,7 +2612,7 @@ func account_test_pushbullet(token string, language string, account_label string
 	req.Header.Set("Access-Token", token)
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := vendor_client(10 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return AccountTestResult{Success: false, Message: resolve_core_label(language, "accounts.test.connection_failed_detail", map[string]any{"detail": err.Error()})}
@@ -2647,7 +2648,7 @@ func account_test_claude(api_key, language string) AccountTestResult {
 	req.Header.Set("x-api-key", api_key)
 	req.Header.Set("anthropic-version", "2023-06-01")
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := vendor_client(30 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return AccountTestResult{Success: false, Message: resolve_core_label(language, "accounts.test.connection_failed_detail", map[string]any{"detail": err.Error()})}
@@ -2682,7 +2683,7 @@ func account_test_openai(api_key, language string) AccountTestResult {
 	req, _ := http.NewRequest("GET", "https://api.openai.com/v1/models", nil)
 	req.Header.Set("Authorization", "Bearer "+api_key)
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := vendor_client(10 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return AccountTestResult{Success: false, Message: resolve_core_label(language, "accounts.test.connection_failed_detail", map[string]any{"detail": err.Error()})}
@@ -3142,7 +3143,7 @@ func account_deliver_pushbullet(token, title, body, link string) bool {
 	req.Header.Set("Access-Token", token)
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := vendor_client(10 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return false

@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -666,5 +667,125 @@ func TestTrippedStepupAsksForTheEmailedCode(t *testing.T) {
 	reauthentication_advance(user, "s-other", "email")
 	if reauthentication_proven(user, "s-stepask") {
 		t.Error("THE POINT: another session's emailed code counted for this one")
+	}
+}
+
+// TestFurtherFactorCodeReason: a sign-in an authenticator or a provider
+// advanced, with the emailed code still to come, says why no code was sent
+// when none was, so the page is not left waiting for one.
+func TestFurtherFactorCodeReason(t *testing.T) {
+	guessing_env(t, "u-further", "further@example.com")
+	db_open("db/users.db").exec("update users set methods='email,totp' where uid='u-further'")
+	t.Cleanup(func() { rate_limit_code.reset("further@example.com") })
+	rate_limit_code.reset("further@example.com")
+
+	// Control: the code is sent (a reserved address is suppressed, not
+	// refused), and the answer carries no reason.
+	w := guessing_totp("further@example.com", guessing_right(t))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"mfa":true`) || strings.Contains(w.Body.String(), `"code"`) {
+		t.Fatalf("CONTROL: the authenticator before the emailed code: %d %s", w.Code, w.Body.String())
+	}
+
+	// The address has had its codes: the answer says so.
+	for rate_limit_code.allow("further@example.com") {
+	}
+	w = guessing_totp("further@example.com", guessing_step(t, 1))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"code":"too_many_codes"`) {
+		t.Errorf("THE POINT: the authenticator's answer hides the unsent code: %d %s", w.Code, w.Body.String())
+	}
+
+	// A provider's sign-in carries it on the redirect to the codes page,
+	// beside the destination.
+	user := user_by_username("further@example.com")
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest("GET", "/_/auth/oauth/github/callback", nil)
+	oauth_login_complete(c, user, "/feeds/")
+	c.Writer.WriteHeaderNow()
+	if location := recorder.Header().Get("Location"); location != "/login/codes?code=too_many_codes&redirect=%2Ffeeds%2F" {
+		t.Errorf("THE POINT: the provider's redirect hides the unsent code: %q", location)
+	}
+}
+
+// TestSecondFactorGuessesLockTheAuthenticator: wrong authenticator codes made
+// after another factor proved the sign-in count in a run that factor does not
+// clear; at account_failures_maximum the authenticator is refused, even with
+// the right code, for a lock that doubles with each trip, and the owner is
+// mailed. A right code ends the run.
+func TestSecondFactorGuessesLockTheAuthenticator(t *testing.T) {
+	user := guessing_env(t, "u-lock", "lock@example.com")
+	db_open("db/users.db").exec("update users set methods='email,totp' where uid='u-lock'")
+	sessions := db_open("db/sessions.db")
+	partial := func() string {
+		id := random_alphanumeric(32)
+		partial_create(sessions, id, "u-lock", "email", "totp", now()+300)
+		return id
+	}
+	mfa := func(id string, code string) *httptest.ResponseRecorder {
+		return network_login_post(web_auth_mfa, "/_/auth/mfa", map[string]any{"partial": id, "totp_code": code})
+	}
+	locked := func() (int64, int64) {
+		row, _ := sessions.row("select trips, expires from lockouts where user='u-lock'")
+		return row_int(row, "trips"), row_int(row, "expires")
+	}
+
+	// A right code ends the run: wrong codes either side of it do not trip.
+	id := partial()
+	for i := 0; i < account_failures_maximum-1; i++ {
+		if w := mfa(id, "000000"); w.Code != http.StatusUnauthorized {
+			t.Fatalf("wrong code %d: %d %s", i, w.Code, w.Body.String())
+		}
+	}
+	if w := mfa(id, guessing_right(t)); w.Code != http.StatusOK {
+		t.Fatalf("CONTROL: the right code inside the allowance: %d %s", w.Code, w.Body.String())
+	}
+	id = partial()
+	if w := mfa(id, "000000"); w.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong code after the right one: %d %s", w.Code, w.Body.String())
+	}
+	if trips, _ := locked(); trips != 0 {
+		t.Fatalf("CONTROL: a right code did not end the run: %d trips", trips)
+	}
+
+	// The first factor's success, which clears the failures count, leaves
+	// this run as it is.
+	for i := 0; i < account_failures_maximum-2; i++ {
+		mfa(id, "000000")
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "/", nil)
+	partial_continue(c, user, "email")
+	if w := mfa(id, "000000"); w.Code != http.StatusUnauthorized {
+		t.Fatalf("the run's last wrong code: %d %s", w.Code, w.Body.String())
+	}
+	trips, expires := locked()
+	if trips != 1 || expires < now()+account_lockout_base-5 || expires > now()+account_lockout_base {
+		t.Fatalf("THE POINT: the run of wrong codes after the emailed one did not lock the authenticator for an hour: trips %d, ends in %ds", trips, expires-now())
+	}
+	if w := mfa(partial(), guessing_step(t, 1)); w.Code != http.StatusTooManyRequests || !strings.Contains(w.Body.String(), "authenticator_locked") {
+		t.Errorf("THE POINT: the right code was taken during the lock: %d %s", w.Code, w.Body.String())
+	}
+	if w := guessing_totp("lock@example.com", guessing_step(t, 1)); w.Code != http.StatusTooManyRequests {
+		t.Errorf("THE POINT: the authenticator signed in during the lock: %d %s", w.Code, w.Body.String())
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !email_already_delivered(user, "lock@example.com", fmt.Sprintf("lockout:%d", expires)) {
+		if time.Now().After(deadline) {
+			t.Fatal("THE POINT: the owner was not mailed when the authenticator locked")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// The next run, once the lock has ended, locks it for twice as long.
+	sessions.exec("update lockouts set expires=? where user='u-lock'", now()-1)
+	id = partial()
+	for i := 0; i < account_failures_maximum; i++ {
+		mfa(id, "000000")
+	}
+	if trips, expires = locked(); trips != 2 || expires < now()+2*account_lockout_base-5 {
+		t.Errorf("THE POINT: the second lock did not double: trips %d, ends in %ds", trips, expires-now())
+	}
+	if account_lockout_length(40) != account_lockout_maximum {
+		t.Errorf("a long run of trips is not held to the maximum: %d", account_lockout_length(40))
 	}
 }

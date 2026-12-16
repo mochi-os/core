@@ -211,8 +211,8 @@ func TestPeerAdmitBoundsUnprovenPeers(t *testing.T) {
 	connected := peers["unproven-peer-0"]
 	connected.state = peer_state_connected
 	peers["unproven-peer-0"] = connected
+	peer_stranger_remove("unproven-peer-1")
 	peers_lock.Unlock()
-	peer_proven("unproven-peer-1")
 
 	// The first takes the slot the proven peer left; each after it displaces.
 	for i := 0; i < 4; i++ {

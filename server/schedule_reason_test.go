@@ -15,6 +15,7 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -119,14 +120,15 @@ func TestOneShotSurvivesAnUpgradeWindow(t *testing.T) {
 	t.Cleanup(func() { starlark_default_timeout = timeout })
 	db_open("db/schedule.db").exec(`create table schedule (id integer primary key,
 		user text not null, app text not null, due int not null, event text not null,
-		data text not null, interval int not null, created int not null, started int not null default 0)`)
+		data text not null, interval int not null, created int not null, started int not null default 0, claimed int not null default 0)`)
 
 	a := &App{id: "window-app", versions: map[string]*AppVersion{}}
 	apps_lock.Lock()
 	apps["window-app"] = a
 	apps_lock.Unlock()
 
-	id, err := schedule_create("", "window-app", now()-1, "tick", "{}", 0)
+	scheduled := now() - 1
+	id, err := schedule_create("", "window-app", scheduled, "tick", "{}", 0)
 	if err != nil || id == 0 {
 		t.Fatalf("could not create the one-shot: %v", err)
 	}
@@ -138,8 +140,11 @@ func TestOneShotSurvivesAnUpgradeWindow(t *testing.T) {
 	if held == nil {
 		t.Fatal("the claim deleted the one-shot before schedule_check could look at it")
 	}
-	if held.Due < now()+schedule_retry_seconds-1 {
-		t.Errorf("a held one-shot is due at %d, want at least now+%d so the scheduler does not spin on it", held.Due, schedule_retry_seconds)
+	if held.ready() < now()+schedule_retry_seconds-1 {
+		t.Errorf("a held one-shot is ready at %d, want at least now+%d so the scheduler does not spin on it", held.ready(), schedule_retry_seconds)
+	}
+	if next := schedule_next(); next == nil || next.ID != id || next.ready() < now()+schedule_retry_seconds-1 {
+		t.Errorf("the next job is %+v, want the held one-shot ready only when its claim lapses, so the manager sleeps until then", next)
 	}
 	if schedule_claim(id, 0) {
 		t.Error("a held one-shot was claimed a second time; two scheduler passes would both run it")
@@ -150,26 +155,37 @@ func TestOneShotSurvivesAnUpgradeWindow(t *testing.T) {
 	if schedule_get(id) == nil {
 		t.Fatal("a one-shot due during an upgrade window was dropped; nothing recreates it")
 	}
+	// What mochi.schedule.get answers while the run is deferred.
+	if waiting := schedule_visible(id); waiting == nil || new_starlark_scheduled_event(waiting).due != scheduled {
+		t.Errorf("THE POINT: a deferred one-shot reads as %+v, want due %d, the moment the app asked for", waiting, scheduled)
+	}
 
-	// The version lands, and the retry comes due.
-	file := starlark_file(t, t.TempDir(), "app.star", "def tick(e):\n    mochi.log.debug(\"one-shot ran\")\n")
+	// The version lands, and the claim lapses.
+	file := starlark_file(t, t.TempDir(), "app.star", "def tick(e):\n    mochi.log.debug(\"one-shot ran due=%d\" % e.due)\n")
 	av := &AppVersion{Version: "1.0", Execute: []string{file}}
 	apps_lock.Lock()
 	a.versions["1.0"] = av
 	a.latest = av
 	apps_lock.Unlock()
-	schedule_update_due(id, now()-1)
+	schedule_db().exec("update schedule set claimed=? where id=?", now()-1, id)
 
+	retried := schedule_due(now())
+	if len(retried) != 1 || retried[0].ID != id {
+		t.Fatalf("the one-shot whose claim lapsed is not due: %+v", retried)
+	}
 	if !schedule_claim(id, 0) {
 		t.Fatal("the retried one-shot was not claimed")
 	}
-	schedule_run(*schedule_get(id))
+	schedule_run(retried[0])
 
 	if schedule_get(id) != nil {
 		t.Error("the one-shot row survived its run; it would fire again after the retry delay")
 	}
-	if lines := strings.Join(capture.lines, "\n"); !strings.Contains(lines, "one-shot ran") {
+	lines := strings.Join(capture.lines, "\n")
+	if !strings.Contains(lines, "one-shot ran") {
 		t.Errorf("the handler did not run once the version landed; log:\n%s", lines)
+	} else if !strings.Contains(lines, fmt.Sprintf("one-shot ran due=%d", scheduled)) {
+		t.Errorf("THE POINT: the deferred handler was handed another due than %d, the moment the app asked for; log:\n%s", scheduled, lines)
 	}
 }
 
@@ -192,7 +208,7 @@ func TestOneShotIsKeptThroughItsRun(t *testing.T) {
 	t.Cleanup(func() { starlark_default_timeout = timeout })
 	db_open("db/schedule.db").exec(`create table schedule (id integer primary key,
 		user text not null, app text not null, due int not null, event text not null,
-		data text not null, interval int not null, created int not null, started int not null default 0)`)
+		data text not null, interval int not null, created int not null, started int not null default 0, claimed int not null default 0)`)
 
 	// The handler waits on a request the test answers, so the test looks at
 	// the row while the handler is still running.
@@ -264,7 +280,7 @@ func TestScheduleSettlesWhatAStopInterrupted(t *testing.T) {
 	log_captured(t)
 	db_open("db/schedule.db").exec(`create table schedule (id integer primary key,
 		user text not null, app text not null, due int not null, event text not null,
-		data text not null, interval int not null, created int not null, started int not null default 0)`)
+		data text not null, interval int not null, created int not null, started int not null default 0, claimed int not null default 0)`)
 	once, _ := schedule_create("u1", "app", now()+60, "tick", "{}", 0)
 	every, _ := schedule_create("u1", "app", now()+3600, "watch", "{}", 3600)
 	waiting, _ := schedule_create("u1", "app", now()+60, "later", "{}", 0)

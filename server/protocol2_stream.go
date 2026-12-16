@@ -26,6 +26,7 @@ import (
 
 	cbor "github.com/fxamacker/cbor/v2"
 	p2p_network "github.com/libp2p/go-libp2p/core/network"
+	multiaddr "github.com/multiformats/go-multiaddr"
 )
 
 // receive_stream is the libp2p stream handler registered for /mochi/2/stream in
@@ -112,6 +113,11 @@ func receive_stream_guarded(s p2p_network.Stream) {
 		}
 		switch f.Type {
 		case frame_type_claim:
+			if !p2p_signature_allowed(peer) {
+				info("Stream: signature budget spent peer=%q session=%s — over %d a minute", peer, session, rate_limit_p2p_signatures.limit)
+				s.Reset()
+				return
+			}
 			// A claim that does not verify is not a retry, it is a peer
 			// spending our signature checks on nothing. It used to continue.
 			if err := claim_verify(f.From, challenge, f.Signature, s.Conn().LocalPeer().String(), protocol_stream); err != nil {
@@ -175,6 +181,12 @@ func receive_stream_guarded(s p2p_network.Stream) {
 	// host-to-host stream libp2p has already authenticated.
 	ack := &Frame{Type: frame_type_ack, Replies: []string{open.ID}}
 	if to != "" {
+		if !p2p_signature_allowed(peer) {
+			info("Stream: signature budget spent peer=%q session=%s — over %d a minute", peer, session, rate_limit_p2p_signatures.limit)
+			_ = frame_write(s, &Frame{Type: frame_type_fail, Replies: []string{open.ID}, Reason: fail_transient})
+			s.Close()
+			return
+		}
 		proof := responder_sign(to, caps.Challenge, peer, protocol_stream)
 		if proof == nil {
 			info("Stream: cannot prove entity %q to peer=%q session=%s", to, peer, session)
@@ -296,6 +308,13 @@ func stream_dispatch(st *Stream, open *Frame, user *User, to, peer string) {
 		user:            user,
 		payer:           st.payer,
 		opened:          true,
+	}
+	// The connection's address class, for e.header("network"): st.remote is
+	// set by receive_stream only, so a self-loop has none.
+	if st.remote != "" {
+		if address, err := multiaddr.NewMultiaddr(st.remote); err == nil {
+			e.network, e.relayed = event_network(address)
+		}
 	}
 
 	if err := e.route(); err != nil {

@@ -425,10 +425,10 @@ func fcm_test_capture(t *testing.T) (*User, *fcm_test_transport) {
 	fcm_access_token_cache_key = base64.RawURLEncoding.EncodeToString(hash[:])
 	fcm_access_token_mu.Unlock()
 	transport := &fcm_test_transport{}
-	previous := http.DefaultTransport
-	http.DefaultTransport = transport
+	previous := vendor_transport
+	vendor_transport = transport
 	t.Cleanup(func() {
-		http.DefaultTransport = previous
+		vendor_transport = previous
 		fcm_access_token_mu.Lock()
 		fcm_access_token_cache, fcm_access_token_cache_key = cache, cache_key
 		fcm_access_token_mu.Unlock()

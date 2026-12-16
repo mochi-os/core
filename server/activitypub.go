@@ -334,18 +334,27 @@ func tombstone_key(uid string, id string) (string, string) {
 }
 
 // activitypub_cleanup drops old received ids, old copies and old tombstones.
-// Called from the delivery manager's hourly pass.
+// Called from the delivery manager's hourly pass. Each user's part is its own
+// pass, and every write a background one, so one database failing is logged
+// and the rest is cleaned up as ever.
 func activitypub_cleanup() {
 	db := networks_database()
 	users, _ := db.rows("select distinct user from actors where network='fediverse'")
 	for _, row := range users {
 		if user := user_by_uid(row_string(row, "user")); user != nil {
-			db_user_brief(user, "networks").exec("delete from seen where created<?", now()-received_age)
-			mastodon_snapshots_prune(user)
+			guard("ActivityPub cleanup of "+user.UID, nil, func() { activitypub_cleanup_user(user) })
 		}
 	}
-	db.exec("delete from copies where created<?", now()-copy_age)
-	db.exec("delete from actors where deleted>0 and deleted<?", now()-tombstone_age)
+	db.exec_bg("ActivityPub copies cleanup", "delete from copies where created<?", now()-copy_age)
+	db.exec_bg("ActivityPub tombstones cleanup", "delete from actors where deleted>0 and deleted<?", now()-tombstone_age)
+}
+
+// activitypub_cleanup_user is a user's part of activitypub_cleanup: the ids
+// of what they received and the snapshots their Mastodon apps were given,
+// past their time.
+func activitypub_cleanup_user(user *User) {
+	db_user_brief(user, "networks").exec_bg("ActivityPub seen cleanup", "delete from seen where created<?", now()-received_age)
+	mastodon_snapshots_prune(user)
 }
 
 // === Routing ===
@@ -2080,11 +2089,14 @@ func activitypub_targets(remote string, activity map[string]any) ([]*actor, []*a
 				consider(address)
 			}
 		}
-		// A reply is for the account whose post or comment it answers,
-		// mentioned or not: Mastodon sends a public reply to that account's
-		// inbox addressed to no one but the public and the replier's
-		// followers.
-		consider(activitypub_actor_of(object["inReplyTo"]))
+		// A public reply is for the account whose post or comment it
+		// answers, mentioned or not: Mastodon sends a public reply to that
+		// account's inbox addressed to no one but the public and the
+		// replier's followers. A reply addressed only to people or to the
+		// replier's followers is for those it names.
+		if activitypub_public(activitypub_addresses(activity)) {
+			consider(activitypub_actor_of(object["inReplyTo"]))
+		}
 	}
 	taken := map[string]bool{}
 	for _, a := range targets {
@@ -2424,7 +2436,9 @@ func inbound_add(user *User, account string, remote string, kind string, body []
 // every inbound_poll.
 func inbound_manager() {
 	for {
-		if inbound_process() > 0 {
+		handled := 0
+		guard("ActivityPub inbound", nil, func() { handled = inbound_process() })
+		if handled > 0 {
 			continue
 		}
 		select {
@@ -2439,6 +2453,9 @@ var inbound_lock sync.Mutex
 // inbound_process takes one batch for each account with rows waiting, oldest
 // account first, and returns how many rows it handled. A row is deleted once
 // offered to the apps; an app's error is logged and does not hold the queue.
+// A row the queue refuses to delete ends the pass as one that handled
+// nothing, so the manager waits its poll before offering it again rather than
+// offering it over and over at once.
 func inbound_process() int {
 	inbound_lock.Lock()
 	defer inbound_lock.Unlock()
@@ -2473,7 +2490,10 @@ func inbound_process() int {
 			}
 		}
 		for _, id := range ids {
-			db.exec("delete from inbound where id=?", id)
+			if err := db.exec_e("delete from inbound where id=?", id); err != nil {
+				warn("ActivityPub inbound for account %s not taken from the queue: %v", account, err)
+				return 0
+			}
 		}
 		handled += len(ids)
 	}

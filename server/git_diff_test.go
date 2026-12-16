@@ -244,10 +244,37 @@ func TestDiffQuotesPathsAsGitDoes(t *testing.T) {
 			t.Errorf("THE POINT: the patch has no line %q:\n%s", line, patch)
 		}
 	}
-	// go-git's tree walk refuses a name holding a control character before
-	// any diff is made; the quoting covers it all the same.
 	if got := unified.Quote("a/evil\ndiff --git x\x7f"); got != `"a/evil\ndiff --git x\177"` {
 		t.Errorf("a name holding a newline quotes as %s", got)
+	}
+
+	// #98: Mochi's walks take a name holding a control character, as git
+	// does, and the patch quotes it, so a newline in one cannot end the
+	// header line and spell another.
+	id, thread = diff_repository(t, "control",
+		map[string]read_file{"plain.txt": read_text("a\n")},
+		map[string]read_file{"plain.txt": read_text("a\n"), "Icon\r": read_text("icon\n"), "evil\ndiff --git x": read_text("y\n")})
+	patch = diff_patch(t, thread, sl.String(id), sl.String("base"), sl.String("head"))
+	want = []string{
+		`diff --git "a/Icon\r" "b/Icon\r"`,
+		`diff --git "a/evil\ndiff --git x" "b/evil\ndiff --git x"`,
+	}
+	if got := diff_headers(patch); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("THE POINT: the patch of names holding control characters has headers %q, want %q", got, want)
+	}
+
+	// Edited as well as moved, such a file is paired by its content, read
+	// through go-git's Change.Files.
+	id, thread = diff_repository(t, "controlmoved",
+		map[string]read_file{"old\r": read_text("one\ntwo\nthree\nfour\nfive\n")},
+		map[string]read_file{"new\r": read_text("one\ntwo\nthree\nfour\nsix\n")})
+	patch = diff_patch(t, thread, sl.String(id), sl.String("base"), sl.String("head"))
+	if !strings.Contains(patch, `"b/new\r"`) || !strings.Contains(patch, "+six") {
+		t.Errorf("THE POINT: the patch of a moved and edited file named with a control character is:\n%s", patch)
+	}
+	_, files := diff_stats(t, thread, sl.String(id), sl.String("base"), sl.String("head"))
+	if file := files["new\r"]; file == nil || file["status"] != "renamed" || file["previous"] != "old\r" {
+		t.Errorf("THE POINT: the stats of a moved and edited file named with a control character are %v", files)
 	}
 }
 

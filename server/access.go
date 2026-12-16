@@ -35,7 +35,11 @@ the operation or else its * row (an allow, since a * deny is a veto), and any
 group's allow beats any other group's deny. A member of a group capped at view
 and of another allowed to write, at the same depth, may write; a cap on every
 group at that depth holds. A depth with no row for the operation leaves it to
-the next. */
+the next.
+
+A rule, a veto or a group membership that cannot be read leaves the decision
+unknown, since it may be a deny: the check answers an error, which the Starlark
+builtins raise, rather than "no". */
 
 package main
 
@@ -46,10 +50,6 @@ import (
 	sls "go.starlark.net/starlarkstruct"
 	"strings"
 )
-
-type Access struct {
-	Grant int
-}
 
 // An app may ask about at most this many operations in one
 // mochi.access.check.any call. The access model has four levels plus the
@@ -63,8 +63,9 @@ var api_access = sls.FromStringDict(sl.String("mochi.access"), sl.StringDict{
 		"resource": sl.NewBuiltin("mochi.access.clear.resource", api_access_clear_resource),
 		"subject":  sl.NewBuiltin("mochi.access.clear.subject", api_access_clear_subject),
 	}),
-	"check": &access_check_module{},
-	"deny":  sl.NewBuiltin("mochi.access.deny", api_access_deny),
+	"check":  &access_check_module{},
+	"decide": sl.NewBuiltin("mochi.access.decide", api_access_decide),
+	"deny":   sl.NewBuiltin("mochi.access.deny", api_access_deny),
 	"list": sls.FromStringDict(sl.String("mochi.access.list"), sl.StringDict{
 		"resource": sl.NewBuiltin("mochi.access.list.resource", api_access_list_resource),
 		"subject":  sl.NewBuiltin("mochi.access.list.subject", api_access_list_subject),
@@ -114,9 +115,11 @@ func (db *DB) access_upsert(subject string, resource string, operation string, g
 	db.exec("insert into access ( subject, resource, operation, grant, granter, created ) values ( ?, ?, ?, ?, ?, ? ) on conflict ( subject, resource, operation ) do update set grant=excluded.grant, granter=excluded.granter, created=excluded.created", subject, resource, operation, grant, granter, now())
 }
 
-// Check if a user has access to perform an operation on a resource
-// owner is the user whose user.db contains the groups
-func (db *DB) access_check(owner *User, user string, role string, resource string, operation string) bool {
+// access_check answers whether a user may perform an operation on a resource;
+// owner is the user whose user.db holds the groups. An error says the rules
+// could not be read, so the answer is not known: a gate refuses on it, and a
+// caller that acts on a "no" (removing a member, say) must not take it as one.
+func (db *DB) access_check(owner *User, user string, role string, resource string, operation string) (bool, error) {
 	return db.access_check_any(owner, user, role, resource, []string{operation})
 }
 
@@ -127,35 +130,76 @@ func (db *DB) access_check(owner *User, user string, role string, resource strin
 // shared. That setup is the expensive part - the subject list costs a
 // group_levels walk, one query per depth of the user's groups, and the old
 // per-operation calling pattern paid for it once per level.
-func (db *DB) access_check_any(owner *User, user string, role string, resource string, operations []string) bool {
+//
+// A rule or group that could not be read answers an error, never a "no": a
+// deny or a veto may be what was not read. An operation the rules grant still
+// answers true when another's could not be read, since a grant read is a grant
+// whatever the others say.
+func (db *DB) access_check_any(owner *User, user string, role string, resource string, operations []string) (bool, error) {
+	resources, levels, tiers, err := access_subjects(owner, user, role, resource)
+	if err != nil {
+		return false, err
+	}
+	var failed error
+	for _, operation := range operations {
+		decided, granted, err := db.access_decide(resources, user, levels, tiers, operation)
+		if err != nil {
+			audit_access_denied(user, resource, operation)
+			if failed == nil {
+				failed = err
+			}
+			continue
+		}
+		if granted {
+			return true, nil
+		}
+		if decided {
+			audit_access_denied(user, resource, operation)
+		}
+	}
+	return false, failed
+}
 
-	// Get resource hierarchy
+// access_decision answers how the rules decide an operation for a user on a
+// resource: whether any rule decides it, and if one does, whether it grants.
+// It walks exactly what access_check does, the role tiers and the resource
+// hierarchy included, so an app asking "did a rule refuse, or none apply"
+// does not have to rebuild core's subject list.
+func (db *DB) access_decision(owner *User, user string, role string, resource string, operation string) (bool, bool, error) {
+	resources, levels, tiers, err := access_subjects(owner, user, role, resource)
+	if err != nil {
+		return false, false, err
+	}
+	return db.access_decide(resources, user, levels, tiers, operation)
+}
+
+// access_subjects builds what access_decide walks for a user on a resource:
+// the resource hierarchy, most specific first ("project/p" before "project");
+// the user's groups by depth, each depth one tier; and after them the role,
+// "+" and "*" tiers. The groups are read from the owner's user.db, and a walk
+// that fails part-way is an error: a veto or a cap may be on a group it did
+// not reach.
+func access_subjects(owner *User, user string, role string, resource string) ([]string, [][]string, [][]string, error) {
 	var resources []string
 	parts := strings.Split(resource, "/")
 	for i := len(parts); i > 0; i-- {
 		resources = append(resources, strings.Join(parts[:i], "/"))
 	}
 
-	// Build the subjects in priority order (access_decide): the user's groups
-	// by depth, each depth one tier, and after them the role, "+" and "*", a
-	// tier each.
 	var levels [][]string
 	var tiers [][]string
 	if user != "" {
-		// Look up group memberships from the owner's user.db. A walk that
-		// fails part-way is refused: a veto or a cap may be on a group it did
-		// not reach.
 		if owner != nil {
 			user_db := db_user(owner, "user")
 			defer user_db.close()
 			// A removed owner's (user_absent) reads nothing.
 			if user_db == nil || user_db.absent {
-				return false
+				return nil, nil, nil, fmt.Errorf("the owner's groups could not be read")
 			}
 			found, err := user_db.group_levels(user)
 			if err != nil {
 				warn("Database error loading group memberships: %v", err)
-				return false
+				return nil, nil, nil, fmt.Errorf("the user's groups could not be read: %w", err)
 			}
 			for _, level := range found {
 				var groups []string
@@ -177,19 +221,13 @@ func (db *DB) access_check_any(owner *User, user string, role string, resource s
 	}
 
 	tiers = append(tiers, []string{"*"})
-
-	for _, operation := range operations {
-		if db.access_decide(resources, user, levels, tiers, resource, operation) {
-			return true
-		}
-	}
-
-	return false
+	return resources, levels, tiers, nil
 }
 
-// access_decide settles one operation. The resources run most specific to
-// least, and the first resource where a subject has a matching row decides,
-// whether it grants or denies. At each resource:
+// access_decide settles one operation, answering whether a rule decides it and
+// whether that rule grants. The resources run most specific to least, and the
+// first resource where a subject has a matching row decides, whether it grants
+// or denies. At each resource:
 //   - the user's own rows decide first, their row for the operation and else
 //     their "*" row;
 //   - then a "*" deny held by any of the user's groups denies, whatever its
@@ -201,8 +239,10 @@ func (db *DB) access_check_any(owner *User, user string, role string, resource s
 //     operation or else its "*" row.
 //
 // A subject's "*" row decides before any later tier is consulted, so a user's
-// "*" deny beats a group's or "+"'s allow for the named operation.
-func (db *DB) access_decide(resources []string, user string, levels [][]string, tiers [][]string, resource string, operation string) bool {
+// "*" deny beats a group's or "+"'s allow for the named operation. A rule or
+// veto that could not be read answers an error: it may be a deny, so the
+// decision is unknown, never a fall through to a later tier's allow.
+func (db *DB) access_decide(resources []string, user string, levels [][]string, tiers [][]string, operation string) (bool, bool, error) {
 	operations := []string{operation}
 	if operation != "*" {
 		operations = append(operations, "*")
@@ -213,62 +253,78 @@ func (db *DB) access_decide(resources []string, user string, levels [][]string, 
 	}
 	for _, res := range resources {
 		decided, granted := false, false
+		var err error
 		if user != "" {
-			decided, granted = db.access_tier([]string{user}, res, operations)
+			decided, granted, err = db.access_tier([]string{user}, res, operations)
 		}
-		if !decided && db.access_vetoed(groups, res) {
-			decided = true
+		if err == nil && !decided {
+			var vetoed bool
+			vetoed, err = db.access_vetoed(groups, res)
+			if vetoed {
+				decided = true
+			}
 		}
 		for _, level := range levels {
-			if decided {
+			if decided || err != nil {
 				break
 			}
-			decided, granted = db.access_tier(level, res, operations)
+			decided, granted, err = db.access_tier(level, res, operations)
 		}
 		for _, tier := range tiers {
-			if decided {
+			if decided || err != nil {
 				break
 			}
-			decided, granted = db.access_tier(tier, res, operations)
+			decided, granted, err = db.access_tier(tier, res, operations)
+		}
+		if err != nil {
+			info("Access rule lookup failed for %q: %v", res, err)
+			return false, false, fmt.Errorf("the access rules could not be read: %w", err)
 		}
 		if decided {
-			if !granted {
-				audit_access_denied(user, resource, operation)
-			}
-			return granted
+			return true, granted, nil
 		}
 	}
 
-	return false
+	return false, false, nil
 }
 
 // access_tier settles one tier at one resource, answering whether any of its
 // subjects has a row there and whether the tier grants. Each subject decides
 // by its row for the first of the operations it holds a row for, and any
-// subject's allow beats another's deny.
-func (db *DB) access_tier(subjects []string, resource string, operations []string) (bool, bool) {
+// subject's allow beats another's deny. A read that fails answers its error,
+// unless another subject's allow decides the tier whatever the unread rule
+// says.
+func (db *DB) access_tier(subjects []string, resource string, operations []string) (bool, bool, error) {
 	decided := false
+	var failed error
 	for _, subject := range subjects {
 		for _, operation := range operations {
-			var a Access
-			if db.scan(&a, "select grant from access where subject=? and resource=? and operation=?", subject, resource, operation) {
-				if a.Grant == 1 {
-					return true, true
+			row, err := db.row("select grant from access where subject=? and resource=? and operation=?", subject, resource, operation)
+			if err != nil {
+				failed = err
+				break
+			}
+			if row != nil {
+				if row_int(row, "grant") == 1 {
+					return true, true, nil
 				}
 				decided = true
 				break
 			}
 		}
 	}
-	return decided, false
+	if failed != nil {
+		return false, false, failed
+	}
+	return decided, false, nil
 }
 
 // access_vetoed reports whether any of the groups holds a "*" deny on the
-// resource, "No access" for its members. A query that fails is taken as a
-// veto: it is a deny that could not be read.
-func (db *DB) access_vetoed(groups []string, resource string) bool {
+// resource, "No access" for its members. A query that fails answers its error:
+// it may be a deny that could not be read.
+func (db *DB) access_vetoed(groups []string, resource string) (bool, error) {
 	if len(groups) == 0 {
-		return false
+		return false, nil
 	}
 	placeholders := strings.Repeat("?,", len(groups))
 	values := []any{resource}
@@ -278,9 +334,9 @@ func (db *DB) access_vetoed(groups []string, resource string) bool {
 	vetoed, err := db.exists("select 1 from access where resource=? and operation='*' and grant=0 and subject in ("+placeholders[:len(placeholders)-1]+")", values...)
 	if err != nil {
 		info("Access veto lookup failed for %q: %v", resource, err)
-		return true
+		return false, err
 	}
-	return vetoed
+	return vetoed, nil
 }
 
 // Grant or deny access
@@ -330,47 +386,41 @@ func (db *DB) access_revoke_grant(subject string, resource string, operation str
 	db.exec("delete from access where subject=? and resource=? and operation=? and grant=?", subject, resource, operation, g)
 }
 
-// mochi.access.check(user, resource, operation) -> bool: Check if a user has access to a resource
-func api_access_check(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	if err := require_permission_acting(t, fn, "access/read"); err != nil {
-		return sl_error(fn, "%v", err)
-	}
-
-	if len(args) != 3 {
-		return sl_error(fn, "syntax: <user: string or None>, <resource: string>, <operation: string>")
-	}
-
+// access_arguments reads the user and resource a question about the rules
+// names: the user an identity, or None for an anonymous caller.
+func access_arguments(args sl.Tuple) (string, string, error) {
 	user := ""
 	if args[0] != sl.None {
 		var ok bool
 		user, ok = sl.AsString(args[0])
 		if !ok {
-			return sl_error(fn, "invalid user")
+			return "", "", fmt.Errorf("invalid user")
 		}
 		// Reject special subject markers - these are not valid user IDs
 		if user == "*" || user == "+" || strings.HasPrefix(user, "#") || strings.HasPrefix(user, "@") {
-			return sl_error(fn, "invalid user: special markers (*, +, #, @) are not valid user IDs")
+			return "", "", fmt.Errorf("invalid user: special markers (*, +, #, @) are not valid user IDs")
 		}
 	}
 
 	resource, ok := sl.AsString(args[1])
 	if !ok || resource == "" {
-		return sl_error(fn, "invalid resource")
+		return "", "", fmt.Errorf("invalid resource")
 	}
+	return user, resource, nil
+}
 
-	operation, ok := sl.AsString(args[2])
-	if !ok || operation == "" {
-		return sl_error(fn, "invalid operation")
-	}
-
+// access_open opens what a question about the calling app's rules reads: the
+// app's system database, which holds the rules, the owner whose groups decide,
+// and the role of the user asked about. The caller closes the database.
+func access_open(t *sl.Thread, user string) (*DB, *User, string, error) {
 	app := principal_app(t)
 	if app == nil {
-		return sl_error(fn, "no app")
+		return nil, nil, "", fmt.Errorf("no app")
 	}
 
 	owner := principal_owner(t)
 	if owner == nil {
-		return sl_error(fn, "no owner")
+		return nil, nil, "", fmt.Errorf("no owner")
 	}
 
 	role := ""
@@ -383,20 +433,91 @@ func api_access_check(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	db := db_app_system(owner, app)
 	if db == nil {
 		// A removed owner's (user_absent): its storage refuses every call.
-		return sl_error(fn, "no system database")
+		return nil, nil, "", fmt.Errorf("no system database")
+	}
+	return db, owner, role, nil
+}
+
+// mochi.access.check(user, resource, operation) -> bool: Check if a user has access to a resource
+// Raises when the rules or the user's groups could not be read, so a gate
+// still refuses, by aborting, and a caller that acts on a "no" never takes a
+// failed read for one.
+func api_access_check(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	if err := require_permission_acting(t, fn, "access/read"); err != nil {
+		return sl_error(fn, "%v", err)
+	}
+
+	if len(args) != 3 {
+		return sl_error(fn, "syntax: <user: string or None>, <resource: string>, <operation: string>")
+	}
+
+	user, resource, err := access_arguments(args)
+	if err != nil {
+		return sl_error(fn, "%v", err)
+	}
+
+	operation, ok := sl.AsString(args[2])
+	if !ok || operation == "" {
+		return sl_error(fn, "invalid operation")
+	}
+
+	db, owner, role, err := access_open(t, user)
+	if err != nil {
+		return sl_error(fn, "%v", err)
 	}
 	defer db.close()
-	if db.access_check(owner, user, role, resource, operation) {
-		return sl.True, nil
+	allowed, err := db.access_check(owner, user, role, resource, operation)
+	if err != nil {
+		return sl_error(fn, "%v", err)
 	}
-	return sl.False, nil
+	return sl.Bool(allowed), nil
+}
+
+// mochi.access.decide(user, resource, operation) -> bool or None: How the rules decide an operation for a user
+// True or False where a rule decides it, None where none does. It walks what
+// mochi.access.check walks: the user, their groups, their role, "+" and "*",
+// up the resource hierarchy. Raises when the rules or the user's groups could
+// not be read.
+func api_access_decide(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	if err := require_permission_acting(t, fn, "access/read"); err != nil {
+		return sl_error(fn, "%v", err)
+	}
+
+	if len(args) != 3 {
+		return sl_error(fn, "syntax: <user: string or None>, <resource: string>, <operation: string>")
+	}
+
+	user, resource, err := access_arguments(args)
+	if err != nil {
+		return sl_error(fn, "%v", err)
+	}
+
+	operation, ok := sl.AsString(args[2])
+	if !ok || operation == "" {
+		return sl_error(fn, "invalid operation")
+	}
+
+	db, owner, role, err := access_open(t, user)
+	if err != nil {
+		return sl_error(fn, "%v", err)
+	}
+	defer db.close()
+	decided, granted, err := db.access_decision(owner, user, role, resource, operation)
+	if err != nil {
+		return sl_error(fn, "%v", err)
+	}
+	if !decided {
+		return sl.None, nil
+	}
+	return sl.Bool(granted), nil
 }
 
 // mochi.access.check.any(user, resource, operations) -> bool: True if the user
 // holds ANY of the operations. Equivalent to calling mochi.access.check() once
 // per operation in the same order and stopping at the first True, but the
 // subject list - which costs a group-membership walk - is built once instead of
-// once per operation.
+// once per operation. Raises when none is granted and the rules or the user's
+// groups could not be read.
 func api_access_check_any(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission_acting(t, fn, "access/read"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -406,22 +527,9 @@ func api_access_check_any(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 		return sl_error(fn, "syntax: <user: string or None>, <resource: string>, <operations: list of string>")
 	}
 
-	user := ""
-	if args[0] != sl.None {
-		var ok bool
-		user, ok = sl.AsString(args[0])
-		if !ok {
-			return sl_error(fn, "invalid user")
-		}
-		// Reject special subject markers - these are not valid user IDs
-		if user == "*" || user == "+" || strings.HasPrefix(user, "#") || strings.HasPrefix(user, "@") {
-			return sl_error(fn, "invalid user: special markers (*, +, #, @) are not valid user IDs")
-		}
-	}
-
-	resource, ok := sl.AsString(args[1])
-	if !ok || resource == "" {
-		return sl_error(fn, "invalid resource")
+	user, resource, err := access_arguments(args)
+	if err != nil {
+		return sl_error(fn, "%v", err)
 	}
 
 	// A tuple is accepted as well as a list: core encodes a JSON array as a
@@ -448,33 +556,16 @@ func api_access_check_any(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 		operations = append(operations, operation)
 	}
 
-	app := principal_app(t)
-	if app == nil {
-		return sl_error(fn, "no app")
-	}
-
-	owner := principal_owner(t)
-	if owner == nil {
-		return sl_error(fn, "no owner")
-	}
-
-	role := ""
-	if user != "" {
-		if u := user_by_identity(user); u != nil {
-			role = u.Role
-		}
-	}
-
-	db := db_app_system(owner, app)
-	if db == nil {
-		// A removed owner's (user_absent): its storage refuses every call.
-		return sl_error(fn, "no system database")
+	db, owner, role, err := access_open(t, user)
+	if err != nil {
+		return sl_error(fn, "%v", err)
 	}
 	defer db.close()
-	if db.access_check_any(owner, user, role, resource, operations) {
-		return sl.True, nil
+	allowed, err := db.access_check_any(owner, user, role, resource, operations)
+	if err != nil {
+		return sl_error(fn, "%v", err)
 	}
-	return sl.False, nil
+	return sl.Bool(allowed), nil
 }
 
 // mochi.access.allow(subject, resource, operation, granter) -> None: Grant access

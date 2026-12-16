@@ -80,13 +80,18 @@ type worker_frame struct {
 	reply  reply_target
 	marked bool
 	task   func()
+	// The address class of the connection the frame arrived on
+	// (event_network), "" for a self-loop.
+	network string
+	relayed bool
 }
 
 // worker_task runs task on the (user, app) worker, after the frames already in
 // its inbox, so it never runs beside a handler of the same user and app, and
 // under the worker's recovery, so a panic in it costs the task and not the
-// process. It waits for the task for up to timeout, and reports whether it
-// finished, a panic included: false when no worker could take it or it was
+// process. It waits for the task for up to timeout, the hand-over to a full
+// inbox included, and reports whether it finished, a panic included: false
+// when no worker could take it in time, in which case it never runs, or it was
 // still waiting or running at the timeout, in which case it runs when reached.
 func worker_task(user, app string, timeout time.Duration, task func()) bool {
 	done := make(chan struct{})
@@ -94,13 +99,15 @@ func worker_task(user, app string, timeout time.Duration, task func()) bool {
 		defer close(done)
 		task()
 	}}
-	if !worker_dispatch(user, app, wf) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	if !worker_enqueue(user, app, wf, timer.C) {
 		return false
 	}
 	select {
 	case <-done:
 		return true
-	case <-time.After(timeout):
+	case <-timer.C:
 		return false
 	}
 }
@@ -162,6 +169,12 @@ func worker_retired(w *app_worker) bool {
 // against remote frames. False when the registry is at worker_maximum and no
 // worker exists for the pair: nothing was queued.
 func worker_dispatch(user, app string, wf *worker_frame) bool {
+	return worker_enqueue(user, app, wf, nil)
+}
+
+// worker_enqueue is worker_dispatch giving up, false with nothing queued, when
+// expired fires before the inbox has room; nil waits as long as it takes.
+func worker_enqueue(user, app string, wf *worker_frame, expired <-chan time.Time) bool {
 	key := user_app_key{user: user, app: app}
 
 	for {
@@ -186,6 +199,8 @@ func worker_dispatch(user, app string, wf *worker_frame) bool {
 		case w.inbox <- wf:
 			return true
 		case <-w.done:
+		case <-expired:
+			return false
 		}
 	}
 }
@@ -341,6 +356,8 @@ func (w *app_worker) handle(wf *worker_frame) {
 		content:         content,
 		stream:          frame_segment_stream(f.Data),
 		user:            wf.user,
+		network:         wf.network,
+		relayed:         wf.relayed,
 	}
 
 	if err := e.route(); err != nil {

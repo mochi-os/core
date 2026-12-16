@@ -8,6 +8,7 @@ package main
 import (
 	"context"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -109,6 +110,58 @@ func TestHandleReleaseOfAnOccupiedNameNeedsAStepUp(t *testing.T) {
 	}
 	if reauthentication_account_held(root, id) || handle_get("example.com", "rooty") != nil {
 		t.Error("CONTROL: the name or its account stayed after a step-up released it")
+	}
+}
+
+// mochi.handle.release refuses a release it could never make as the caller's
+// mistake, before it asks for the step-up and whatever the step-up's state:
+// a missing domain as a bad request, a name not reserved there as not found
+// and another user's name as not theirs. These used to abort as a 500, and
+// another user's occupied name asked for a step-up it would then refuse.
+func TestHandleReleaseRefusesWhatItCannotRelease(t *testing.T) {
+	root, _, _ := reauthentication_removal_env(t)
+	alice := user_by_uid("u-alice")
+	if alice == nil {
+		t.Fatal("CONTROL: no alice")
+	}
+	app := create_external_app("app3")
+	if err := permission_grant(alice, app.id, "accounts/write"); err != nil {
+		t.Fatal(err)
+	}
+	thread := create_test_thread(alice, app)
+	thread.SetLocal("context", context.Background())
+	fn := sl.NewBuiltin("mochi.handle.release", api_handle_release)
+	release := func(name string, domain string) error {
+		_, err := api_handle_release(thread, fn, sl.Tuple{sl.String(name)}, []sl.Tuple{{sl.String("domain"), sl.String(domain)}})
+		return err
+	}
+	answered := func(err error, key string, status int) bool {
+		var refusal *Refusal
+		return errors.As(err, &refusal) && refusal.Key == key && refusal.Status == status
+	}
+
+	if err := release("alice", ""); !answered(err, "errors.invalid_request", http.StatusBadRequest) {
+		t.Errorf("THE POINT: a release naming no domain answered %v, want errors.invalid_request 400", err)
+	}
+	if err := release("nobody", "example.com"); !answered(err, "errors.not_found", http.StatusNotFound) {
+		t.Errorf("THE POINT: a release of a name not reserved answered %v, want errors.not_found 404", err)
+	}
+	if err := release("rooty", "example.com"); !answered(err, "errors.handle_not_held", http.StatusForbidden) {
+		t.Errorf("THE POINT: a release of another user's occupied name, with no step-up, answered %v, want errors.handle_not_held 403", err)
+	}
+	if handle_get("example.com", "rooty") == nil || handle_get("example.com", "rooty").User != root.UID {
+		t.Fatal("THE POINT: another user's name went")
+	}
+
+	if err := release("alice", "example.com"); !answered(err, "errors.reauthentication_required", http.StatusBadRequest) {
+		t.Errorf("CONTROL: a release of her own occupied name, with no step-up, answered %v, want errors.reauthentication_required", err)
+	}
+	reauthentication_mark(thread)
+	if err := release("alice", "example.com"); err != nil {
+		t.Errorf("CONTROL: a release of her own name after a step-up answered %v", err)
+	}
+	if handle_get("example.com", "alice") != nil {
+		t.Error("CONTROL: her name stayed after a step-up released it")
 	}
 }
 

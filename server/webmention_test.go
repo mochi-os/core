@@ -391,19 +391,27 @@ func TestWebmentionResent(t *testing.T) {
 // for the requests strangers cause and the share of the address the mention
 // came from, never on the budget the server's own requests to the host draw
 // on; one the sender's share holds back waits to be tried again, while
-// another address's is fetched.
+// another address's is fetched. A source that links to the target verifies
+// the mention and gives back what it took, so a relay sending many genuine
+// mentions from one address has them all fetched.
 func TestWebmentionSourceIsAStrangers(t *testing.T) {
 	_, _, calls := create_webmention_test_env(t)
 	blog := create_webmention_pages(t)
 	target := "https://example.com/feeds/wmfp00001/post1"
-	for _, path := range []string{"/one", "/two", "/three"} {
+	for _, path := range []string{"/one", "/two"} {
+		blog.set(path, webmention_page{body: `<p>Nothing here.</p>`})
+	}
+	for _, path := range []string{"/three", "/four", "/five"} {
 		blog.set(path, webmention_page{body: `<p>See <a href="` + target + `">this</a>.</p>`})
 	}
-	saved_host, saved_provoked, saved_share := rate_limit_host, rate_limit_provoked, network_share
+	saved_host, saved_provoked, saved_share, saved_unverified := rate_limit_host, rate_limit_provoked, network_share, network_unverified
 	rate_limit_host = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1, window: 60}
 	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 100, window: 60}
 	network_share = 1
-	t.Cleanup(func() { rate_limit_host, rate_limit_provoked, network_share = saved_host, saved_provoked, saved_share })
+	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1, window: 60}
+	t.Cleanup(func() {
+		rate_limit_host, rate_limit_provoked, network_share, network_unverified = saved_host, saved_provoked, saved_share, saved_unverified
+	})
 	address, _ := url.Parse(blog.server.URL)
 	if !rate_limit_host.allow(url_host(address.Hostname())) {
 		t.Fatal("CONTROL: the server's own budget for the host was spent before the test spent it")
@@ -424,6 +432,8 @@ func TestWebmentionSourceIsAStrangers(t *testing.T) {
 	mention("192.0.2.1", "/one")
 	mention("192.0.2.1", "/two")
 	mention("192.0.2.2", "/three")
+	mention("192.0.2.3", "/four")
+	mention("192.0.2.3", "/five")
 	webmention_work()
 
 	sources := map[string]bool{}
@@ -436,6 +446,9 @@ func TestWebmentionSourceIsAStrangers(t *testing.T) {
 	calls.lock.Unlock()
 	if !sources["/three"] || (sources["/one"] == sources["/two"]) {
 		t.Errorf("THE POINT: the sources checked with the server's own budget for their host spent were %v, want one of the first address's and the second's", sources)
+	}
+	if !sources["/four"] || !sources["/five"] {
+		t.Errorf("THE POINT: the sources checked were %v, want both of the third address's, whose mentions verified", sources)
 	}
 	waiting, _ := networks_database().rows("select source, address, attempts from webmentions")
 	if len(waiting) != 1 || row_string(waiting[0], "address") != "192.0.2.1" || row_int(waiting[0], "attempts") != 1 {

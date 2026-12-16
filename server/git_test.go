@@ -963,7 +963,7 @@ func TestGitUpdateBranchRefusesChangedTarget(t *testing.T) {
 	next := plumbing.NewHash("2222222222222222222222222222222222222222")
 
 	// Target no longer holds what the merge read: refuse.
-	if err := git_update_branch(repo, user.UID, "main", other, next); err == nil {
+	if err := git_update_branch(repo, git_mover{owner: user}, "main", other, next); err == nil {
 		t.Error("git_update_branch overwrote a branch that had moved, want refusal")
 	}
 	reference, err := repo.Reference(plumbing.NewBranchReferenceName("main"), false)
@@ -975,7 +975,7 @@ func TestGitUpdateBranchRefusesChangedTarget(t *testing.T) {
 	}
 
 	// Target still holds what the merge read: proceed.
-	if err := git_update_branch(repo, user.UID, "main", current, next); err != nil {
+	if err := git_update_branch(repo, git_mover{owner: user}, "main", current, next); err != nil {
 		t.Errorf("git_update_branch on an unchanged branch = %v, want success", err)
 	}
 	reference, err = repo.Reference(plumbing.NewBranchReferenceName("main"), false)
@@ -987,14 +987,14 @@ func TestGitUpdateBranchRefusesChangedTarget(t *testing.T) {
 	}
 
 	// An invalid target name is refused rather than written.
-	if err := git_update_branch(repo, user.UID, "../../config", next, next); err == nil {
+	if err := git_update_branch(repo, git_mover{owner: user}, "../../config", next, next); err == nil {
 		t.Error("git_update_branch accepted a traversing branch name")
 	}
 
 	// A branch that does not exist is refused without a file being left for
 	// it: go-git's compare created one, empty, and every reference listing
 	// failed on it from then on.
-	if err := git_update_branch(repo, user.UID, "absent", next, next); err == nil {
+	if err := git_update_branch(repo, git_mover{owner: user}, "absent", next, next); err == nil {
 		t.Error("git_update_branch moved a branch that does not exist")
 	}
 	if _, err := os.Stat(filepath.Join(git_repo_path(user, test_app, "repo1"), "refs", "heads", "absent")); !os.IsNotExist(err) {
@@ -1029,7 +1029,7 @@ func TestGitUpdateBranchConcurrentWritersLoseAtMostOne(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			results[i] = git_update_branch(repo, user.UID, "main", start, candidates[i])
+			results[i] = git_update_branch(repo, git_mover{owner: user}, "main", start, candidates[i])
 		}(i)
 	}
 	wg.Wait()

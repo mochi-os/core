@@ -192,6 +192,7 @@ type AppVersion struct {
 	Actions   map[string]AppAction   `json:"actions"`
 	Events    map[string]AppEvent    `json:"events"`
 	Errors    map[string]AppError    `json:"errors"`
+	Hooks     map[string]AppHook     `json:"hooks"` // the handlers core calls when data it holds, which the app's decisions rest on, changes (hook.go)
 	Functions map[string]AppFunction `json:"functions"`
 	// Commit.Function names a Starlark function called after any committed write
 	// to this app's per-user DB. Handlers MUST be idempotent: commit_hook_drain
@@ -834,7 +835,11 @@ var (
 			{"groups/read", ""},
 			{"tokens/create", ""},
 		}},
+		// Words signs each snapshot it relays with its writer's key, so a
+		// replica in a game of three or four takes a move only from the
+		// player it names (lib/starlark/games.star).
 		{"12s6o3pyRNvDY6UbpjgidgibnYBKoLhak5mUUM9ZGLDnv6tmETy", "Words", []struct{ Permission, Object string }{
+			{"entity/sign", ""},
 			{"friends/read", ""},
 		}},
 	}
@@ -1012,23 +1017,42 @@ func app_by_root(user *User) *App {
 	return app_for_path(user, "")
 }
 
-// app_check_install brings an app up to date with its publisher: asks it for
-// its tracks, downloads the version each names that is not installed, the
-// default track's first, so switching track needs no download, and records
-// what it answered (app_published_record), which the server's own version and
-// every binding to a track then follow. Reports whether the publisher answered;
-// a download that fails is tried again at the next check.
+// app_check_install is app_refresh for the scheduled checks: whether the
+// publisher answered. A download that fails is tried again at the next check.
 func app_check_install(id string) bool {
+	return app_refresh(id).answered
+}
+
+// app_checked is what app_refresh did: whether the publisher answered, and the
+// versions its tracks name that were downloaded and those whose download
+// failed.
+type app_checked struct {
+	answered  bool
+	installed []string
+	failed    []string
+}
+
+// app_refresh brings an app up to date with its publisher: asks it for its
+// tracks, downloads the version each names that is not installed, the default
+// track's first, so switching track needs no download, and records what it
+// answered (app_published_record), which the server's own version and every
+// binding to a track then follow. A track is recorded only once the server
+// holds its version: one whose download failed keeps the version it named
+// before, and the default stays as recorded before while its version is not
+// held, so nothing follows a version the server cannot run until a later check
+// downloads it.
+func app_refresh(id string) app_checked {
 	if !valid(id, "entity") {
 		debug("App %q ignoring install status", id)
-		return true
+		return app_checked{answered: true, installed: []string{}, failed: []string{}}
 	}
 
 	tracks, default_track, default_version, ok := app_check_version(id)
 	if !ok {
-		return false
+		return app_checked{installed: []string{}, failed: []string{}}
 	}
 
+	checked := app_checked{answered: true, installed: []string{}, failed: []string{}}
 	names := []string{}
 	for _, version := range tracks {
 		if version != default_version && !slices.Contains(names, version) {
@@ -1041,11 +1065,30 @@ func app_check_install(id string) bool {
 			continue
 		}
 		debug("App %q downloading version %q", id, version)
-		app_download_version(id, version)
+		if app_download_version(id, version) && app_has_version(id, version) {
+			checked.installed = append(checked.installed, version)
+		} else {
+			checked.failed = append(checked.failed, version)
+		}
 	}
 
-	app_published_record(id, tracks, default_track, default_version)
-	return true
+	db := db_apps()
+	recorded := map[string]string{}
+	for name, version := range tracks {
+		if app_has_version(id, version) {
+			recorded[name] = version
+		} else if row, _ := db.row("select version from tracks where app=? and track=?", id, name); row != nil {
+			recorded[name] = row_string(row, "version")
+		}
+	}
+	if !app_has_version(id, default_version) {
+		default_track, default_version = "", ""
+		if row, _ := db.row("select track, version from published where app=?", id); row != nil {
+			default_track, default_version = row_string(row, "track"), row_string(row, "version")
+		}
+	}
+	app_published_record(id, recorded, default_track, default_version)
+	return checked
 }
 
 // app_published_record records what an app's publisher answered at a check:
@@ -2149,9 +2192,11 @@ func apps_manager() {
 	// A first start shows the setup page until the bootstrap apps are loaded,
 	// so their installs are tried again until they are, not at the next pass
 	// a day later.
+	// Each pass below is guarded, so a panic in one app's check or one
+	// sweep costs that pass and not the server.
 	for !apps_bootstrap_ready.Load() {
 		for _, app := range apps_default[:3] {
-			app_check_install(app.ID)
+			guard("apps check", nil, func() { app_check_install(app.ID) })
 		}
 		if apps_bootstrapped() {
 			apps_bootstrap_ready.Store(true)
@@ -2167,7 +2212,7 @@ func apps_manager() {
 		// Install default apps in priority order (Login, Menu and Home first)
 		for _, app := range apps_default {
 			todo[app.ID] = true
-			app_check_install(app.ID)
+			guard("apps check", nil, func() { app_check_install(app.ID) })
 		}
 
 		// Check any other installed apps
@@ -2178,7 +2223,7 @@ func apps_manager() {
 		for _, id := range ids {
 			if !todo[id] {
 				todo[id] = true
-				app_check_install(id)
+				guard("apps check", nil, func() { app_check_install(id) })
 			}
 		}
 
@@ -2186,17 +2231,17 @@ func apps_manager() {
 		// resolution by name can't fall through to an imposter app claiming
 		// the same service or path (see apps_pin_default_services and
 		// apps_pin_default_paths).
-		apps_pin_default_services(apps_default)
-		apps_pin_default_paths(apps_default)
+		guard("apps services", nil, func() { apps_pin_default_services(apps_default) })
+		guard("apps paths", nil, func() { apps_pin_default_paths(apps_default) })
 
 		// Re-apply default apps' permission grants to already-set-up users (see
 		// apps_seed_default_permissions).
-		apps_seed_default_permissions()
+		guard("apps permissions", nil, apps_seed_default_permissions)
 
 		// Remove the versions nothing uses, keeping apps_versions_previous
 		// below the highest for rollback: every installed update otherwise
 		// stays on disk for good.
-		apps_cleanup_unused_versions(apps_versions_previous)
+		guard("apps cleanup", nil, func() { apps_cleanup_unused_versions(apps_versions_previous) })
 
 		// Wait out the poll. There was an early-wake channel here, signalled
 		// by a replicated publisher-catalog write; replication went in July
@@ -2344,8 +2389,10 @@ func apps_seed_default_permissions() {
 		if u == nil {
 			continue
 		}
+		// One user's file that cannot be read or written costs that user's
+		// pass, not every later user's and not the server.
 		for _, app := range apps_default {
-			app_user_setup(u, app.ID)
+			guard("default permissions", nil, func() { app_user_setup(u, app.ID) })
 		}
 	}
 }
@@ -2549,6 +2596,7 @@ func app_read(id string, base string) (*AppVersion, error) {
 	av.base = base
 	av.app_json_mtime = st.ModTime()
 	error_catalogue_validate(&av, id)
+	hook_catalogue_validate(&av, id)
 
 	if err := manifest_validate(&av); err != nil {
 		return nil, err
@@ -3423,6 +3471,8 @@ func (av *AppVersion) reload() {
 	av.Actions = fresh.Actions
 	av.table.Store(table)
 	av.Events = fresh.Events
+	av.Errors = fresh.Errors
+	av.Hooks = fresh.Hooks
 	av.Functions = fresh.Functions
 	av.Database = fresh.Database
 	av.Services = fresh.Services
@@ -4805,7 +4855,7 @@ func api_app_version_download(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwarg
 	return sl.True, nil
 }
 
-// mochi.app.version.refresh(app_id) -> bool: Bring an app up to date with its publisher: ask it, at the publisher the installed versions record and then wherever the directory says, for its tracks, download the version each names, and record them and its default track, which a binding to a track and a server with no binding of its own then follow. True when the publisher answered. Requires the apps/install permission, and the administrator role unless the apps_install_user setting is "true", as mochi.app.version.download does
+// mochi.app.version.refresh(app_id) -> dict: Bring an app up to date with its publisher: ask it, at the publisher the installed versions record and then wherever the directory says, for its tracks, download the version each names, and record each track whose version the server then holds and its default track, which a binding to a track and a server with no binding of its own then follow. Answers {"answered": whether the publisher answered, "installed": the versions downloaded, "failed": the versions whose download failed, tried again at the next check}. Requires the apps/install permission, and the administrator role unless the apps_install_user setting is "true", as mochi.app.version.download does
 func api_app_version_refresh(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	// Gated as mochi.app.version.download, which reaches the same downloads.
 	if err := require_permission(t, fn, "apps/install"); err != nil {
@@ -4827,7 +4877,10 @@ func api_app_version_refresh(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs
 		return sl_error(fn, "invalid app_id")
 	}
 
-	return sl.Bool(app_check_install(app_id)), nil
+	// A dict, where a bool answered before: one is truthy, so an app reading
+	// the bool takes every answer as the publisher having answered.
+	checked := app_refresh(app_id)
+	return sl_encode(map[string]any{"answered": checked.answered, "installed": checked.installed, "failed": checked.failed}), nil
 }
 
 // mochi.app.track.set(app_id, track, version) -> bool: Set the version for a track (admin only)
@@ -5011,6 +5064,9 @@ func app_remove(a *App) bool {
 		versions = append(versions, v)
 	}
 	apps_lock.Unlock()
+	// Once the app is out of the registry, the paths it held go back to the
+	// apps behind it and cached resolutions are dropped, whatever fails below.
+	defer apps_paths_settle()
 
 	if valid(a.id, "entity") {
 		dirs := app_version_directories(a.id, versions)
@@ -5026,7 +5082,9 @@ func app_remove(a *App) bool {
 	db := db_apps()
 	made, _ := db.exists("select app from entities where app=?", a.id)
 	for _, table := range []string{"versions", "tracks", "published", "classes", "services", "paths", "apps", "entities"} {
-		db.exec("delete from "+table+" where app=?", a.id)
+		if err := db.exec_e("delete from "+table+" where app=?", a.id); err != nil {
+			warn("App %q removed, but its %s rows could not be deleted: %v", a.id, table, err)
+		}
 	}
 	if made {
 		var e Entity
@@ -5035,21 +5093,33 @@ func app_remove(a *App) bool {
 		}
 	}
 
+	// Each user's bindings to the app go, and so do the permissions they
+	// granted it and its setup record, revokes included: the same id
+	// installed again starts from its default grants and asks for the rest.
+	// One user's file that cannot be opened or written costs that user's rows
+	// alone.
 	users := db_open("db/users.db")
-	rows, _ := users.rows("select uid from users")
+	rows, err := users.rows("select uid from users")
+	if err != nil {
+		warn("App %q removed, but the users whose bindings and permissions it held could not be read: %v", a.id, err)
+	}
 	for _, row := range rows {
 		uid := row_string(row, "uid")
 		if uid == "" || !file_exists(filepath.Join(data_dir, "users", uid, "user.db")) {
 			continue
 		}
 		bindings := db_user(&User{UID: uid}, "user")
-		for _, table := range []string{"versions", "classes", "services", "paths"} {
-			bindings.exec("delete from "+table+" where app=?", a.id)
+		if bindings == nil {
+			warn("App %q removed, but user %q's bindings and permissions for it could not be opened", a.id, uid)
+			continue
+		}
+		for _, table := range []string{"versions", "classes", "services", "paths", "permissions", "apps"} {
+			if err := bindings.exec_e("delete from "+table+" where app=?", a.id); err != nil {
+				warn("App %q removed, but user %q's %s rows for it could not be deleted: %v", a.id, uid, table, err)
+			}
 		}
 		bindings.close()
 	}
-
-	apps_paths_settle()
 	return true
 }
 
@@ -5204,40 +5274,77 @@ func apps_cleanup_unused_versions(previous int) int {
 			}
 		}
 
-		// Check system defaults
-		version, track := a.default_version()
-		if version != "" {
-			in_use[version] = true
-		}
-		if track != "" {
-			if v := a.track(track); v != "" {
-				in_use[v] = true
+		// What a binding names is kept, and what it runs: while a track's
+		// version has not arrived it runs the highest installed below it
+		// (track_version), which the resolver reaches through the same helper.
+		bound := func(version, track string) {
+			if version != "" {
+				in_use[version] = true
 			}
-		}
-
-		// Check all tracks for this app
-		for _, v := range a.tracks() {
-			in_use[v] = true
-		}
-
-		// Check all users' version bindings
-		db := db_open("db/users.db")
-		rows, _ := db.rows("select uid from users where status='active' and suspended=0")
-		for _, row := range rows {
-			user_id, _ := row["uid"].(string)
-			u := user_by_uid(user_id)
-			if u == nil {
-				continue
+			named := ""
+			if track != "" {
+				named = a.track(track)
 			}
-			uv, ut := u.app_version(app_id)
-			if uv != "" {
-				in_use[uv] = true
+			if named != "" {
+				in_use[named] = true
 			}
-			if ut != "" {
-				if v := a.track(ut); v != "" {
-					in_use[v] = true
+			apps_lock.Lock()
+			if named != "" {
+				if av := a.track_version(named); av != nil {
+					in_use[av.Version] = true
 				}
 			}
+			if av := a.resolve_version(version, track); av != nil {
+				in_use[av.Version] = true
+			}
+			apps_lock.Unlock()
+		}
+
+		// The server's own binding
+		bound(a.default_version())
+
+		// Every track of this app, whoever is bound to it
+		for _, v := range a.tracks() {
+			in_use[v] = true
+			apps_lock.Lock()
+			if av := a.track_version(v); av != nil {
+				in_use[av.Version] = true
+			}
+			apps_lock.Unlock()
+		}
+
+		// Every user's binding, a suspended or inactive user's included: the
+		// version they are bound to is there when they come back.
+		db := db_open("db/users.db")
+		rows, err := db.rows("select uid from users")
+		if err != nil {
+			warn("Apps cleanup skipping %q: the users bound to its versions could not be read: %v", app_id, err)
+			continue
+		}
+		for _, row := range rows {
+			user_id := row_string(row, "uid")
+			if user_id == "" || !file_exists(filepath.Join(data_dir, "users", user_id, "user.db")) {
+				continue
+			}
+			bindings := db_user(&User{UID: user_id}, "user")
+			if bindings == nil {
+				warn("Apps cleanup skipping %q: user %q's bindings could not be opened", app_id, user_id)
+				in_use = nil
+				break
+			}
+			binding, err := bindings.row("select version, track from versions where app=?", app_id)
+			bindings.close()
+			if err != nil {
+				warn("Apps cleanup skipping %q: user %q's bindings could not be read: %v", app_id, user_id, err)
+				in_use = nil
+				break
+			}
+			if binding != nil {
+				bound(row_string(binding, "version"), row_string(binding, "track"))
+			}
+		}
+		if in_use == nil {
+			continue
 		}
 
 		// Remove versions not in use

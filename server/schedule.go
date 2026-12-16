@@ -29,7 +29,21 @@ type ScheduledEvent struct {
 	// started row is neither due nor claimed; a one-shot is deleted and a
 	// recurring row's stamp cleared when its handler returns.
 	Started int64 `db:"started"`
+	// Claimed is when a claimed one-shot may be claimed again, 0 for a row
+	// never claimed. A one-shot's due stays the moment the app asked for, so
+	// e.due and mochi.schedule.get(id).due name it however often the run is
+	// deferred.
+	Claimed int64 `db:"claimed"`
 }
+
+// ready is when the row is next due to run: its due time, or later while a
+// claim holds it.
+func (se *ScheduledEvent) ready() int64 {
+	return max(se.Due, se.Claimed)
+}
+
+// schedule_ready is ready() in SQL; schedule_ready's index is on it.
+const schedule_ready = "max(due, claimed)"
 
 var api_schedule = sls.FromStringDict(sl.String("mochi.schedule"), sl.StringDict{
 	"after":  sl.NewBuiltin("mochi.schedule.after", api_schedule_after),
@@ -63,12 +77,12 @@ const schedule_interval_floor = 60
 // longer scanned, so the app's whole mochi.schedule.list() answered empty.
 const schedule_ceiling = 100 * 365 * 86400
 
-// schedule_retry_seconds is how far a one-shot's due time is moved when it is
-// claimed. Holding the row instead of deleting it is what lets a due event that
-// cannot run yet be seen again: when the check that follows passes, the row is
-// deleted and the handler runs; when it defers, the row comes due again after
-// this long. Must be positive, or an unclaimed overdue row makes the scheduler
-// loop spin.
+// schedule_retry_seconds is how long a claim holds a one-shot. Holding the row
+// instead of deleting it is what lets a due event that cannot run yet be seen
+// again: when the check that follows passes, the row is kept through the
+// handler's run and deleted after; when it defers, the row comes due again
+// after this long. Must be positive, or an unclaimed overdue row makes the
+// scheduler loop spin.
 const schedule_retry_seconds = 60
 
 // schedule_due_maximum bounds one pass, so the due query cannot materialise an
@@ -133,6 +147,12 @@ func schedule_create(user string, app string, due int64, event string, data stri
 	interval, err := schedule_interval(interval)
 	if err != nil {
 		return 0, err
+	}
+	// The name is held to a function name, as mochi.schedule's builtins hold
+	// it (schedule_event), here so every writer inherits it: the row sits in
+	// one global table outside any user's storage quota.
+	if !valid(event, "function") {
+		return 0, fmt.Errorf("invalid event name")
 	}
 
 	result := must(db.internal.Exec("insert into schedule (user, app, due, event, data, interval, created) values (?, ?, ?, ?, ?, ?, ?)",
@@ -204,26 +224,28 @@ func schedule_list(app string, user string) ([]ScheduledEvent, error) {
 	return events, nil
 }
 
-// schedule_due returns all events that are due (due <= now). A read that fails
-// is the scheduler stopping for every event on the server, so it is warned of
-// rather than answered as nothing due.
+// schedule_due returns all events that are due (due <= now) and not held by a
+// claim. A read that fails is the scheduler stopping for every event on the
+// server, so it is warned of rather than answered as nothing due.
 func schedule_due(t int64) []ScheduledEvent {
 	db := schedule_db()
 	var events []ScheduledEvent
-	if err := db.scans(&events, "select * from schedule where due<=? and started=0 order by due limit ?", t, schedule_due_maximum); err != nil {
+	if err := db.scans(&events, "select * from schedule where "+schedule_ready+"<=? and started=0 order by "+schedule_ready+" limit ?", t, schedule_due_maximum); err != nil {
 		warn("Schedule unable to read the due events: %v", err)
 		return nil
 	}
 	return events
 }
 
-// schedule_next returns the next scheduled event, or nil if none. A running
-// row is not next: its due time may have passed while it runs, and the
-// manager would sleep for nothing until it returned.
+// schedule_next returns the next scheduled event, or nil if none, by when it
+// is ready: a one-shot a claim holds is not ready until the claim lapses,
+// though its due time has passed. A running row is not next: its due time may
+// have passed while it runs, and the manager would sleep for nothing until it
+// returned.
 func schedule_next() *ScheduledEvent {
 	db := schedule_db()
 	var se ScheduledEvent
-	if !db.scan(&se, "select * from schedule where started=0 order by due limit 1") {
+	if !db.scan(&se, "select * from schedule where started=0 order by "+schedule_ready+" limit 1") {
 		return nil
 	}
 	return &se
@@ -391,8 +413,8 @@ func schedule_manager() {
 			// Calculate sleep duration
 			var sleep_duration time.Duration
 			next := schedule_next()
-			if next != nil && time.Unix(next.Due, 0).Before(now.Add(1*time.Minute)) {
-				sleep_duration = time.Until(time.Unix(next.Due, 0))
+			if next != nil && time.Unix(next.ready(), 0).Before(now.Add(1*time.Minute)) {
+				sleep_duration = time.Until(time.Unix(next.ready(), 0))
 				if sleep_duration < 0 {
 					sleep_duration = 0
 				}
@@ -444,7 +466,7 @@ func schedule_run_due(t time.Time) {
 
 // schedule_claim atomically claims a due event: recurring rows advance by one
 // interval, one-shots are held for schedule_retry_seconds. Both are conditional
-// on due <= now, so the rows-affected count is what decides the claim.
+// on the row being ready, so the rows-affected count is what decides the claim.
 func schedule_claim(id int64, interval int64) bool {
 	db := schedule_db()
 	var result int64
@@ -465,7 +487,9 @@ func schedule_claim(id int64, interval int64) bool {
 		// keeps it through the handler's run once schedule_check passes and
 		// deletes it after, or deletes it at once for a final reason; a
 		// passing reason leaves it to come due again after the retry delay.
-		res, e := db.internal.Exec("update schedule set due=? where id=? and due<=? and started=0", moment+schedule_retry_seconds, id, moment)
+		// The hold is a column of its own: due stays the moment the app
+		// asked for, which the app may key its own rows on.
+		res, e := db.internal.Exec("update schedule set claimed=? where id=? and "+schedule_ready+"<=? and started=0", moment+schedule_retry_seconds, id, moment)
 		if e == nil {
 			result, err = res.RowsAffected()
 		}
@@ -475,7 +499,8 @@ func schedule_claim(id int64, interval int64) bool {
 }
 
 // schedule_run executes a single scheduled event
-// The event has already been claimed (due moved forward) before this is called
+// The event has already been claimed (a recurring row's due advanced, a
+// one-shot held) before this is called
 func schedule_run(se ScheduledEvent) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -518,13 +543,16 @@ func schedule_run(se ScheduledEvent) {
 }
 
 // schedule_settle ends a row's run: a one-shot is deleted, a recurring row's
-// started stamp cleared so it is due again at its next time.
+// started stamp cleared so it is due again at its next time. Background
+// writes: it runs as a run unwinds and at startup, and a write the database
+// refuses is reported, the row left started for the next start's
+// schedule_interrupted to settle.
 func schedule_settle(se *ScheduledEvent) {
 	if se.Interval == 0 {
-		schedule_delete(se.ID)
+		schedule_db().exec_bg("schedule settle", "delete from schedule where id=?", se.ID)
 		return
 	}
-	schedule_db().exec("update schedule set started=0 where id=?", se.ID)
+	schedule_db().exec_bg("schedule settle", "update schedule set started=0 where id=?", se.ID)
 }
 
 // schedule_interrupted settles the rows whose handler was running when the

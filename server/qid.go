@@ -297,7 +297,7 @@ func qid_fetch_labels(qids []string, lang string) map[string]string {
 		}
 		req.Header.Set("User-Agent", qid_user_agent)
 
-		client := &http.Client{Timeout: 10 * time.Second}
+		client := vendor_client(10 * time.Second)
 		resp, err := client.Do(req)
 		if err != nil {
 			continue
@@ -520,7 +520,7 @@ func qid_search_ask(query, language string) ([]any, int) {
 	}
 	req.Header.Set("User-Agent", qid_user_agent)
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := vendor_client(10 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		// Out of reach, or too slow: so would any other request be.
@@ -608,10 +608,10 @@ func qid_prune() {
 		return
 	}
 	moment := time.Now()
-	db.exec("delete from qids where fetched < ?", moment.Add(-qid_lookup_ttl).Unix())
-	db.exec("delete from qid_searches where fetched < ?", moment.Add(-qid_search_ttl).Unix())
+	db.exec_bg("qid prune", "delete from qids where fetched < ?", moment.Add(-qid_lookup_ttl).Unix())
+	db.exec_bg("qid prune", "delete from qid_searches where fetched < ?", moment.Add(-qid_search_ttl).Unix())
 	// An empty search is served for a shorter time, and kept no longer.
-	db.exec("delete from qid_searches where results='[]' and fetched < ?", moment.Add(-qid_search_empty_ttl).Unix())
+	db.exec_bg("qid prune", "delete from qid_searches where results='[]' and fetched < ?", moment.Add(-qid_search_empty_ttl).Unix())
 }
 
 // qid_prune_due runs the cache prune at most once a day from db_manager's

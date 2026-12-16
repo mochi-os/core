@@ -236,9 +236,12 @@ func mastodon_snapshots_prune(user *User) {
 	cutoff := now() - mastodon_snapshot_age
 	networks := db_user(user, "networks")
 	defer networks.close()
-	networks.exec("delete from snapshots where kind='status' and (updated<? or (key not like 'note:%' and key not like 'comment:%'))", cutoff)
-	networks.exec("delete from snapshots where kind='hidden' and exists (select 1 from snapshots as shown where shown.kind='conversation' and shown.key=snapshots.key and json_extract(shown.document, '$.updated')>json_extract(snapshots.document, '$.at'))")
-	networks.exec("delete from snapshots where kind='conversation' and updated<?", cutoff)
+	if networks == nil {
+		return
+	}
+	networks.exec_bg("Mastodon snapshots cleanup", "delete from snapshots where kind='status' and (updated<? or (key not like 'note:%' and key not like 'comment:%'))", cutoff)
+	networks.exec_bg("Mastodon snapshots cleanup", "delete from snapshots where kind='hidden' and exists (select 1 from snapshots as shown where shown.kind='conversation' and shown.key=snapshots.key and json_extract(shown.document, '$.updated')>json_extract(snapshots.document, '$.at'))")
+	networks.exec_bg("Mastodon snapshots cleanup", "delete from snapshots where kind='conversation' and updated<?", cutoff)
 	rows, _ := networks.rows("select key from snapshots where kind='account' and updated<?", cutoff)
 	if len(rows) == 0 {
 		return
@@ -247,11 +250,20 @@ func mastodon_snapshots_prune(user *User) {
 	defer db.close()
 	for _, row := range rows {
 		key := row_string(row, "key")
-		if kept, _ := db.exists("select 1 from followers where actor=? union all select 1 from following where actor=? union all select 1 from blocked where actor=? union all select 1 from muted where actor=?", key, key, key, key); kept {
+		if mastodon_listed(db, key) {
 			continue
 		}
-		networks.exec("delete from snapshots where kind='account' and key=? and updated<?", key, cutoff)
+		networks.exec_bg("Mastodon snapshots cleanup", "delete from snapshots where kind='account' and key=? and updated<?", key, cutoff)
 	}
+}
+
+// mastodon_listed says whether the user's lists still show a person -
+// someone following or followed, blocked or muted - whom they show from the
+// account kept of them where their server no longer answers for them. A
+// read that fails answers yes, so nothing is dropped on it.
+func mastodon_listed(db *DB, person string) bool {
+	found, err := db.exists("select 1 from followers where actor=? union all select 1 from following where actor=? union all select 1 from blocked where actor=? union all select 1 from muted where actor=?", person, person, person, person)
+	return found || err != nil
 }
 
 // === Routing ===
@@ -880,13 +892,15 @@ func mastodon_keep(user *User, a *actor, r *resolved) {
 }
 
 // mastodon_forget drops what was kept of someone who has stopped following a
-// hosted account or been deleted, once no account of the user's follows them
-// or is followed by them, so another server's follows and their undoing leave
-// nothing behind. They are kept again when next shown.
+// hosted account or been deleted, once the user's lists no longer show them
+// (mastodon_listed), so another server's follows and their undoing leave
+// nothing behind, and a person blocked or muted stays in those lists when
+// their server no longer answers for them. They are kept again when next
+// shown.
 func mastodon_forget(user *User, person string) {
 	db := db_user(user, "user")
 	defer db.close()
-	if found, _ := db.exists("select 1 from followers where actor=? union all select 1 from following where actor=?", person, person); found {
+	if mastodon_listed(db, person) {
 		return
 	}
 	db_user_brief(user, "networks").exec("delete from snapshots where kind='account' and key=?", person)

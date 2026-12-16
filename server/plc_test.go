@@ -926,6 +926,30 @@ func TestPlcKeyUnread(t *testing.T) {
 	})
 }
 
+// TestPlcResendRowFails: a kept operation whose handling fails - its user's
+// database refuses the write, so the handling panics - is put off as one not
+// done is, and the operations due after it are sent in the same pass, rather
+// than the failing one staying first and holding back every other user's.
+func TestPlcResendRowFails(t *testing.T) {
+	alice, plc, did := plc_test_owing(t)
+	plc.set(func(f *plc_fake) { f.unreadable = false })
+	user := db_user_brief(alice, "user")
+	user.exec("insert into keys (account, kind, algorithm, public, private, created) select 'gone', ?, algorithm, public, private, created from keys where account=? and kind=?", key_pending, did, key_rotation)
+	user.exec("create trigger refuse_gone before delete on keys when old.account='gone' begin select raise(abort, 'refused'); end")
+	networks := networks_database()
+	networks.exec("insert into operations (did, operation, rotation, endpoint, attempts, next, created) values ('did:plc:failingfailingfailing', ?, '', '', 0, 1, 1)", json_encode(map[string]any{"type": "plc_key", "user": alice.UID, "account": "gone"}))
+	networks.exec("update operations set next=2 where did=?", did)
+	previous, _ := plc_cid(plc.last(did))
+	guard("test identity resend", nil, func() { plc_resend(context.Background()) })
+	if ended := plc.last(did); ended["type"] != "plc_tombstone" || ended["prev"] != previous {
+		t.Errorf("THE POINT: the operation due after a failing one was not sent: the identity's last operation is %v", ended["type"])
+	}
+	row, _ := networks.row("select attempts, next from operations where did='did:plc:failingfailingfailing'")
+	if row_int(row, "attempts") != 1 || row_int(row, "next") <= now() {
+		t.Errorf("THE POINT: the failing operation was not put off: %v", row)
+	}
+}
+
 // TestExportLeavesOwedKeys: a key kept for a tombstone this server owes does
 // not leave with the user's export, among the secrets or in the user.db it
 // carries, as the keys of their accounts do.

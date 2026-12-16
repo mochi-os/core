@@ -45,7 +45,7 @@ func ical_zones_test_query(cal *ical.Calendar, from, until time.Time) bool {
 		Name: ical.CompEvent, Start: from, End: until,
 	}}}}
 	budget := ical_budget_query
-	return dav_query_matches(query, &caldav.CalendarObject{Path: "z.ics", Data: cal}, &budget, time.UTC)
+	return dav_query_matches(context.Background(), query, &caldav.CalendarObject{Path: "z.ics", Data: cal}, &budget, time.UTC)
 }
 
 // A date naming a zone no zone source holds is refused without looking for
@@ -103,7 +103,7 @@ func TestIcalZonesOnDatesCostNoLookup(t *testing.T) {
 			}
 		}
 		steps["listing"] = func() {
-			if listed := ical_instances(cal, from, until, time.UTC, false); len(listed) != 1 || listed[0].(map[string]any)["start"] != ical_zones_test_seventh(7, 0).Unix() {
+			if listed := ical_instances(context.Background(), cal, from, until, time.UTC, false); len(listed) != 1 || listed[0].(map[string]any)["start"] != ical_zones_test_seventh(7, 0).Unix() {
 				t.Errorf("%s: listed %v", name, listed)
 			}
 		}
@@ -277,7 +277,7 @@ func TestIcalZonesInAnotherCase(t *testing.T) {
 	if summary := ical_summary(cal); summary == nil || summary["start"] != ical_zones_test_seventh(7, 0).Unix() || summary["finish"] != ical_zones_test_seventh(8, 0).Unix() {
 		t.Errorf("THE POINT: the summary = %v, want 07:00 to 08:00 UTC, in summer time", summary)
 	}
-	listed := ical_instances(cal, ical_zones_test_seventh(0, 0), ical_zones_test_seventh(23, 0), time.UTC, false)
+	listed := ical_instances(context.Background(), cal, ical_zones_test_seventh(0, 0), ical_zones_test_seventh(23, 0), time.UTC, false)
 	if len(listed) != 1 || listed[0].(map[string]any)["start"] != ical_zones_test_seventh(7, 0).Unix() {
 		t.Errorf("THE POINT: listed %v, want one occurrence at 07:00 UTC", listed)
 	}
@@ -308,7 +308,7 @@ func TestIcalResolveJudgesEveryName(t *testing.T) {
 	if summary := ical_summary(cal); summary == nil || summary["start"] != ical_zones_test_seventh(7, 0).Unix() {
 		t.Errorf("THE POINT: the summary = %v, want the start at 07:00 UTC, in summer time", summary)
 	}
-	listed := ical_instances(cal, ical_zones_test_seventh(0, 0), ical_zones_test_seventh(23, 0), time.UTC, false)
+	listed := ical_instances(context.Background(), cal, ical_zones_test_seventh(0, 0), ical_zones_test_seventh(23, 0), time.UTC, false)
 	if len(listed) != 1 || listed[0].(map[string]any)["start"] != ical_zones_test_seventh(7, 0).Unix() {
 		t.Errorf("THE POINT: listed %v, want one occurrence at 07:00 UTC", listed)
 	}
@@ -349,7 +349,7 @@ func TestIcalResolveWithoutRequiredProperties(t *testing.T) {
 		if summary := ical_summary(cal); summary == nil || summary["start"] != ical_zones_test_seventh(7, 0).Unix() || summary["finish"] != ical_zones_test_seventh(8, 0).Unix() {
 			t.Errorf("THE POINT: %s: the summary = %v, want 07:00 to 08:00 UTC", c.name, summary)
 		}
-		listed := ical_instances(cal, ical_zones_test_seventh(0, 0), ical_zones_test_seventh(23, 0), time.UTC, false)
+		listed := ical_instances(context.Background(), cal, ical_zones_test_seventh(0, 0), ical_zones_test_seventh(23, 0), time.UTC, false)
 		if len(listed) != 1 || listed[0].(map[string]any)["start"] != ical_zones_test_seventh(7, 0).Unix() {
 			t.Errorf("THE POINT: %s: listed %v, want one occurrence at 07:00 UTC", c.name, listed)
 		}
@@ -400,7 +400,7 @@ func TestIcalResolveReadsUntilInTheDefinedZone(t *testing.T) {
 			t.Fatalf("%s: %v", c.name, err)
 		}
 		var got []time.Time
-		for _, listed := range ical_instances(cal, time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 3, 20, 0, 0, 0, 0, time.UTC), time.UTC, false) {
+		for _, listed := range ical_instances(context.Background(), cal, time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 3, 20, 0, 0, 0, 0, time.UTC), time.UTC, false) {
 			got = append(got, time.Unix(listed.(map[string]any)["start"].(int64), 0).UTC())
 		}
 		if !slices.EqualFunc(got, c.want, time.Time.Equal) {

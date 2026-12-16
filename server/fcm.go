@@ -219,7 +219,7 @@ func fcm_send(data map[string]any, fields map[string]string) (success, retire, r
 	}
 
 	url := fmt.Sprintf(fcm_send_url_format, sa.ProjectID)
-	client := &http.Client{Timeout: fcm_send_timeout}
+	client := vendor_client(fcm_send_timeout)
 	resp, err := fcm_post(client, url, access_token, payload)
 	if err != nil {
 		if errors.Is(err, fcm_request_error) {
@@ -509,7 +509,7 @@ func fcm_mint_access_token(sa *fcm_service_account) (string, time.Time, error) {
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := vendor_client(0).Do(req)
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("%w: %v", fcm_transport_error, err)
 	}

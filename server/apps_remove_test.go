@@ -80,11 +80,41 @@ func TestRemoveAnApp(t *testing.T) {
 	user.set_class_app("klass", removed)
 	user.set_service_app("svc", removed)
 	user.set_path_app("thing", removed)
+	// What the user granted the app, revoked from it and its setup record,
+	// beside a grant to another app.
+	grants := db_user(user, "user")
+	grants.permissions_upsert(removed, "url", "example.org", 1)
+	grants.permissions_upsert(removed, "groups/read", "", 0)
+	grants.permissions_upsert(next, "url", "example.org", 1)
+	grants.exec("replace into apps (app, setup) values (?, ?)", removed, 7)
+	grants.close()
+	// A second user whose file refuses the deletes: the first user's rows
+	// still go, and the removal still finishes.
+	refused := &User{UID: "u2", Username: "user2@example.com"}
+	refused.set_app_version(removed, "1.0", "production")
+	refusing := db_user(refused, "user")
+	refusing.exec("create trigger refuse before delete on versions begin select raise(fail, 'refused'); end")
+	refusing.close()
 
 	answer, err := remove_call(&User{UID: "u2", Username: "user2@example.com", Role: "administrator"}, removed)
 	if err != nil || answer != sl.True {
 		t.Fatalf("THE POINT: the removal answered %v %v, want True", answer, err)
 	}
+	grants = db_user(user, "user")
+	left := remove_rows(grants, removed, "permissions", "apps")
+	kept := remove_rows(grants, next, "permissions")
+	grants.close()
+	if len(left) > 0 {
+		t.Errorf("THE POINT: the user's permissions and setup for the removed app outlived it: %v", left)
+	}
+	if kept["permissions"] != 1 {
+		t.Errorf("the user's grant to another app went with the removal: %v", kept)
+	}
+	refusing = db_user(refused, "user")
+	if got := remove_rows(refusing, removed, "versions"); got["versions"] != 1 {
+		t.Errorf("CONTROL: the refusing file's binding was deleted: %v", got)
+	}
+	refusing.close()
 
 	if app_by_id(removed) != nil {
 		t.Error("THE POINT: the app is still registered")

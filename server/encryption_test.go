@@ -1657,6 +1657,16 @@ func TestEncryptionLinkedRestarted(t *testing.T) {
 		left, _ := db.exists("select 1 from backlog where account='m3'")
 		return !left
 	})
+	// The backlog carries no count of the device's one-time keys, and is not
+	// taken as a count of none: the device publishes no more than the fifty
+	// it keeps, so its account never drops the private halves of keys still
+	// published.
+	linked, _ := db_user(c.root, "user").row("select data from accounts where id='m3'")
+	device, _ := account_data(linked)["device"].(string)
+	published, _ := networks_database().row("select count(*) as n from onetime where user='@root:example.com' and device=?", device)
+	if device == "" || row_int(published, "n") == 0 || row_int(published, "n") > 50 {
+		t.Errorf("THE POINT: the device publishes %d one-time keys once its backlog is handed over, want at most 50", row_int(published, "n"))
+	}
 }
 
 // TestEncryptionMissKept: what a closed device's syncs brought it is kept in

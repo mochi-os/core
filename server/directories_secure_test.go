@@ -1985,23 +1985,59 @@ func TestDirectoriesBarredSaysWhatToDo(t *testing.T) {
 		t.Errorf("the report of a move into a place no command can name is %q", err)
 	}
 	// One an earlier start made but stopped before it named is named now,
-	// by what it was called and where it went.
-	earlier := directories_movement{path: `$(x)`, place: holding + `\eeeeeeeeeeeeeeee`, made: `HOST\mallory (S-1-5-21-1-2-3-1001)`, earlier: true}
-	if err := directories_reported([]directories_movement{earlier}, nil); err.Error() != `the server moved out what is not its own: an earlier start moved $(x) into `+holding+`\eeeeeeeeeeeeeeee, made by HOST\mallory (S-1-5-21-1-2-3-1001), and stopped before it said so; delete it with: cmd /c rmdir /s /q "`+holding+`\eeeeeeeeeeeeeeee"; then start Mochi` {
-		t.Errorf("the report of a move an earlier start made is %q", err)
+	// by what it was called and where it went; with no record of the move,
+	// what it holds is checked before anything is deleted, since it may be
+	// the operator's own, mochi.conf itself, never deleted alone.
+	earlier := directories_movement{path: `$(x)`, place: holding + `\eeeeeeeeeeeeeeee`, made: `HOST\mallory (S-1-5-21-1-2-3-1001)`, earlier: true, unrecorded: true}
+	if err := directories_reported([]directories_movement{earlier}, nil); err.Error() != `the server moved out what is not its own: an earlier start moved $(x) into `+holding+`\eeeeeeeeeeeeeeee, made by HOST\mallory (S-1-5-21-1-2-3-1001), and stopped before it said so; check what was moved before you delete anything, since no record says where it was moved from or why, and it may be a file or directory of yours, such as mochi.conf, which you then copy back from an elevated command prompt; otherwise delete it with: cmd /c rmdir /s /q "`+holding+`\eeeeeeeeeeeeeeee"; then start Mochi` {
+		t.Errorf("THE POINT: the report of a move an earlier start made with no record is %q", err)
+	}
+	// With the record its place holds, the move is named as the start that
+	// made it would have named it, with the same way back: here the server's
+	// own mochi.conf, from the copy it made.
+	{
+		recorded := directories_movement{path: `C:\ProgramData\Mochi\mochi.conf`, reason: "has other names (hard links), which share what is in it wherever they are", made: `BUILTIN\Administrators (S-1-5-32-544)`, place: `C:\ProgramData\Mochi\mochi.conf~removed-0123456789abcdef\aaaaaaaaaaaaaaaa`, restore: true, own: true, copy: `C:\ProgramData\Mochi\mochi.conf`, checked: `C:\ProgramData\Mochi\mochi.conf~removed-0123456789abcdef\aaaaaaaaaaaaaaaa\mochi.conf-checked`}
+		back, name, found := directories_noted(directories_noting(recorded, "mochi.conf"), recorded.place)
+		if !found || name != "mochi.conf" || !back.earlier || back.unrecorded {
+			t.Fatalf("THE POINT: the record of a move did not read back: %v %q %+v", found, name, back)
+		}
+		back.earlier = false
+		if back != recorded {
+			t.Errorf("THE POINT: the record of a move read back as %+v, want %+v", back, recorded)
+		}
+		back.earlier = true
+		if err := directories_reported([]directories_movement{back}, nil); err.Error() != `the server moved out what is not its own: an earlier start moved C:\ProgramData\Mochi\mochi.conf into `+recorded.place+`, made by BUILTIN\Administrators (S-1-5-32-544), since it has other names (hard links), which share what is in it wherever they are, and stopped before it said so; check "`+recorded.checked+`", then from an elevated cmd prompt: copy "`+recorded.checked+`" "C:\ProgramData\Mochi\mochi.conf"; then start Mochi` {
+			t.Errorf("THE POINT: the report of a recorded move an earlier start made is %q", err)
+		}
+		for _, data := range []string{"", "{}", `{"name":"x"}`, `{"name":"a\\b","path":"p"}`, `{"name":"x","path":"p"` + strings.Repeat(" ", directories_record_maximum) + "}"} {
+			if _, _, found := directories_noted([]byte(data), recorded.place); found {
+				t.Errorf("%.40q was read as the record of a move", data)
+			}
+		}
+		if directories_record("mochi.conf") != "~record" || directories_record("~RECORD") != "~record~" {
+			t.Errorf("a record is named %q, and %q beside what was moved called ~RECORD", directories_record("mochi.conf"), directories_record("~RECORD"))
+		}
 	}
 	// A file [files] domains names is copied back into the data directory,
 	// under a free name there, never over the path it was moved from, and the
 	// setting pointed at the copy; with no such name, into a directory only
 	// the server's accounts can read.
-	served := directories_movement{path: `D:\certificates\example.org.pem`, reason: moves[0].reason, made: moves[0].made, place: `D:\certificates\example.org.pem~removed-0123456789abcdef\ffffffffffffffff`, restore: true, setting: "certificate in the [example.org] section of D:\\domains.conf", copy: `C:\ProgramData\Mochi\data\example.org.pem`}
-	if err := directories_reported([]directories_movement{served}, nil); !strings.HasSuffix(err.Error(), `; or if you put it there yourself, check what it holds, then copy it into the data directory from an elevated command prompt with: copy "D:\certificates\example.org.pem~removed-0123456789abcdef\ffffffffffffffff\example.org.pem" "C:\ProgramData\Mochi\data\example.org.pem", and point certificate in the [example.org] section of D:\domains.conf at that copy; then start Mochi`) || strings.Contains(err.Error(), `" "D:\certificates\example.org.pem"`) {
+	// The copy is made from the one the server made in its place, which no
+	// other account can change, never from what was moved, which the account
+	// that made it may still hold open and change after it is checked.
+	served := directories_movement{path: `D:\certificates\example.org.pem`, reason: moves[0].reason, made: moves[0].made, place: `D:\certificates\example.org.pem~removed-0123456789abcdef\ffffffffffffffff`, restore: true, setting: "certificate in the [example.org] section of D:\\domains.conf", copy: `C:\ProgramData\Mochi\data\example.org.pem`, checked: `D:\certificates\example.org.pem~removed-0123456789abcdef\ffffffffffffffff\example.org.pem-checked`}
+	if err := directories_reported([]directories_movement{served}, nil); !strings.HasSuffix(err.Error(), `; or if you put it there yourself, check what it holds, then copy it into the data directory from an elevated command prompt with: copy "D:\certificates\example.org.pem~removed-0123456789abcdef\ffffffffffffffff\example.org.pem-checked" "C:\ProgramData\Mochi\data\example.org.pem", and point certificate in the [example.org] section of D:\domains.conf at that copy; then start Mochi`) || strings.Contains(err.Error(), `" "D:\certificates\example.org.pem"`) {
 		t.Errorf("the report of a certificate moved out is %q", err)
 	}
 	served.copy = ""
-	if err := directories_reported([]directories_movement{served}, nil); strings.Contains(err.Error(), `copy "`) || !strings.HasSuffix(err.Error(), "; or if you put it there yourself, check what it holds, then copy it from an elevated command prompt into a directory only SYSTEM, Administrators and the server's accounts can read, and point certificate in the [example.org] section of D:\\domains.conf at that copy; then start Mochi") {
+	if err := directories_reported([]directories_movement{served}, nil); strings.Contains(err.Error(), `copy "`) || !strings.HasSuffix(err.Error(), "; or if you put it there yourself, check what "+served.checked+" holds, then copy it from an elevated command prompt into a directory only SYSTEM, Administrators and the server's accounts can read, and point certificate in the [example.org] section of D:\\domains.conf at that copy; then start Mochi") {
 		t.Errorf("the report of a certificate moved out with no data directory to copy it into is %q", err)
 	}
+	served.copy, served.checked = `C:\ProgramData\Mochi\data\example.org.pem`, ""
+	if err := directories_reported([]directories_movement{served}, nil); strings.Contains(err.Error(), `copy "`) || strings.Contains(err.Error(), `\example.org.pem"`) || !strings.HasSuffix(err.Error(), "; or if you put it there yourself, copy it from an elevated command prompt into a directory only SYSTEM, Administrators and the server's accounts can read, check what that copy holds, never what was moved, which the account that made it may still change, and point certificate in the [example.org] section of D:\\domains.conf at that copy; then start Mochi") {
+		t.Errorf("THE POINT: the report of a certificate moved out with no copy of its own names what was moved: %q", err)
+	}
+	served.copy = ""
 	// The server's own mochi.conf, moved out for what another account could
 	// do to it, is put back from the copy the server made of it in its place,
 	// which no other account can change, as what was moved may still be:
@@ -2009,7 +2045,7 @@ func TestDirectoriesBarredSaysWhatToDo(t *testing.T) {
 	// path is deleted or renamed, where that account could have put a
 	// junction.
 	checked := `C:\ProgramData\Mochi\mochi.conf~removed-0123456789abcdef\aaaaaaaaaaaaaaaa\mochi.conf-checked`
-	own := directories_movement{path: `C:\ProgramData\Mochi\mochi.conf`, reason: "has other names (hard links), which share what is in it wherever they are", made: `BUILTIN\Administrators (S-1-5-32-544)`, place: `C:\ProgramData\Mochi\mochi.conf~removed-0123456789abcdef\aaaaaaaaaaaaaaaa`, restore: true, copy: `C:\ProgramData\Mochi\mochi.conf`, checked: checked}
+	own := directories_movement{path: `C:\ProgramData\Mochi\mochi.conf`, reason: "has other names (hard links), which share what is in it wherever they are", made: `BUILTIN\Administrators (S-1-5-32-544)`, place: `C:\ProgramData\Mochi\mochi.conf~removed-0123456789abcdef\aaaaaaaaaaaaaaaa`, restore: true, own: true, copy: `C:\ProgramData\Mochi\mochi.conf`, checked: checked}
 	if err := directories_reported([]directories_movement{own}, nil); !strings.HasSuffix(err.Error(), `; check "`+checked+`", then from an elevated cmd prompt: copy "`+checked+`" "C:\ProgramData\Mochi\mochi.conf"; then start Mochi`) || strings.Contains(err.Error(), "rmdir") || strings.Contains(err.Error(), "del ") || strings.Contains(err.Error(), "ren ") || strings.Contains(err.Error(), `\aaaaaaaaaaaaaaaa\mochi.conf"`) {
 		t.Errorf("the report of the server's own mochi.conf moved out is %q", err)
 	}
@@ -2023,6 +2059,14 @@ func TestDirectoriesBarredSaysWhatToDo(t *testing.T) {
 	own.copy, own.checked = `C:\ProgramData\Mochi\mochi.conf`, ""
 	if err := directories_reported([]directories_movement{own}, nil); strings.Contains(err.Error(), `copy "`) || strings.Contains(err.Error(), "rmdir") || !strings.HasSuffix(err.Error(), `; what was at C:\ProgramData\Mochi\mochi.conf is in `+own.place+`: check it, then copy it back from an elevated cmd prompt if it is a file of yours, or write C:\ProgramData\Mochi\mochi.conf anew from an elevated cmd prompt with what it should hold; then start Mochi`) {
 		t.Errorf("the report of the server's own mochi.conf moved out with no copy is %q", err)
+	}
+	// mochi.conf another account owns is deleted, or put back only if the
+	// operator put it there, from the copy the server made of it, never
+	// from what was moved.
+	planted := own
+	planted.own, planted.checked, planted.made = false, checked, `HOST\mallory (S-1-5-21-1-2-3-1001)`
+	if err := directories_reported([]directories_movement{planted}, nil); !strings.HasSuffix(err.Error(), `; delete it with: cmd /c rmdir /s /q "`+planted.place+`"; or if you put it there yourself, check "`+checked+`", then from an elevated cmd prompt: copy "`+checked+`" "C:\ProgramData\Mochi\mochi.conf"; then start Mochi`) {
+		t.Errorf("THE POINT: the report of mochi.conf another account owns moved out is %q", err)
 	}
 	// Among several moves, each with a way back of its own keeps it: the
 	// copy of mochi.conf to check and copy back, and a certificate's copy
@@ -2188,11 +2232,20 @@ func TestDirectoriesBarredSaysWhatToDo(t *testing.T) {
 	// The place is made, and held until it is named, sharing no deletion, so
 	// another start's recall cannot take it for an earlier start's.
 	placed := strings.Index(expel, "made, created, err := directories_make(shelter, called, directories_reading|windows.DELETE|windows.WRITE_DAC, directories_claiming, descriptor)")
-	renamed := strings.Index(expel, "if err := directories_rename(entry, made, name); err != nil {\n\t\tdirectories_remove(made)\n\t\twindows.CloseHandle(made)\n\t\treturn directories_unmoved(alien, err, directories_held(err), directories_forbidden(err))\n\t}")
+	// What the move is, and its way back, is written in the place before the
+	// rename, so a start that stops between the two leaves the next one all
+	// it needs to say (directories_recalled); a failed move takes the record
+	// out with the place.
+	inscribed := strings.Index(expel, "move := directories_movement{path: alien.path, reason: alien.reason, made: alien.made, place: place, restore: alien.restore, directory: directory}\n\trecord := directories_inscribe(made, name, move)")
+	renamed := strings.Index(expel, "if err := directories_rename(entry, made, name); err != nil {\n\t\tif record != \"\" {\n\t\t\tdirectories_erase(made, record)\n\t\t}\n\t\tdirectories_remove(made)\n\t\twindows.CloseHandle(made)\n\t\treturn directories_unmoved(alien, err, directories_held(err), directories_forbidden(err))\n\t}")
 	kept := strings.Index(expel, "trust.places = append(trust.places, made)")
-	recorded := strings.Index(expel, "trust.moved = append(trust.moved, directories_movement{path: alien.path, reason: alien.reason, made: alien.made, place: place, restore: alien.restore, directory: directory})")
-	if sheltered < 0 || placed < sheltered || renamed < placed || kept < renamed || recorded < kept || strings.Contains(expel, "defer windows.CloseHandle(made)") {
-		t.Errorf("directories_expel does not move each entry into a directory of its own, kept open until it is named: sheltered@%d placed@%d renamed@%d kept@%d recorded@%d", sheltered, placed, renamed, kept, recorded)
+	recorded := strings.Index(expel, "trust.moved = append(trust.moved, move)")
+	if sheltered < 0 || placed < sheltered || inscribed < placed || renamed < inscribed || kept < renamed || recorded < kept || strings.Contains(expel, "defer windows.CloseHandle(made)") {
+		t.Errorf("directories_expel does not move each entry into a directory of its own, recorded there first, kept open until it is named: sheltered@%d placed@%d inscribed@%d renamed@%d kept@%d recorded@%d", sheltered, placed, inscribed, renamed, kept, recorded)
+	}
+	inscribe := static_function_source(t, string(source), "func directories_inscribe(")
+	if !strings.Contains(inscribe, "directories_relative(place, record, windows.GENERIC_WRITE|directories_reading, windows.FILE_OVERWRITE_IF, windows.FILE_NON_DIRECTORY_FILE)") || !strings.Contains(inscribe, "data := directories_noting(move, name)") || !strings.Contains(inscribe, "windows.FlushFileBuffers(file)") {
+		t.Errorf("directories_inscribe does not write the record through the place's handle:\n%s", inscribe)
 	}
 	// The place carries the mark of a move not yet named until the refusal
 	// naming it is made, which takes the mark off, so a start that stops
@@ -2203,7 +2256,7 @@ func TestDirectoriesBarredSaysWhatToDo(t *testing.T) {
 	announced := static_function_source(t, string(source), "func directories_announced(")
 	unmarked := strings.Index(announced, "descriptor, _, _, failed := directories_parse(directories_descriptor(trust.accounts...))")
 	sealed := strings.Index(announced, "directories_seal(place, \"\", descriptor)")
-	reported := strings.Index(announced, "return directories_reported(trust.moved, err)")
+	reported := strings.Index(announced, "reported := directories_reported(trust.moved, err)")
 	if unmarked < 0 || sealed < unmarked || reported < sealed {
 		t.Errorf("directories_announced does not take the mark off each place before it names the moves: unmarked@%d sealed@%d reported@%d", unmarked, sealed, reported)
 	}
@@ -2215,8 +2268,21 @@ func TestDirectoriesBarredSaysWhatToDo(t *testing.T) {
 	if !strings.Contains(recalled, "handle, err := directories_create(shelter, name, directories_reading|windows.FILE_LIST_DIRECTORY|windows.DELETE|windows.WRITE_DAC, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE, directories_claiming, nil)") {
 		t.Errorf("directories_recalled does not open a place asking DELETE and sharing none, so the start holding it keeps it:\n%s", recalled)
 	}
-	if !strings.Contains(recalled, "directories_marked(object) != directories_pending") || !strings.Contains(recalled, "!directories_trusted(object.owner, trust.owners)") || !strings.Contains(recalled, "directories_remove(handle)") || !strings.Contains(recalled, "trust.places = append(trust.places, handle)") || !strings.Contains(recalled, "earlier: true") {
+	if !strings.Contains(recalled, "directories_marked(object) != directories_pending") || !strings.Contains(recalled, "!directories_trusted(object.owner, trust.owners)") || !strings.Contains(recalled, "directories_remove(handle)") || !strings.Contains(recalled, "trust.places = append(trust.places, handle)") || !strings.Contains(recalled, "earlier: true, unrecorded: true") {
 		t.Errorf("directories_recalled does not name a marked place, or delete an empty one:\n%s", recalled)
+	}
+	// A place is named from its record when it holds one the server wrote,
+	// with the way back the start that made it would have given; without
+	// one, as unrecorded, passing over the record and the copy the server
+	// made when it picks what was moved.
+	recollect := strings.Index(recalled, "if move, name, found := directories_recollected(handle, place, held, trust); found {")
+	unrecorded := strings.Index(recalled, "earlier: true, unrecorded: true")
+	if recollect < 0 || unrecorded < recollect || !strings.Contains(recalled, `lower != "~record" && lower != "~record~" && !strings.HasSuffix(lower, "-checked")`) {
+		t.Errorf("THE POINT: directories_recalled does not read the place's record before naming it unrecorded: recollect@%d unrecorded@%d", recollect, unrecorded)
+	}
+	recollected := static_function_source(t, string(source), "func directories_recollected(")
+	if !strings.Contains(recollected, "object.links == 1 && directories_trusted(object.owner, trust.owners)") || !strings.Contains(recollected, "move, name, ok := directories_noted(data, path)") || !strings.Contains(recollected, "!names[strings.ToLower(name)]") || !strings.Contains(recollected, "!names[strings.ToLower(name+\"-checked\")]") {
+		t.Errorf("directories_recollected does not read only the server's own record, naming only what the place holds:\n%s", recollected)
 	}
 	for _, function := range []string{"func directories_fasten(", "func ini_judged("} {
 		if body := static_function_source(t, string(source), function); !strings.Contains(body, "directories_recall(") {
@@ -2233,7 +2299,7 @@ func TestDirectoriesBarredSaysWhatToDo(t *testing.T) {
 	}
 	// The data or cache directory itself is moved out as such, so the
 	// refusal says the next start makes it again.
-	if body := static_function_source(t, string(source), "func directories_evict("); !strings.Contains(body, "if err := directories_expel(top, name, alien, trust); err != nil {\n\t\treturn err\n\t}\n\ttrust.moved[len(trust.moved)-1].top = true\n\treturn directories_evicted") {
+	if body := static_function_source(t, string(source), "func directories_evict("); !strings.Contains(body, "if err := directories_expel(top, name, alien, trust); err != nil {\n\t\treturn err\n\t}\n\ttrust.moved[len(trust.moved)-1].top = true\n\tdirectories_inscribe(trust.places[len(trust.places)-1], name, trust.moved[len(trust.moved)-1])\n\treturn directories_evicted") {
 		t.Errorf("directories_evict does not move the directory out as the one the server keeps:\n%s", body)
 	}
 	if body := static_function_source(t, string(source), "func directories_dispose("); !strings.Contains(body, "if !errors.As(err, &alien) || !strings.EqualFold(alien.path, path) {\n\t\treturn err\n\t}") || !strings.Contains(body, "return directories_expel(entry, name, alien, trust)") {
@@ -3419,8 +3485,8 @@ func TestServerCreatesTheWindowsConfigurationBeforeReadingIt(t *testing.T) {
 	// it; elsewhere it is refused, naming its owner, and left as it is.
 	planted := strings.Index(body, "if errors.As(refusal, &alien) && !directories_plantable(above, trust.accounts) {\n\t\treturn directories_announced(directories_settled(alien, ini_elsewhere(path, setting, trust)), trust)\n\t}")
 	refusal := strings.Index(body, "if err := directories_dispose(handle, name, path, refusal, trust); err != nil {\n\t\treturn directories_announced(err, trust)\n\t}")
-	served := strings.Index(body, "trust.moved[moved-1].setting = setting\n\t\ttrust.moved[moved-1].copy = ini_destination(name, trust)")
-	secret := strings.Index(body, "case moved == before && secret:\n\t\tif err := directories_secret(path, object, trust.accounts); err != nil {")
+	served := strings.Index(body, "case moved > before:\n\t\tini_returned(name, absolute, setting, false, trust)")
+	secret := strings.Index(body, "case secret:\n\t\tif err := directories_secret(path, object, trust.accounts); err != nil {")
 	if accounts < 0 || walk < accounts || sheltered < walk || read < sheltered || planted < read || refusal < planted || served < refusal || secret < served || !strings.Contains(body, "trust.kept = absolute\n\tdefer trust.release()") {
 		t.Errorf("ini_judge does not judge the way to the file and the file as itself, through the handle its directory was judged by, by the accounts the data directory names, and a key by who may read it: accounts@%d walk@%d sheltered@%d read@%d planted@%d refusal@%d served@%d secret@%d\n%s", accounts, walk, sheltered, read, planted, refusal, served, secret, body)
 	}
@@ -3430,8 +3496,20 @@ func TestServerCreatesTheWindowsConfigurationBeforeReadingIt(t *testing.T) {
 	// mochi.conf and its default, the server's own, that another account
 	// could delete or write to, are moved out by the server, whatever their
 	// directory lets others do, to be copied back to the path they were at.
-	if !strings.Contains(body, "refusal := ini_refusal(path, object, folder, above, trust.accounts, trust.owners, setting == \"\")\n\tvar exposed *ini_exposed\n\tif errors.As(refusal, &exposed) {\n\t\tbefore := len(trust.moved)\n\t\terr := directories_dispose(handle, name, path, directories_stranger(path, exposed.reason, directories_proprietor(object.owner, object.account), true), trust)\n\t\tif moved := len(trust.moved); moved > before {\n\t\t\t// mochi.conf goes back to its path; a file [files] domains\n\t\t\t// names, into the data directory, the setting pointed at it.\n\t\t\tmove := &trust.moved[moved-1]\n\t\t\tmove.checked = ini_frozen(trust.places[len(trust.places)-1], move.place, name, trust)\n\t\t\tmove.copy, move.setting = absolute, setting\n\t\t\tif setting != \"\" {\n\t\t\t\tmove.copy = \"\"\n\t\t\t\tif move.checked != \"\" {\n\t\t\t\t\tmove.copy = ini_destination(name, trust)\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\treturn directories_announced(err, trust)\n\t}") {
+	if !strings.Contains(body, "refusal := ini_refusal(path, object, folder, above, trust.accounts, trust.owners, setting == \"\")\n\tvar exposed *ini_exposed\n\tif errors.As(refusal, &exposed) {\n\t\tbefore := len(trust.moved)\n\t\terr := directories_dispose(handle, name, path, directories_stranger(path, exposed.reason, directories_proprietor(object.owner, object.account), true), trust)\n\t\tif len(trust.moved) > before {\n\t\t\tini_returned(name, absolute, setting, true, trust)\n\t\t}\n\t\treturn directories_announced(err, trust)\n\t}") {
 		t.Errorf("ini_judged does not move mochi.conf out to be copied back from a copy of its own:\n%s", body)
+	}
+	// Every file it moves, the server's own and another account's alike, is
+	// given a copy in its place to check and copy back, never what was moved,
+	// which that account may still change: mochi.conf back to its path, a
+	// file [files] domains names into the data directory only from that copy;
+	// and its place's record is written again with all of it.
+	returned := static_function_source(t, text, "func ini_returned(")
+	taken := strings.Index(returned, "move.checked = ini_frozen(place, move.place, name, trust)")
+	copied := strings.Index(returned, "move.own, move.setting, move.copy = own, setting, absolute\n\tif setting != \"\" {\n\t\tmove.copy = \"\"\n\t\tif move.checked != \"\" {\n\t\t\tmove.copy = ini_destination(name, trust)\n\t\t}\n\t}")
+	rewritten := strings.Index(returned, "directories_inscribe(place, name, *move)")
+	if taken < 0 || copied < taken || rewritten < copied {
+		t.Errorf("THE POINT: ini_returned does not give each moved file a copy of its own to check and copy back, recorded: frozen@%d copied@%d rewritten@%d\n%s", taken, copied, rewritten, returned)
 	}
 	// The copy is read through a handle of its own on what was moved, only
 	// when that is a regular file, and made in its place.

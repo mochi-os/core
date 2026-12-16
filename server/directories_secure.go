@@ -14,6 +14,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -1052,19 +1053,74 @@ func (alien *directories_alien) Error() string {
 // (ini_exposed), carries copy alone, the path it is copied back to, and
 // checked, the copy the server made of it in its place (ini_frozen). earlier
 // is a move an earlier start made but stopped before it named
-// (directories_recall): path is then only the name it had.
+// (directories_recall), named from the record the place holds
+// (directories_noted); unrecorded, one whose place holds no record the server
+// can read, path then only the name it had. own is the server's own file,
+// moved out for what another account could do to it (ini_exposed), which is
+// only ever put back; mochi.conf another account owns carries copy and
+// checked too, put back only if the operator put it there.
 type directories_movement struct {
-	path      string
-	reason    string
-	made      string
-	place     string
-	restore   bool
-	directory bool
-	top       bool
-	setting   string
-	copy      string
-	checked   string
-	earlier   bool
+	path       string
+	reason     string
+	made       string
+	place      string
+	restore    bool
+	directory  bool
+	top        bool
+	own        bool
+	setting    string
+	copy       string
+	checked    string
+	earlier    bool
+	unrecorded bool
+}
+
+// directories_note is what a place records of the move into it
+// (directories_noting), so a start that stops before its refusal is made
+// leaves the next one all its report needs (directories_recalled).
+type directories_note struct {
+	Name      string `json:"name"`
+	Path      string `json:"path"`
+	Reason    string `json:"reason"`
+	Made      string `json:"made"`
+	Restore   bool   `json:"restore"`
+	Directory bool   `json:"directory"`
+	Top       bool   `json:"top"`
+	Own       bool   `json:"own"`
+	Setting   string `json:"setting"`
+	Copy      string `json:"copy"`
+	Checked   string `json:"checked"`
+}
+
+// directories_record_maximum bounds the record a place holds, which a start
+// reads whole.
+const directories_record_maximum = 64 << 10
+
+// directories_record is the name of the file in a place that records the
+// move of name into it: ~record, or ~record~ when what was moved is called
+// ~record, so the two never meet.
+func directories_record(name string) string {
+	if strings.EqualFold(name, "~record") {
+		return "~record~"
+	}
+	return "~record"
+}
+
+// directories_noting is the record of move, of name, for its place.
+func directories_noting(move directories_movement, name string) []byte {
+	data, _ := json.Marshal(directories_note{Name: name, Path: move.path, Reason: move.reason, Made: move.made, Restore: move.restore, Directory: move.directory, Top: move.top, Own: move.own, Setting: move.setting, Copy: move.copy, Checked: move.checked})
+	return data
+}
+
+// directories_noted is the move data, a place's record (directories_noting),
+// says went into place, an earlier start's, and the name it has there; false
+// when data is no such record.
+func directories_noted(data []byte, place string) (directories_movement, string, bool) {
+	var note directories_note
+	if len(data) > directories_record_maximum || json.Unmarshal(data, &note) != nil || note.Name == "" || note.Path == "" || strings.ContainsAny(note.Name, `\/`) {
+		return directories_movement{}, "", false
+	}
+	return directories_movement{path: note.Path, reason: note.Reason, made: note.Made, place: place, restore: note.Restore, directory: note.Directory, top: note.Top, own: note.Own, setting: note.Setting, copy: note.Copy, checked: note.Checked, earlier: true}, note.Name, true
 }
 
 // directories_report is the refusal of a start that moved what is not the
@@ -1072,8 +1128,22 @@ type directories_movement struct {
 // (directories_reported): text, and err, what else refused the start, which
 // errors.Is and errors.As find. A refusal of this kind always stops the start.
 type directories_report struct {
-	text string
-	err  error
+	text  string
+	err   error
+	file  string
+	count int
+}
+
+// brief is what stands for the report's text in the event log once it is
+// long (main_event): how many entries were moved and file, the whole report,
+// which the server wrote where it moved them, where only its own accounts
+// and the administrators can read it.
+func (report *directories_report) brief() string {
+	entries := "entries"
+	if report.count == 1 {
+		entries = "entry"
+	}
+	return fmt.Sprintf("the server moved out %d %s that are not its own, and wrote what it moved, where, and what to do with each to %s; read it from an elevated command prompt, then start Mochi", report.count, entries, report.file)
 }
 
 func (report *directories_report) Error() string {
@@ -1115,24 +1185,34 @@ const directories_recovering = "if it is yours, start Mochi, which makes a new d
 // directory (directories_serving). err, when the start was refused for
 // something else too, or stopped, leads, and errors.Is finds it.
 func directories_reported(moves []directories_movement, err error) error {
-	lines, places, file, directory := []string{}, []string{}, false, false
+	lines, places, file, directory, unrecorded := []string{}, []string{}, false, false, false
 	for _, move := range moves {
 		made := move.made
 		if made == "" {
 			made = "an account the server cannot read"
 		}
-		if move.earlier {
+		switch {
+		case move.earlier && move.reason == "":
 			lines = append(lines, fmt.Sprintf("an earlier start moved %s into %s, made by %s, and stopped before it said so", move.path, move.place, made))
-		} else {
+		case move.earlier:
+			lines = append(lines, fmt.Sprintf("an earlier start moved %s into %s, made by %s, since it %s, and stopped before it said so", move.path, move.place, made, move.reason))
+		default:
 			lines = append(lines, fmt.Sprintf("moved %s into %s, made by %s, since it %s", move.path, move.place, made, move.reason))
 		}
 		places = append(places, move.place)
+		unrecorded = unrecorded || move.unrecorded
 		if directories_own(move) == "" {
 			file = file || move.restore && !move.directory
 			directory = directory || move.restore && move.directory
 		}
 	}
 	remedy := directories_deleting(places)
+	// An earlier move no record says the way back of may be the operator's
+	// own file or directory, mochi.conf itself: it is checked before anything
+	// is deleted, never deleted alone.
+	if unrecorded {
+		remedy = "check what was moved before you delete anything, since no record says where it was moved from or why, and it may be a file or directory of yours, such as mochi.conf, which you then copy back from an elevated command prompt; otherwise " + remedy
+	}
 	switch move := moves[0]; {
 	case len(moves) > 1:
 		joining := "; or"
@@ -1150,8 +1230,10 @@ func directories_reported(moves []directories_movement, err error) error {
 			}
 		}
 	case !move.restore:
-	case move.setting == "" && move.copy != "":
+	case move.own:
 		remedy = directories_returning(move)
+	case move.setting == "" && move.copy != "":
+		remedy += "; or if you put it there yourself, " + directories_returning(move)
 	case move.setting != "":
 		remedy += "; or if you put it there yourself, " + directories_serving(move)
 	case move.directory && move.top:
@@ -1192,16 +1274,19 @@ func directories_deleting(places []string) string {
 // another account may make a file or a link again, but as a copy in the data
 // directory, which no other account can read or change, at move.copy, a name
 // free there, and the setting that named it pointed at that copy; with no
-// such name, or a path that cannot stand in a command, in words.
+// such name, or a path that cannot stand in a command, in words. The copy is
+// made from move.checked, the one the server made in its place (ini_frozen),
+// never from what was moved, which the account that made it may still hold
+// open and change after it is checked; with no such copy, the operator makes
+// one first and checks that.
 func directories_serving(move directories_movement) string {
-	source := move.place + `\` + directories_base(move.path)
-	if move.checked != "" {
-		source = move.checked
+	switch {
+	case move.checked == "":
+		return fmt.Sprintf("copy it from an elevated command prompt into a directory only SYSTEM, Administrators and the server's accounts can read, check what that copy holds, never what was moved, which the account that made it may still change, and point %s at that copy", move.setting)
+	case move.copy != "" && directories_quotable(move.checked) && directories_quotable(move.copy):
+		return fmt.Sprintf(`check what it holds, then copy it into the data directory from an elevated command prompt with: copy "%s" "%s", and point %s at that copy`, move.checked, move.copy, move.setting)
 	}
-	if move.copy != "" && directories_quotable(source) && directories_quotable(move.copy) {
-		return fmt.Sprintf(`check what it holds, then copy it into the data directory from an elevated command prompt with: copy "%s" "%s", and point %s at that copy`, source, move.copy, move.setting)
-	}
-	return fmt.Sprintf("check what it holds, then copy it from an elevated command prompt into a directory only SYSTEM, Administrators and the server's accounts can read, and point %s at that copy", move.setting)
+	return fmt.Sprintf("check what %s holds, then copy it from an elevated command prompt into a directory only SYSTEM, Administrators and the server's accounts can read, and point %s at that copy", move.checked, move.setting)
 }
 
 // directories_returning is how move, mochi.conf or its default, the server's
@@ -1231,18 +1316,14 @@ func directories_own(move directories_movement) string {
 	switch {
 	case !move.restore:
 		return ""
-	case move.setting == "" && move.copy != "":
+	case move.own:
 		return directories_returning(move)
+	case move.setting == "" && move.copy != "":
+		return "if you put it there yourself, " + directories_returning(move)
 	case move.setting != "":
 		return "if you put it there yourself, " + directories_serving(move)
 	}
 	return ""
-}
-
-// directories_base is the last name in path, a Windows path, which
-// filepath.Base reads only on Windows.
-func directories_base(path string) string {
-	return path[strings.LastIndexAny(path, `\/`)+1:]
 }
 
 // directories_homeless is the refusal of alien when no directory to move it
@@ -1840,5 +1921,21 @@ func directories_denial(err, denied error) error {
 	if !errors.Is(err, denied) {
 		return err
 	}
-	return fmt.Errorf("%s; run it elevated, or as the service", strings.TrimSuffix(err.Error(), "."))
+	return &directories_hinted{text: strings.TrimSuffix(err.Error(), ".") + "; run it elevated, or as the service", err: err}
+}
+
+// directories_hinted is a refusal with what to do added (directories_denial),
+// which keeps what it adds to, so errors.As still finds a report in it
+// (main_event).
+type directories_hinted struct {
+	text string
+	err  error
+}
+
+func (hinted *directories_hinted) Error() string {
+	return hinted.text
+}
+
+func (hinted *directories_hinted) Unwrap() error {
+	return hinted.err
 }

@@ -20,6 +20,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	multiaddr "github.com/multiformats/go-multiaddr"
 )
 
 // starlark_event_app writes a one-file Starlark app exporting the handlers
@@ -116,7 +118,7 @@ func TestRunHandlerSucceedsQuietly(t *testing.T) {
 func TestWorkerFailClearsDedupForRetryableReason(t *testing.T) {
 	dedup_isolate(t)
 	const id = "message-retryable"
-	if state, _ := message_begin(id, "peer", nil); state != message_new {
+	if state, _ := message_begin(id, "peer", "", nil); state != message_new {
 		t.Fatalf("id %q was already marked seen before the test", id)
 	}
 
@@ -127,7 +129,7 @@ func TestWorkerFailClearsDedupForRetryableReason(t *testing.T) {
 	}
 	worker_fail(wf, fail_transient)
 
-	if state, _ := message_begin(id, "peer", nil); state != message_new {
+	if state, _ := message_begin(id, "peer", "", nil); state != message_new {
 		t.Errorf("after a transient failure the retry was answered %d, not run; it will be coalesced away as a duplicate and the message lost", state)
 	}
 }
@@ -138,7 +140,7 @@ func TestWorkerFailClearsDedupForRetryableReason(t *testing.T) {
 func TestWorkerFailKeepsDedupForDropReason(t *testing.T) {
 	dedup_isolate(t)
 	const id = "message-dropped"
-	if state, _ := message_begin(id, "peer", nil); state != message_new {
+	if state, _ := message_begin(id, "peer", "", nil); state != message_new {
 		t.Fatalf("id %q was already marked seen before the test", id)
 	}
 
@@ -149,7 +151,7 @@ func TestWorkerFailKeepsDedupForDropReason(t *testing.T) {
 	}
 	worker_fail(wf, fail_unsupported)
 
-	if state, reason := message_begin(id, "peer", nil); state != message_refused || reason != fail_unsupported {
+	if state, reason := message_begin(id, "peer", "", nil); state != message_refused || reason != fail_unsupported {
 		t.Errorf("a redelivery after a drop was answered %d %q, want the drop again; it would be applied after the receiver had rejected it", state, reason)
 	}
 }
@@ -322,5 +324,113 @@ func TestEventTargetKeepsCoreServicesWithCore(t *testing.T) {
 
 	if a := event_target(nil, app.id, "coreservice", "information"); a == nil || a.id != "coreservice" {
 		t.Errorf("THE POINT: a core service's event addressed to an app went to %v", a)
+	}
+}
+
+// event_network_test_secret gives event_network a key for the test, and
+// restores the server's own at cleanup.
+func event_network_test_secret(t *testing.T) {
+	t.Helper()
+	event_network_secret_lock.Lock()
+	saved := event_network_secret
+	event_network_secret = []byte("test secret")
+	event_network_secret_lock.Unlock()
+	t.Cleanup(func() {
+		event_network_secret_lock.Lock()
+		event_network_secret = saved
+		event_network_secret_lock.Unlock()
+	})
+}
+
+// event_header reads one of an event's headers as a handler would.
+func event_header(t *testing.T, e *Event, name string) string {
+	t.Helper()
+	value, err := e.sl_header(nil, sl.NewBuiltin("header", nil), sl.Tuple{sl.String(name)}, nil)
+	if err != nil {
+		t.Fatalf("e.header(%q): %v", name, err)
+	}
+	text, _ := sl.AsString(value)
+	return text
+}
+
+// The address class an event handler reads names a connection's IPv4
+// address or IPv6 /64, keyed so it reveals neither, and a relayed
+// connection's relay; one the class cannot be read for is "".
+func TestEventNetworkClassesAddresses(t *testing.T) {
+	event_network_test_secret(t)
+	relay, _ := test_host(t)
+	class := func(address string) (string, bool) {
+		t.Helper()
+		return event_network(multiaddr.StringCast(address))
+	}
+	same, relayed := class("/ip6/2001:db8:1:2::1/tcp/1443")
+	if same == "" || relayed {
+		t.Fatalf("CONTROL: a direct IPv6 connection was classed %q, relayed %v", same, relayed)
+	}
+	if other, _ := class("/ip6/2001:db8:1:2:ffff::9/udp/443/quic-v1"); other != same {
+		t.Error("THE POINT: two addresses of one /64 were classed apart")
+	}
+	if other, _ := class("/ip6/2001:db8:1:3::1/tcp/1443"); other == same {
+		t.Error("THE POINT: two /64s were classed alike")
+	}
+	first, _ := class("/ip4/192.0.2.1/tcp/1443")
+	if second, _ := class("/ip4/192.0.2.2/tcp/1443"); second == first || first == "" {
+		t.Error("THE POINT: two IPv4 addresses were classed alike")
+	}
+	if strings.Contains(first, "192.0.2") || len(first) != 32 {
+		t.Errorf("the class %q is not an opaque key", first)
+	}
+	through, relayed := class("/ip4/198.51.100.7/tcp/1443/p2p/" + relay + "/p2p-circuit")
+	direct, _ := class("/ip4/198.51.100.7/tcp/9999")
+	if !relayed || through != direct {
+		t.Errorf("a relayed connection was classed %q relayed %v, want the relay's own class %q and relayed", through, relayed, direct)
+	}
+	if none, _ := class("/dns4/example.com/tcp/1443"); none != "" {
+		t.Errorf("an address with no IP was classed %q", none)
+	}
+}
+
+// Both receive paths give a handler the class of the connection its event
+// came on: a message frame through its stream's Receiver, a stream open
+// through the stream's remote address.
+func TestEventNetworkReachesTheHandler(t *testing.T) {
+	setup_replication_test(t)
+	reset_workers(t)
+	defer reset_workers(t)
+	event_network_test_secret(t)
+	heard := make(chan *Event, 2)
+	test_service(t, "networktest", "arrive", func(e *Event) { heard <- e })
+	want, _ := event_network(multiaddr.StringCast("/ip4/192.0.2.9/tcp/1443"))
+
+	r := &Receiver{peer: "12D3KooWNetwork", replies: make(chan *Frame, 4), claimed: map[string]bool{}, network: want, relayed: true}
+	r.dispatch_message(&Frame{Type: frame_type_message, ID: uid(), Service: "networktest", Event: "arrive"})
+	select {
+	case e := <-heard:
+		if event_header(t, e, "network") != want || event_header(t, e, "relayed") != "1" {
+			t.Errorf("THE POINT: a message's handler read network %q relayed %q, want %q and 1", event_header(t, e, "network"), event_header(t, e, "relayed"), want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the message was not delivered")
+	}
+
+	opened, answering := yamux_pair(t)
+	st := stream_rw(answering, answering)
+	st.remote = "/ip4/192.0.2.9/tcp/1443"
+	go stream_dispatch(st, &Frame{Type: frame_type_open, ID: uid(), Service: "networktest", Event: "arrive"}, nil, "", "12D3KooWNetwork")
+	s := stream_rw(opened, opened)
+	t.Cleanup(s.close)
+	if err := s.write(map[string]any{}); err != nil {
+		t.Fatalf("writing the request: %v", err)
+	}
+	select {
+	case e := <-heard:
+		if event_header(t, e, "network") != want || event_header(t, e, "relayed") != "" {
+			t.Errorf("THE POINT: a stream's handler read network %q relayed %q, want %q and \"\"", event_header(t, e, "network"), event_header(t, e, "relayed"), want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stream's event was not delivered")
+	}
+	if header := event_header(t, &Event{}, "network"); header != "" {
+		t.Errorf("an event from no connection read network %q", header)
 	}
 }

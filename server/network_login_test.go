@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -35,6 +36,7 @@ func network_login_env(t *testing.T) *User {
 	db_open("db/sessions.db").exec("create table if not exists logins (user text primary key, last integer not null)")
 	db_open("db/sessions.db").exec("create table if not exists partial (id text primary key, user text not null, completed text not null default '', remaining text not null, expires integer not null)")
 	db_open("db/sessions.db").exec("create table if not exists failures (user text primary key, count integer not null default 0, updated integer not null)")
+	db_open("db/sessions.db").exec("create table if not exists lockouts (user text primary key, count integer not null default 0, trips integer not null default 0, expires integer not null default 0, updated integer not null)")
 	db_open("db/sessions.db").exec("create table if not exists codes (code text not null, username text not null, expires integer not null, primary key (code, username))")
 	setting_set("signup_enabled", "true")
 	gin.SetMode(gin.TestMode)
@@ -137,8 +139,9 @@ func TestNetworkLoginMastodon(t *testing.T) {
 		t.Errorf("THE POINT: the methods asked over HTTPS by a served domain = %v, want both", methods)
 	}
 
+	join := false
 	begin := func() (string, *http.Cookie) {
-		w := network_login_begin_request("mastodon", `{"server":"`+host+`","target":"/feeds/"}`)
+		w := network_login_begin_request("mastodon", `{"server":"`+host+`","target":"/feeds/","join":`+strconv.FormatBool(join)+`}`)
 		if w.Code != http.StatusOK {
 			t.Fatalf("begin: %d %s", w.Code, w.Body.String())
 		}
@@ -198,11 +201,26 @@ func TestNetworkLoginMastodon(t *testing.T) {
 	pending = cookie_named(r, network_login_cookie)
 	setting_set("signup_enabled", "true")
 
-	// The login that follows joins the identity to the user it proves.
+	// A login that does not ask to join it leaves the identity alone and
+	// clears the cookie.
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest("POST", "http://example.com/_/auth/verify", nil)
 	c.Request.AddCookie(pending)
+	auth_establish_session(c, alice)
+	if has, _ := db_open("db/users.db").exists("select 1 from oauth where provider='mastodon'"); has {
+		t.Fatal("THE POINT: a login that did not ask joined the browser's pending identity")
+	}
+	if cleared := cookie_named(w, network_login_cookie); cleared == nil || cleared.Value != "" {
+		t.Error("the pending cookie was not cleared by a login that did not ask")
+	}
+
+	// The login that follows, asking, joins the identity to the user it proves.
+	w = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "http://example.com/_/auth/verify", nil)
+	c.Request.AddCookie(pending)
+	c.Set("network_login_join", true)
 	auth_establish_session(c, alice)
 	row, _ := db_open("db/users.db").row("select user, subject, email, verified from oauth where provider='mastodon'")
 	if row == nil || row_string(row, "user") != alice.UID || row_string(row, "subject") != fake.server.URL+"/@alice" || row_string(row, "email") != alice.Username || row_int(row, "verified") != 1 {
@@ -223,6 +241,7 @@ func TestNetworkLoginMastodon(t *testing.T) {
 	c, _ = gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest("POST", "http://example.com/_/auth/verify", nil)
 	c.Request.AddCookie(pending)
+	c.Set("network_login_join", true)
 	auth_establish_session(c, alice)
 	if n, _ := db_open("db/users.db").row("select count(*) as n from oauth"); row_int(n, "n") != 1 {
 		t.Errorf("identities after a replayed cookie = %v", n)
@@ -248,6 +267,29 @@ func TestNetworkLoginMastodon(t *testing.T) {
 	if len(accounts_network(alice, "mastodon")) != 1 {
 		t.Error("the sign-in made a second linked account")
 	}
+
+	// A provider's sign-in joins the browser's pending identity only when
+	// the page began it asking to, carried through the round trip.
+	waiting := func(subject string) *http.Cookie {
+		id := network_login_keep(map[string]any{"kind": "bluesky", "subject": subject, "profile": linked_profile{ID: subject, Address: "trip.example", Name: "Trip"}, "data": map[string]any{"token": "t"}})
+		return &http.Cookie{Name: network_login_cookie, Value: id}
+	}
+	held := func(subject string) bool {
+		has, _ := db_open("db/users.db").exists("select 1 from oauth where provider='bluesky' and subject=? and user=?", subject, alice.UID)
+		return has
+	}
+	state, binding = begin()
+	network_login_callback("mastodon", "state="+state+"&code=code-1", binding, waiting("did:plc:unasked"))
+	if held("did:plc:unasked") {
+		t.Error("THE POINT: a provider's sign-in the page did not ask to join joined the browser's pending identity")
+	}
+	join = true
+	state, binding = begin()
+	network_login_callback("mastodon", "state="+state+"&code=code-1", binding, waiting("did:plc:asked"))
+	if !held("did:plc:asked") {
+		t.Error("THE POINT: a provider's sign-in the page asked to join did not join the browser's pending identity")
+	}
+	join = false
 	fake.lock.Lock()
 	registrations := fake.registrations
 	fake.lock.Unlock()
@@ -448,6 +490,7 @@ func TestNetworkLinkIsNoSignIn(t *testing.T) {
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest("POST", "http://example.com/_/auth/verify", nil)
 	c.Request.AddCookie(pending)
+	c.Set("network_login_join", true)
 	auth_establish_session(c, alice)
 	row, _ := users.row("select user, email, verified from oauth where provider='mastodon' and subject=?", subject)
 	if row == nil || row_string(row, "user") != alice.UID || row_string(row, "email") != alice.Username || row_int(row, "verified") != 1 {
@@ -542,6 +585,7 @@ func TestNetworkLoginRace(t *testing.T) {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest("POST", "http://example.com/_/auth/login", nil)
 		c.Request.AddCookie(&http.Cookie{Name: network_login_cookie, Value: id})
+		c.Set("network_login_join", true)
 		network_login_apply(c, user)
 		return nil
 	}
@@ -1499,6 +1543,10 @@ func TestNetworkLoginMobileBoundToken(t *testing.T) {
 			body["network"] = token
 			body["proof"] = proof
 		}
+		// A browser's login page asks to join the identity its cookie names.
+		if len(cookies) > 0 {
+			body["join"] = true
+		}
 		return network_login_post(web_login_verify, "/_/auth/verify", body, cookies...)
 	}
 	login := func(token string, proof string, cookies ...*http.Cookie) {
@@ -1918,7 +1966,7 @@ func TestNetworkLoginAnswersJoined(t *testing.T) {
 	code := func() map[string]any {
 		code := random_alphanumeric(16)
 		sessions.exec("insert into codes (code, username, expires) values (?, ?, ?)", code, alice.Username, now()+600)
-		return map[string]any{"code": code}
+		return map[string]any{"code": code, "join": true}
 	}
 	before := signed()
 	if joined, present := answer(t, network_login_post(web_login_verify, "/_/auth/verify", code(), browser("did:plc:browserlive")), before); !present || joined != true || holder("did:plc:browserlive") != alice.UID {
@@ -1929,6 +1977,30 @@ func TestNetworkLoginAnswersJoined(t *testing.T) {
 	before = signed()
 	if joined, present := answer(t, network_login_post(web_login_verify, "/_/auth/verify", code(), cookie), before); !present || joined != false || holder("did:plc:browserexpired") != "" {
 		t.Errorf("THE POINT: a browser's login by an expired cookie answered joined %v (present %v), want false", joined, present)
+	}
+
+	// A browser's login that does not ask joins nothing: the identity its
+	// cookie names stays unheld, the cookie is cleared, and the answer says
+	// nothing of it.
+	cookie = browser("did:plc:browserunasked")
+	unasked := code()
+	delete(unasked, "join")
+	before = signed()
+	w := network_login_post(web_login_verify, "/_/auth/verify", unasked, cookie)
+	if joined, present := answer(t, w, before); present || holder("did:plc:browserunasked") != "" {
+		t.Errorf("THE POINT: a browser's login that did not ask joined its cookie's identity: joined %v (present %v), held by %q", joined, present, holder("did:plc:browserunasked"))
+	}
+	if cleared := cookie_named(w, network_login_cookie); cleared == nil || cleared.Value != "" {
+		t.Error("a login that did not ask left the pending cookie")
+	}
+
+	// The owner is told of the identity that joined.
+	deadline := time.Now().Add(5 * time.Second)
+	for !email_already_delivered(alice, alice.Username, "network:bluesky:did:plc:browserlive") {
+		if time.Now().After(deadline) {
+			t.Fatal("THE POINT: the owner was not mailed when an identity joined their account")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 

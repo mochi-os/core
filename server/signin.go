@@ -545,21 +545,38 @@ const client_tokens_maximum = 10
 // hold none: such an app registers again when it next signs someone in. The
 // app's own tokens do not keep it, as anyone may mint one for a registration
 // they made.
+//
+// A registration goes only on a positive answer that no sign-in names it: a
+// read of users.db that fails, whole or part way, removes nothing it did not
+// see, as a registration cannot be brought back (its id is random) and its
+// users' clients would be signed out.
 func client_sweep() {
+	users := db_open("db/users.db")
 	held := map[string]bool{}
-	rows, _ := db_open("db/users.db").rows("select distinct client from tokens where client!=''")
+	rows, err := users.rows("select distinct client from tokens where client!=''")
+	if err != nil {
+		warn("Sign-in sweep: the clients holding sign-ins could not be read: %v", err)
+		return
+	}
 	for _, row := range rows {
 		held[row_string(row, "client")] = true
 	}
 	networks := db_open("db/networks.db")
 	rows, _ = networks.rows("select id from applications where created<?", now()-client_unused)
 	for _, row := range rows {
+		id := row_string(row, "id")
+		if held[id] {
+			continue
+		}
+		// Asked again of each one about to go, so a sign-in it gained since
+		// the read above keeps it, and a read that fails keeps it.
+		if signed, err := users.exists("select 1 from tokens where client=?", id); err != nil || signed {
+			continue
+		}
 		// The registration goes first, so no token of its own can be minted
 		// after its tokens go.
-		if id := row_string(row, "id"); !held[id] {
-			networks.exec("delete from applications where id=?", id)
-			networks.exec("delete from tokens where client=?", id)
-		}
+		networks.exec("delete from applications where id=?", id)
+		networks.exec("delete from tokens where client=?", id)
 	}
 }
 
@@ -989,7 +1006,11 @@ func client_authenticate(c *gin.Context) *signin_client {
 // client_assertion_check verifies a client's assertion: signed by a key of its
 // set, for this server, by the client, and fresh.
 func client_assertion_check(c *gin.Context, cl *signin_client, assertion string) error {
-	keys, err := client_keys(c, cl)
+	kid := ""
+	if unverified, _, err := jwt.NewParser().ParseUnverified(assertion, jwt.MapClaims{}); err == nil {
+		kid, _ = unverified.Header["kid"].(string)
+	}
+	keys, err := client_keys(c, cl, kid)
 	if err != nil {
 		return err
 	}
@@ -1010,15 +1031,74 @@ func client_assertion_check(c *gin.Context, cl *signin_client, assertion string)
 	return nil
 }
 
+// client_key_sets caches the key sets URL clients name (jwks_uri) for as long
+// as their documents (client_document_lifetime), so a client's every token,
+// pushed request and revocation does not fetch its keys again. An assertion
+// naming a key the set lacks fetches the set again, at most once every
+// client_keys_refresh, so a client that has just rotated its keys is heard.
+// Past client_documents_maximum the oldest goes.
+var client_key_sets = map[string]*client_key_set{}
+var client_key_sets_lock sync.Mutex
+
+// A client_key_set is a key set as fetched from where a client names, and
+// when.
+type client_key_set struct {
+	keys    []map[string]any
+	fetched int64
+}
+
+var client_keys_refresh int64 = 60
+
+// client_key_set_cached answers the key set fetched from address while it is
+// fresh, unless kid names a key it lacks and it is old enough to fetch again.
+func client_key_set_cached(address string, kid string) []map[string]any {
+	client_key_sets_lock.Lock()
+	defer client_key_sets_lock.Unlock()
+	held := client_key_sets[address]
+	if held == nil || held.fetched <= now()-client_document_lifetime {
+		return nil
+	}
+	if kid == "" || held.fetched > now()-client_keys_refresh {
+		return held.keys
+	}
+	for _, key := range held.keys {
+		if key["kid"] == kid {
+			return held.keys
+		}
+	}
+	return nil
+}
+
+// client_key_set_keep caches the key set fetched from address, the oldest
+// going to make room.
+func client_key_set_keep(address string, keys []map[string]any) {
+	client_key_sets_lock.Lock()
+	defer client_key_sets_lock.Unlock()
+	if _, held := client_key_sets[address]; !held && len(client_key_sets) >= client_documents_maximum {
+		oldest := ""
+		for name, held := range client_key_sets {
+			if oldest == "" || held.fetched < client_key_sets[oldest].fetched {
+				oldest = name
+			}
+		}
+		delete(client_key_sets, oldest)
+	}
+	client_key_sets[address] = &client_key_set{keys: keys, fetched: now()}
+}
+
 // client_keys reads a client's JWK set, from its document or where it names,
-// a stranger's request as the document's fetch is (client_fetch).
-func client_keys(c *gin.Context, cl *signin_client) ([]map[string]any, error) {
+// a stranger's request as the document's fetch is (client_fetch), kept a
+// while (client_key_sets); kid is the key an assertion names, or "".
+func client_keys(c *gin.Context, cl *signin_client, kid string) ([]map[string]any, error) {
 	var set struct {
 		Keys []map[string]any `json:"keys"`
 	}
 	if cl.Keys != nil {
 		json.Unmarshal([]byte(json_encode(cl.Keys)), &set)
 	} else if cl.KeysURL != "" {
+		if held := client_key_set_cached(cl.KeysURL, kid); held != nil {
+			return held, nil
+		}
 		request, err := http.NewRequestWithContext(network_stranger(c.Request.Context(), rate_limit_client_ip(c)), "GET", cl.KeysURL, nil)
 		if err != nil {
 			return nil, err
@@ -1031,6 +1111,9 @@ func client_keys(c *gin.Context, cl *signin_client) ([]map[string]any, error) {
 		body, err := read_limited(response.Body, client_document_maximum)
 		if err != nil || response.StatusCode != 200 || json.Unmarshal(body, &set) != nil {
 			return nil, fmt.Errorf("the client's keys could not be read")
+		}
+		if len(set.Keys) > 0 {
+			client_key_set_keep(cl.KeysURL, set.Keys)
 		}
 	}
 	if len(set.Keys) == 0 {
@@ -1149,7 +1232,10 @@ func signin_nonce(c *gin.Context, previous bool) string {
 // came by and, when given, the access token it carries, and answers the key's
 // thumbprint. A proof without this server's nonce, or without a proof at all
 // where required, is answered with the nonce to use. Writes the refusal.
-func signin_proof(c *gin.Context, token string, required bool) (string, bool) {
+// bound is the thumbprint the token is bound to: a proof by any other key is
+// answered before it is charged or remembered, with its own thumbprint for
+// the caller to refuse in its protocol's terms.
+func signin_proof(c *gin.Context, token string, required bool, bound string) (string, bool) {
 	proof := c.GetHeader("DPoP")
 	c.Header("DPoP-Nonce", signin_nonce(c, false))
 	if proof == "" {
@@ -1198,9 +1284,11 @@ func signin_proof(c *gin.Context, token string, required bool) (string, bool) {
 	// code, a refresh token that rotates) or is harmless asked again, and is
 	// not kept: no one without a token can fill the store. Each key a token
 	// is bound to keeps at most rate_limit_proofs, as no one mints those keys
-	// without a user's sign-in.
+	// without a user's sign-in: a proof by any other key, which anyone holding
+	// the token's text could make with keys of their own, is neither charged
+	// nor kept.
 	thumbprint := jwk_thumbprint(jwk)
-	if token == "" {
+	if token == "" || thumbprint != bound {
 		return thumbprint, true
 	}
 	domain := rate_limit_domain(c.Request.Host)
@@ -1366,11 +1454,16 @@ func signin_mode(values url.Values) (string, bool) {
 // client is told the URI that names it. A DPoP proof binds the tokens to come
 // to the client's key.
 func signin_push(c *gin.Context) {
+	// Charged before the client is authenticated, which for one named by a
+	// document fetches it and its keys.
+	if !signin_request_allowed(c) {
+		return
+	}
 	cl := client_authenticate(c)
 	if cl == nil {
 		return
 	}
-	key, ok := signin_proof(c, "", cl.Proof)
+	key, ok := signin_proof(c, "", cl.Proof, "")
 	if !ok {
 		return
 	}
@@ -1388,9 +1481,6 @@ func signin_push(c *gin.Context) {
 		r.Key = key
 	}
 	r.Pushed = true
-	if !signin_request_allowed(c) {
-		return
-	}
 	request_store("signin_pushed", r, signin_push_lifetime)
 	c.JSON(http.StatusCreated, map[string]any{"request_uri": "urn:ietf:params:oauth:request_uri:" + r.ID, "expires_in": signin_push_lifetime})
 }
@@ -1428,6 +1518,14 @@ func signin_authorize(c *gin.Context) {
 			return
 		}
 	} else {
+		// One given here is charged here, before the client is resolved:
+		// resolving one named by a document fetches it, which an anonymous
+		// caller must not have done more often than the limit allows. One
+		// pushed was charged as it was pushed, and taken up it takes its own
+		// place.
+		if !signin_request_allowed(c) {
+			return
+		}
 		cl, err := client_resolve(c, values.Get("client_id"))
 		if err != nil {
 			signin_fail(c, http.StatusBadRequest, "invalid_client", err.Error())
@@ -1446,11 +1544,6 @@ func signin_authorize(c *gin.Context) {
 			}
 			mode, _ := signin_mode(values)
 			c.Redirect(http.StatusFound, signin_redirect(values.Get("redirect_uri"), mode, map[string]string{"error": code, "error_description": fault, "state": values.Get("state"), "iss": signin_issuer(c)}))
-			return
-		}
-		// One given here is charged here; one pushed was charged as it was
-		// pushed, and taken up it takes its own place.
-		if !signin_request_allowed(c) {
 			return
 		}
 	}
@@ -1779,7 +1872,7 @@ func signin_token(c *gin.Context) {
 	if cl == nil {
 		return
 	}
-	key, ok := signin_proof(c, "", cl.Proof)
+	key, ok := signin_proof(c, "", cl.Proof, "")
 	if !ok {
 		return
 	}
@@ -2171,6 +2264,12 @@ func signin_token_client(c *gin.Context, cl *signin_client) {
 	// The app's own token holds only scopes the app registered, as a
 	// sign-in's does (request_build).
 	scope := strings.Join(strings.Fields(c.PostForm("scope")), " ")
+	// Held to the length a registration's scopes are: a scope under a
+	// registered one passes by its prefix whatever follows, and is kept.
+	if len(scope) > client_field_maximum {
+		signin_fail(c, http.StatusBadRequest, "invalid_scope", "the scope is too long")
+		return
+	}
 	registered := &Token{Scopes: strings.Fields(cl.Scopes)}
 	for _, wanted := range strings.Fields(scope) {
 		if !signin_scopes_check(registered, wanted) {
@@ -2244,7 +2343,7 @@ func signin_validate(c *gin.Context) *Token {
 		return nil
 	}
 	if t.JKT != "" {
-		key, ok := signin_proof(c, raw, true)
+		key, ok := signin_proof(c, raw, true, t.JKT)
 		if !ok {
 			return nil
 		}

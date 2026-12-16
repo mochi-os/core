@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf16"
 
 	// The zone database travels with the binary: a calendar object names its
 	// zone by IANA name, and a host with no tzdata package could otherwise
@@ -93,7 +94,64 @@ func server_arguments(arguments []string, default_config string, output io.Write
 // not e-mailed (data_secured), so a failure there opens nothing in it.
 func main_failure(format string, values ...any) {
 	warn(format, values...)
-	windows_service_event(fmt.Sprintf(format, values...))
+	windows_service_event(main_event(fmt.Sprintf(format, values...), values))
+}
+
+// main_event_limit is the most one event log string carries here, in UTF-16
+// units, under ReportEvent's 31,839 characters, a part's number included.
+const main_event_limit = 30000
+
+// main_event is message, a failure, as the event log is given it: past
+// main_event_limit, a refusal naming what the server moved out that it also
+// wrote to a file (directories_report) is named by that file, so the event
+// stays short however many entries were moved.
+func main_event(message string, values []any) string {
+	if len(utf16.Encode([]rune(message))) <= main_event_limit {
+		return message
+	}
+	for _, value := range values {
+		var report *directories_report
+		if failure, ok := value.(error); ok && errors.As(failure, &report) && report.file != "" {
+			message = strings.Replace(message, strings.TrimSuffix(report.text, "."), report.brief(), 1)
+		}
+	}
+	return message
+}
+
+// main_event_parts splits message into the events it is written as, each
+// within limit UTF-16 units, numbered when there is more than one, and broken
+// after a "; ", which ends each thing a refusal names, where one falls in
+// the second half of a part.
+func main_event_parts(message string, limit int) []string {
+	text := []rune(message)
+	if len(utf16.Encode(text)) <= limit {
+		return []string{message}
+	}
+	// Room for "(part 99 of 99) " before each.
+	room := limit - 20
+	pieces := []string{}
+	for len(text) > 0 {
+		end, units := 0, 0
+		for end < len(text) && units+utf16.RuneLen(text[end]) <= room {
+			units += utf16.RuneLen(text[end])
+			end++
+		}
+		end = max(end, 1)
+		if end < len(text) {
+			for at := end - 2; at > end/2; at-- {
+				if text[at] == ';' && text[at+1] == ' ' {
+					end = at + 2
+					break
+				}
+			}
+		}
+		pieces = append(pieces, string(text[:end]))
+		text = text[end:]
+	}
+	for i := range pieces {
+		pieces[i] = fmt.Sprintf("(part %d of %d) %s", i+1, len(pieces), pieces[i])
+	}
+	return pieces
 }
 
 // data_secured is set once directories_secure has passed the data directory.

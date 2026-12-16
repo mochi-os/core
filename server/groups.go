@@ -135,39 +135,51 @@ func (db *DB) group_members(group string, recursive bool) []map[string]any {
 		return rows
 	}
 
-	// Recursive: expand nested groups, each once
+	// Recursive: expand nested groups, each once, depth first with members in
+	// row order. The walk keeps its own stack of the groups it is inside, so
+	// nesting of any depth costs memory, never the goroutine's stack, whose
+	// overflow ends the process.
 	var results []map[string]any
 	seen := make(map[string]bool)
 	expanded := make(map[string]bool)
-
-	var expand func(group string)
-	expand = func(group string) {
-		if expanded[group] {
-			return
-		}
+	type frame struct {
+		members []GroupMember
+		next    int
+	}
+	var stack []*frame
+	enter := func(group string) {
 		expanded[group] = true
-
 		var gms []GroupMember
 		err := db.scans(&gms, "select member, type from group_members where parent=?", group)
 		if err != nil {
 			warn("Database error expanding group %q: %v", group, err)
 			return
 		}
-		for _, gm := range gms {
-			switch gm.Type {
-			case "user":
-				if !seen[gm.Member] {
-					seen[gm.Member] = true
-					results = append(results, map[string]any{"member": gm.Member, "type": "user"})
-				}
+		stack = append(stack, &frame{members: gms})
+	}
 
-			case "group":
-				expand(gm.Member)
+	enter(group)
+	for len(stack) > 0 {
+		top := stack[len(stack)-1]
+		if top.next >= len(top.members) {
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		gm := top.members[top.next]
+		top.next++
+		switch gm.Type {
+		case "user":
+			if !seen[gm.Member] {
+				seen[gm.Member] = true
+				results = append(results, map[string]any{"member": gm.Member, "type": "user"})
+			}
+
+		case "group":
+			if !expanded[gm.Member] {
+				enter(gm.Member)
 			}
 		}
 	}
-
-	expand(group)
 	return results
 }
 
@@ -211,6 +223,35 @@ func (db *DB) group_would_cycle(group string, member_group string) bool {
 	}
 
 	return false
+}
+
+// group_above answers group and every group that holds it, directly or
+// through other groups: the groups whose members change when group's do. The
+// climb visits each group once, so a loop left in the data ends it. A read
+// that fails ends the climb with the groups found so far.
+func (db *DB) group_above(group string) []string {
+	above := []string{group}
+	seen := map[string]bool{group: true}
+	current := []string{group}
+	for len(current) > 0 {
+		var next []string
+		for _, g := range current {
+			var gms []GroupMember
+			if err := db.scans(&gms, "select parent, member, type, created from group_members where member=? and type='group'", g); err != nil {
+				warn("Database error reading the groups holding %q: %v", g, err)
+				return above
+			}
+			for _, gm := range gms {
+				if !seen[gm.Parent] {
+					seen[gm.Parent] = true
+					above = append(above, gm.Parent)
+					next = append(next, gm.Parent)
+				}
+			}
+		}
+		current = next
+	}
+	return above
 }
 
 // mochi.group.create(id, name, description?) -> dict: Create a new group
@@ -377,9 +418,12 @@ func api_group_delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	db := db_user(owner, "user")
 	defer db.close()
 
+	// Read before the links go: the groups holding this one lose its members.
+	above := db.group_above(id)
 	db.row_remove(reg_groups, map[string]any{"id": id})
 	db.group_members_remove("parent=?", id)
 	db.group_members_remove("member=? and type='group'", id)
+	group_changed(owner, above)
 
 	return sl.None, nil
 }
@@ -425,6 +469,7 @@ func api_group_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tupl
 	}
 
 	db.row_write(reg_members, map[string]any{"parent": group, "member": member, "type": member_type, "created": now()})
+	group_changed(owner, db.group_above(group))
 
 	return sl.True, nil
 }
@@ -458,6 +503,7 @@ func api_group_remove(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	db := db_user(owner, "user")
 	defer db.close()
 	db.row_remove(reg_members, map[string]any{"parent": group, "member": member})
+	group_changed(owner, db.group_above(group))
 
 	return sl.None, nil
 }

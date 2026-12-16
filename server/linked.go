@@ -982,7 +982,13 @@ func network_login_exchange(c *gin.Context, pending map[string]any, challenge st
 // in, or make them, without joining the identity and without saying so, as
 // for an app from before the binding, which sends no proof. The identity
 // waits on for the app that holds it.
-func network_login_carry(c *gin.Context, token string, proof string) bool {
+func network_login_carry(c *gin.Context, token string, proof string, join bool) bool {
+	// The browser's own pending identity joins only a login the user asked to
+	// join it to: the login page sends join with each sign-in it makes while
+	// it shows the notice, and network_login_apply joins nothing without it.
+	if join {
+		c.Set("network_login_join", true)
+	}
 	if token == "" {
 		return true
 	}
@@ -1040,9 +1046,15 @@ func network_login_apply(c *gin.Context, user *User) {
 			missed = kind
 		}
 	}
+	// The cookie's identity joins only a login that asked for it (join, by
+	// network_login_carry or a provider ceremony begun with it): one any
+	// other sign-in in the browser made would hand the identity to whoever
+	// signed in there next. It is cleared either way.
 	if id := web_cookie_get(c, network_login_cookie, ""); id != "" {
 		network_login_unset(c)
-		join(id, "")
+		if c.GetBool("network_login_join") {
+			join(id, "")
+		}
 	}
 	if token := c.GetString("network_login"); token != "" {
 		join(token, c.GetString("network_login_proof"))
@@ -1190,7 +1202,23 @@ func network_login_join(user *User, id string, proof string) (bool, string) {
 	// and sends again carrying the same identity: as long as the cookie
 	// naming it lasts (network_login_grace).
 	sessions.exec("update ceremonies set data=?, expires=expires+? where id=? and type='network_login' and user=?", json_encode(map[string]any{"kind": pending.Kind, "joined": true}), network_login_grace, id, user.UID)
+	network_login_notice(user, pending)
 	return true, pending.Kind
+}
+
+// network_login_notice tells the owner by email that an account on another
+// network has become a way to sign in to theirs, so a join they did not make
+// does not pass unseen.
+func network_login_notice(user *User, pending *network_login_pending) {
+	go guard("network join notice", nil, func() {
+		language := user_language(user)
+		account := pending.Profile.Address
+		if account == "" {
+			account = pending.Profile.ID
+		}
+		email_notice(user, user.Username, "network:"+pending.Kind+":"+pending.Subject, "email.network_joined.subject", "email.network_joined.body",
+			map[string]any{"network": resolve_core_label(language, "account.display."+pending.Kind, nil), "account": account})
+	})
 }
 
 // === Requests ===
@@ -1941,11 +1969,12 @@ func api_account_notifications(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwar
 	return linked_page_encode(page), nil
 }
 
-// mochi.account.upload(account, data, type, name="", description="", conversation="") -> dict: Upload a file through an account for a post to carry, and return the reference the post names it by: {id, url, data} with the network's own answer in data - a Mastodon media attachment, a Bluesky blob, a Lemmy image; for a hosted fediverse account the file is kept here and served under the account, data being the Document an object may list it as; for a hosted Matrix account {url, name, type, size} with url its mxc address, and for a hosted XMPP account the same with url the address the upload service serves it at. description is the alternative text where the network takes one at upload. conversation names the conversation the file is for: one encrypted gets it encrypted, its key sent with the message. A linked account's upload that fails answers {error: {reason, status, server, message}} for the app to say why: reason is timeout, status (with the status the server answered), unreachable, blocked, closed or failed; server the host it went to; message the reason as a sentence in the user's language. Behind the account permission
+// mochi.account.upload(account, data, type, name="", description="", conversation="", unencrypted=False) -> dict: Upload a file through an account for a post to carry, and return the reference the post names it by: {id, url, data} with the network's own answer in data - a Mastodon media attachment, a Bluesky blob, a Lemmy image; for a hosted fediverse account the file is kept here and served under the account, data being the Document an object may list it as; for a hosted Matrix account {url, name, type, size} with url its mxc address, and for a hosted XMPP account the same with url the address the upload service serves it at. description is the alternative text where the network takes one at upload. conversation names the conversation the file is for: one encrypted gets it encrypted, its key sent with the message. unencrypted is the user's choice to send the file's message in the clear, as the object's own unencrypted is: an XMPP conversation that was encrypted and can no longer be encrypted to everyone in it then gets the file in the clear, as its message goes; one that can still be encrypted gets it encrypted whatever the choice, as it gets the message. A linked account's upload that fails answers {error: {reason, status, server, message}} for the app to say why: reason is timeout, status (with the status the server answered), unreachable, blocked, closed or failed; server the host it went to; message the reason as a sentence in the user's language. Behind the account permission
 func api_account_upload(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var account, kind, name, description, conversation string
+	var unencrypted bool
 	var content sl.Value
-	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "account", &account, "data", &content, "type", &kind, "name?", &name, "description?", &description, "conversation?", &conversation); err != nil {
+	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "account", &account, "data", &content, "type", &kind, "name?", &name, "description?", &description, "conversation?", &conversation, "unencrypted?", &unencrypted); err != nil {
 		return nil, err
 	}
 	var data []byte
@@ -1990,7 +2019,7 @@ func api_account_upload(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 				data, sealed = encryption_sealed(data)
 			}
 		case "xmpp":
-			if to, err := xmpp_target(conversation); err == nil && omemo_encrypted(thread_context(t), user, account, to, omemo_room(user, account, to)) {
+			if to, err := xmpp_target(conversation); err == nil && omemo_encrypted(thread_context(t), user, account, to, omemo_room(user, account, to), unencrypted) {
 				var key string
 				data, key = omemo_file_seal(data)
 				sealed = map[string]string{"aesgcm": key}

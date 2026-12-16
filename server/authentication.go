@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -89,12 +90,13 @@ func web_login_verify(c *gin.Context) {
 		Code    string `json:"code"`
 		Network string `json:"network"`
 		Proof   string `json:"proof"`
+		Join    bool   `json:"join"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
-	if !network_login_carry(c, body.Network, body.Proof) {
+	if !network_login_carry(c, body.Network, body.Proof, body.Join) {
 		return
 	}
 	if body.Code == "" {
@@ -309,6 +311,59 @@ func auth_remaining_oauth(user *User) []string {
 	return auth_remaining_methods(user, "oauth")
 }
 
+// auth_code_further emails the code when it is among the factors a sign-in
+// still needs, after an authenticator code, a passkey or a provider proved an
+// earlier one, and answers code_send's reason when none was sent ("" when one
+// was, or none was needed). The callers put it in their answer, so the page is
+// not left waiting for a code a refused relay or the address's limit stopped.
+func auth_code_further(c *gin.Context, user *User, remaining []string) string {
+	if !slices.Contains(remaining, "email") {
+		return ""
+	}
+	return code_send(user.Username, c)
+}
+
+// auth_lockout_guard refuses an authenticator code while the run of wrong
+// ones made after another factor has the authenticator locked, and answers
+// whether the caller may go on.
+func auth_lockout_guard(c *gin.Context, user *User) bool {
+	if account_lockout_until(user.UID) == 0 {
+		return true
+	}
+	audit_login_failed(user.Username, rate_limit_client_ip(c), "totp_locked")
+	respond_error(c, http.StatusTooManyRequests, "authenticator_locked", "errors.too_many_logins", nil)
+	return false
+}
+
+// auth_lockout_add counts a wrong authenticator code made after another
+// factor, and tells the owner by email when it locks the authenticator: the
+// guesser holds the other factor already.
+func auth_lockout_add(c *gin.Context, user *User) {
+	expires := account_lockout_add(user.UID)
+	if expires == 0 {
+		return
+	}
+	audit_login_failed(user.Username, rate_limit_client_ip(c), "totp_lockout")
+	go guard("authenticator lock notice", nil, func() {
+		email_notice(user, user.Username, fmt.Sprintf("lockout:%d", expires), "email.authenticator_locked.subject", "email.authenticator_locked.body",
+			map[string]any{"time": time.Unix(expires, 0).UTC().Format("2006-01-02 15:04 UTC")})
+	})
+}
+
+// auth_further answers a sign-in that still needs further factors: the partial,
+// what remains, and why the emailed code was not sent when it was not.
+func auth_further(partial string, remaining []string, code string) gin.H {
+	answer := gin.H{
+		"mfa":       true,
+		"partial":   partial,
+		"remaining": remaining,
+	}
+	if code != "" {
+		answer["code"] = code
+	}
+	return answer
+}
+
 // auth_establish_session creates a login session, shared by the JSON and
 // redirect finish paths.
 func auth_establish_session(c *gin.Context, user *User) {
@@ -466,12 +521,13 @@ func web_auth_totp(c *gin.Context) {
 		Code    string `json:"code"`
 		Network string `json:"network"`
 		Proof   string `json:"proof"`
+		Join    bool   `json:"join"`
 	}
 	if err := c.ShouldBindJSON(&input); err != nil || input.Email == "" || input.Code == "" {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
-	if !network_login_carry(c, input.Network, input.Proof) {
+	if !network_login_carry(c, input.Network, input.Proof, input.Join) {
 		return
 	}
 
@@ -492,9 +548,13 @@ func web_auth_totp(c *gin.Context) {
 
 	// Past its run of wrong guesses the account takes an authenticator code
 	// only to complete a sign-in an unguessable factor began (auth_tripped).
-	if auth_tripped(user) && !partial_proven(c, user) {
+	proven := partial_proven(c, user)
+	if auth_tripped(user) && !proven {
 		audit_login_failed(input.Email, rate_limit_client_ip(c), "totp_tripped")
 		respond_error(c, http.StatusForbidden, "email_code_required", "errors.email_code_required", nil)
+		return
+	}
+	if !auth_lockout_guard(c, user) {
 		return
 	}
 
@@ -506,14 +566,19 @@ func web_auth_totp(c *gin.Context) {
 	verified := false
 	defer func() { account_gate_settle(c, user.UID, verified) }()
 
-	// Verify TOTP code
+	// Verify TOTP code. After another factor the guess also counts toward the
+	// authenticator's lock, which that factor does not clear.
 	if !totp_verify(user.UID, input.Code) {
 		account_failures_add(user.UID)
+		if proven {
+			auth_lockout_add(c, user)
+		}
 		audit_login_failed(input.Email, rate_limit_client_ip(c), "invalid_totp")
 		respond_error(c, http.StatusUnauthorized, "invalid_code", "errors.invalid_code", nil)
 		return
 	}
 	verified = true
+	account_lockout_clear(user.UID)
 
 	// Only once the code was right: a suspension is the account's own
 	// business, not something a stranger with six digits may learn.
@@ -527,18 +592,7 @@ func web_auth_totp(c *gin.Context) {
 	// any pending partial rather than starting over.
 	partial, remaining := partial_continue(c, user, "totp")
 	if len(remaining) > 0 {
-		// If email is required, send the code now
-		for _, method := range remaining {
-			if method == "email" {
-				code_send(user.Username, c)
-				break
-			}
-		}
-		c.JSON(http.StatusOK, gin.H{
-			"mfa":       true,
-			"partial":   partial,
-			"remaining": remaining,
-		})
+		c.JSON(http.StatusOK, auth_further(partial, remaining, auth_code_further(c, user, remaining)))
 		return
 	}
 
@@ -933,12 +987,13 @@ func web_auth_mfa(c *gin.Context) {
 		Methods   []string `json:"methods,omitempty"` // Multiple methods for atomic validation
 		Network   string   `json:"network"`           // A native app's pending network identity
 		Proof     string   `json:"proof"`             // The verifier that identity is bound to
+		Join      bool     `json:"join"`              // The browser's pending identity joins this login
 	}
 	if err := c.ShouldBindJSON(&input); err != nil {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
-	if !network_login_carry(c, input.Network, input.Proof) {
+	if !network_login_carry(c, input.Network, input.Proof, input.Join) {
 		return
 	}
 
@@ -1018,6 +1073,12 @@ func web_auth_mfa(c *gin.Context) {
 		}
 	}
 
+	// An authenticator the run of wrong codes made after another factor has
+	// locked is refused here until the lock ends (account_lockout_add).
+	if slices.Contains(methods, "totp") && !auth_lockout_guard(c, user) {
+		return
+	}
+
 	// Throttle per account right before verification — guessable codes, and
 	// holding a partial does not exempt the caller (see account_gate).
 	if !account_gate_guard(c, user.UID) {
@@ -1029,7 +1090,8 @@ func web_auth_mfa(c *gin.Context) {
 	// Validate all methods WITHOUT consuming codes first
 	// For email, we need to check without deleting; for TOTP, it's stateless.
 	// A wrong authenticator code counts against the account however the
-	// sign-in began; it is still accepted here, after another factor.
+	// sign-in began; here, after another factor, it also counts toward the
+	// authenticator's lock, which that factor does not clear.
 	for _, method := range methods {
 		code := lookup(method)
 		switch method {
@@ -1041,9 +1103,11 @@ func web_auth_mfa(c *gin.Context) {
 		case "totp":
 			if !totp_verify(user.UID, code) {
 				account_failures_add(user.UID)
+				auth_lockout_add(c, user)
 				respond_error(c, http.StatusUnauthorized, "invalid_code", "errors.invalid_code", nil)
 				return
 			}
+			account_lockout_clear(user.UID)
 		default:
 			respond_error(c, http.StatusBadRequest, "unsupported_method", "errors.unsupported_method", nil)
 			return
@@ -1574,12 +1638,13 @@ func web_recovery_login(c *gin.Context) {
 		Code     string `json:"code"`
 		Network  string `json:"network"`
 		Proof    string `json:"proof"`
+		Join     bool   `json:"join"`
 	}
 	if err := c.ShouldBindJSON(&input); err != nil {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
-	if !network_login_carry(c, input.Network, input.Proof) {
+	if !network_login_carry(c, input.Network, input.Proof, input.Join) {
 		return
 	}
 

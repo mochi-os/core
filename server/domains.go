@@ -205,9 +205,11 @@ func domains_init_acme() {
 		Prompt:     autocert.AcceptTOS,
 		HostPolicy: domains_host_policy,
 		Cache:      domains_cache{autocert.DirCache(domains_certificates())},
+		// The client autocert would make for itself, on vendor_transport.
+		Client: &acme.Client{DirectoryURL: autocert.DefaultACMEDirectory, HTTPClient: vendor_client(0)},
 	}
 	if directory := domains_acme_directory(); directory != "" {
-		domains_acme_manager.Client = &acme.Client{DirectoryURL: directory}
+		domains_acme_manager.Client.DirectoryURL = directory
 		// Loud on purpose. The reason to configure this is a staging
 		// authority, whose certificates no browser trusts, so a production
 		// server left pointing at one serves an error page to every visitor.
@@ -366,22 +368,28 @@ func domains_certificates_migrate() {
 }
 
 // domains_host_policy determines if we should provision a cert for a host: a
-// registered domain, or a name with no row that automatic HTTPS would take up
-// (domains_automatic_policy). It takes no place: the manager asks it of every
-// challenge request on port 80 too, which any client may send naming any
-// host. A handshake takes its place before the manager is asked
-// (domains_get_certificate).
+// registered domain, or a name with no row that automatic HTTPS has taken up
+// in the window and would still take up (domains_automatic_policy). It takes
+// no place: the manager asks it of every challenge request on port 80 too,
+// which any client may send naming any host. A handshake takes its place
+// before the manager is asked (domains_get_certificate), so a name it has not
+// taken has no order whose challenge to answer, and is refused without a
+// lookup.
 func domains_host_policy(ctx context.Context, host string) error {
+	if domain_certified(host) == nil && !domains_automatic_taken(host) {
+		return fmt.Errorf("unknown domain: %s", host)
+	}
 	return domains_host_allowed(ctx, host, false)
 }
 
 // domains_host_allowed is the host policy, spending a place of automatic
 // HTTPS for a name with no row only where take says so: a check of whether a
-// certificate could be had, as the plain-HTTP redirect makes, spends none.
+// certificate could be had spends none. A lookup it makes is charged to the
+// server's budget alone (domains_automatic_budget).
 func domains_host_allowed(ctx context.Context, host string, take bool) error {
 	d := domain_certified(host)
 	if d == nil {
-		return domains_automatic_policy(ctx, host, take)
+		return domains_automatic_policy(ctx, host, "", take)
 	}
 
 	if setting_effective("domains_verification") == "true" && d.Verified == 0 {
@@ -482,15 +490,57 @@ type domains_automatic_outcome struct {
 	expires time.Time
 }
 
+// domains_automatic_running are the lookups under way, each closed once its
+// outcome is kept, so a burst of handshakes naming one name waits on one
+// lookup; held under domains_automatic_outcomes_lock.
+var domains_automatic_running = map[string]chan struct{}{}
+
+// domains_automatic_lookups bounds the lookups of names automatic HTTPS holds
+// no outcome for, which anyone causes by naming a host in a handshake, so the
+// server's resolver cannot be driven to query a third party's name servers
+// without end: 60 a minute across the server, keyed "", and of those
+// domains_automatic_share 10 a minute from one address (rate_limit_prefix). A
+// name past either is refused without a lookup. A name taken up already is
+// bounded by the window, and spends neither.
+var (
+	domains_automatic_lookups = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 60, window: 60}
+	domains_automatic_share   = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 10, window: 60}
+)
+
+// domains_automatic_source is the address a handshake came from, as
+// domains_automatic_share keys it, or "" where it is not known.
+func domains_automatic_source(hello *tls.ClientHelloInfo) string {
+	if hello == nil || hello.Conn == nil || hello.Conn.RemoteAddr() == nil {
+		return ""
+	}
+	address := hello.Conn.RemoteAddr().String()
+	if host, _, err := net.SplitHostPort(address); err == nil {
+		address = host
+	}
+	return rate_limit_prefix(address)
+}
+
+// domains_automatic_budget charges a lookup of a name to the server's budget
+// and the source's share of it (domains_automatic_lookups), answering whether
+// both had room; neither is spent where either had none.
+func domains_automatic_budget(source string) bool {
+	charges := []rate_limit_charge{{limiter: domains_automatic_lookups, key: ""}}
+	if source != "" {
+		charges = append([]rate_limit_charge{{limiter: domains_automatic_share, key: source}}, charges...)
+	}
+	return rate_limit_take(charges)
+}
+
 // domains_automatic_policy says whether automatic HTTPS takes up a name with
 // no row, as the host policy asks of one: a host name (not an address,
 // localhost or a name under no public suffix) under no wildcard row, with no
 // domain sharing its registrable domain, not refused by an administrator,
 // with a place left in the window, which resolves to a public address of
-// this machine (domains_automatic_reaches). Only a name passing every check
-// takes a place, and only where take says so; one taken already passes again
-// unless its order failed.
-func domains_automatic_policy(ctx context.Context, host string, take bool) error {
+// this machine (domains_automatic_reaches), looked up within the budget
+// source's share of it allows. Only a name passing every check takes a place,
+// and only where take says so; one taken already passes again unless its
+// order failed.
+func domains_automatic_policy(ctx context.Context, host string, source string, take bool) error {
 	name := domains_automatic_name(host)
 	if !domains_automatic_eligible(name) {
 		return fmt.Errorf("unknown domain: %s", host)
@@ -498,7 +548,11 @@ func domains_automatic_policy(ctx context.Context, host string, take bool) error
 	if err := domains_automatic_guard(name, false); err != nil {
 		return err
 	}
-	if !domains_automatic_reaches(ctx, name) {
+	reaches, err := domains_automatic_reaches(ctx, name, source)
+	if err != nil {
+		return err
+	}
+	if !reaches {
 		return fmt.Errorf("unknown domain, not resolving to this server: %s", host)
 	}
 	if take {
@@ -586,16 +640,47 @@ func domains_automatic_refused(name string) bool {
 // a hosts file gives it - Debian and Ubuntu map it to 127.0.1.1 - in place of
 // its public addresses. The outcome is kept for domains_automatic_kept where
 // the resolver answered, and for domains_automatic_retry where the lookup
-// failed or timed out.
-func domains_automatic_reaches(ctx context.Context, name string) bool {
-	now := domains_automatic_now()
-	domains_automatic_outcomes_lock.Lock()
-	outcome, kept := domains_automatic_outcomes[name]
-	domains_automatic_outcomes_lock.Unlock()
-	if kept && now.Before(outcome.expires) {
-		return outcome.reaches
+// failed or timed out. A name being looked up already waits on that lookup;
+// any other name not taken up is looked up only within the budget
+// (domains_automatic_budget), and refused where it has no room.
+func domains_automatic_reaches(ctx context.Context, name string, source string) (bool, error) {
+	taken := domains_automatic_taken(name)
+	var done chan struct{}
+	for done == nil {
+		now := domains_automatic_now()
+		domains_automatic_outcomes_lock.Lock()
+		outcome, kept := domains_automatic_outcomes[name]
+		if kept && now.Before(outcome.expires) {
+			domains_automatic_outcomes_lock.Unlock()
+			return outcome.reaches, nil
+		}
+		if running, found := domains_automatic_running[name]; found {
+			domains_automatic_outcomes_lock.Unlock()
+			select {
+			case <-running:
+				continue
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		}
+		if !taken && !domains_automatic_budget(source) {
+			domains_automatic_outcomes_lock.Unlock()
+			return false, fmt.Errorf("too many new names looked up: %s", name)
+		}
+		done = make(chan struct{})
+		domains_automatic_running[name] = done
+		domains_automatic_outcomes_lock.Unlock()
 	}
+	// The waiters are woken however the lookup ends, once its outcome is
+	// kept where it was had.
+	defer func() {
+		domains_automatic_outcomes_lock.Lock()
+		delete(domains_automatic_running, name)
+		domains_automatic_outcomes_lock.Unlock()
+		close(done)
+	}()
 	reaches, answered := domains_automatic_resolves(ctx, name)
+	now := domains_automatic_now()
 	expires := now.Add(domains_automatic_kept)
 	if !answered {
 		expires = now.Add(domains_automatic_retry)
@@ -616,7 +701,7 @@ func domains_automatic_reaches(ctx context.Context, name string) bool {
 		}
 	}
 	domains_automatic_outcomes[name] = domains_automatic_outcome{reaches: reaches, expires: expires}
-	return reaches
+	return reaches, nil
 }
 
 // domains_automatic_resolves looks a name up, within
@@ -806,12 +891,12 @@ func domains_automatic_register(name string) {
 	if !domains_automatic_eligible(name) {
 		return
 	}
-	if _, err := domain_register(name); err != nil {
+	// Written verified and automatic in the one statement: a row open even
+	// for a moment, or for good after a stop between two writes, would offer
+	// handles on a name no administrator opened.
+	if _, err := domain_insert(name, true); err != nil {
 		warn("Unable to register domain %s after its certificate was issued: %v", name, err)
 		return
-	}
-	if err := domain_update(name, map[string]any{"verified": 1, "automatic": 1}); err != nil {
-		warn("Unable to mark domain %s verified: %v", name, err)
 	}
 	info("Registered domain %s, reached here with a certificate issued for it", name)
 }
@@ -964,7 +1049,7 @@ func domains_get_certificate(hello *tls.ClientHelloInfo) (*tls.Certificate, erro
 		if c := hello.Context(); c != nil {
 			ctx = c
 		}
-		if err := domains_automatic_policy(ctx, host, true); err != nil {
+		if err := domains_automatic_policy(ctx, host, domains_automatic_source(hello), true); err != nil {
 			return nil, err
 		}
 	}
@@ -1155,6 +1240,13 @@ func domain_list() []domain {
 // pattern is refused: a space, a port or a scheme would be stored and never
 // match a request.
 func domain_register(name string) (*domain, error) {
+	return domain_insert(name, false)
+}
+
+// domain_insert writes a new domain's row whole, so no reader sees it in a
+// state it was not registered in: by hand unverified, or, automatic, as
+// automatic HTTPS registers it, verified and automatic.
+func domain_insert(name string, automatic bool) (*domain, error) {
 	name = domain_normalise(name)
 	if !domain_name_valid(name) {
 		return nil, fmt.Errorf("invalid domain name")
@@ -1167,7 +1259,13 @@ func domain_register(name string) (*domain, error) {
 	n := now()
 	token := random_alphanumeric(32)
 
-	db.exec("insert into domains (domain, verified, token, tls, created, updated) values (?, 0, ?, 1, ?, ?)", name, token, n, n)
+	statement := "insert into domains (domain, verified, token, tls, created, updated) values (?, 0, ?, 1, ?, ?)"
+	if automatic {
+		statement = "insert into domains (domain, verified, automatic, token, tls, created, updated) values (?, 1, 1, ?, 1, ?, ?)"
+	}
+	if err := db.exec_e(statement, name, token, n, n); err != nil {
+		return nil, err
+	}
 
 	return domain_get(name), nil
 }
@@ -1195,22 +1293,34 @@ func domain_update(name string, updates map[string]any) error {
 	args = append(args, now())
 	args = append(args, name)
 
-	db.exec("update domains set "+strings.Join(sets, ", ")+" where domain=?", args...)
-	return nil
+	return db.exec_e("update domains set "+strings.Join(sets, ", ")+" where domain=?", args...)
 }
 
-// domain_delete removes a domain and its routes, and the certificates kept
-// for its names (domains_certificates_forget). The name is found as
-// domain_register stores it, whatever its case or trailing dot, and the row
-// as domain_stored finds it; none is the not-found error.
+// domain_delete removes a domain, its routes and its delegations, together
+// or not at all, and the certificates kept for its names
+// (domains_certificates_forget): the same name registered again starts with
+// no delegate the deleted one had. The name is found as domain_register
+// stores it, whatever its case or trailing dot, and the row as domain_stored
+// finds it; none is the not-found error.
 func domain_delete(name string) error {
 	d := domain_stored(domain_normalise(name))
 	if d == nil {
 		return fmt.Errorf("domain not found")
 	}
 	db := db_open("db/domains.db")
-	db.exec("delete from routes where domain=?", d.Domain)
-	db.exec("delete from domains where domain=?", d.Domain)
+	tx, err := db.internal.BeginTx(context.Background(), db_transaction_options)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, table := range []string{"routes", "delegations", "domains"} {
+		if _, err := tx.Exec("delete from "+table+" where domain=?", d.Domain); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
 	domains_certificates_forget(d.Domain)
 	return nil
 }

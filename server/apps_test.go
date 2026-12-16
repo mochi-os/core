@@ -599,6 +599,57 @@ func TestCleanupKeepsUserPreferences(t *testing.T) {
 	}
 }
 
+// A track whose named version has not arrived runs the highest installed
+// below it, and that version is kept: for the server bound to the track, for
+// the track itself and for a user bound to it, suspended or not.
+func TestCleanupKeepsWhatATrackRunsWhileItsVersionIsMissing(t *testing.T) {
+	for _, binding := range []string{"server", "track", "user", "suspended user"} {
+		t.Run(binding, func(t *testing.T) {
+			create_test_cleanup_env(t)
+			a := &App{
+				id: "test-app",
+				versions: map[string]*AppVersion{
+					"1.0": {Version: "1.0"},
+					"1.4": {Version: "1.4"},
+					"3.1": {Version: "3.1"},
+					"3.2": {Version: "3.2"},
+				},
+			}
+			a.latest = a.versions["3.2"]
+			apps["test-app"] = a
+			// Stable names 1.5, whose download failed: it runs 1.4.
+			a.set_track("stable", "1.5", "")
+			switch binding {
+			case "server":
+				a.set_default_version("", "stable", "")
+			case "user", "suspended user":
+				db := db_open("db/users.db")
+				suspended := 0
+				if binding == "suspended user" {
+					suspended = 1
+				}
+				db.exec("insert into users (uid, username, status, suspended) values (?, ?, ?, ?)", "u1", "test@example.com", "active", suspended)
+				os.MkdirAll(data_dir+"/users/u1", 0755)
+				(&User{UID: "u1"}).set_app_version("test-app", "", "stable")
+			}
+
+			apps_cleanup_unused_versions(0)
+			if _, exists := a.versions["1.4"]; !exists {
+				t.Errorf("THE POINT: 1.4, which the stable track runs while 1.5 has not arrived, was removed (%s binding)", binding)
+			}
+			if _, exists := a.versions["1.0"]; exists {
+				t.Error("1.0, which nothing runs, was kept")
+			}
+			apps_lock.Lock()
+			av := a.resolve_version("", "stable")
+			apps_lock.Unlock()
+			if av == nil || av.Version != "1.4" {
+				t.Errorf("the stable track resolves to %v after the cleanup, want 1.4", av)
+			}
+		})
+	}
+}
+
 // Helper to create a Starlark thread with admin user context
 func create_test_starlark_thread() *sl.Thread {
 	thread := &sl.Thread{Name: "test"}

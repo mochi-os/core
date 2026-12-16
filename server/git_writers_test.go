@@ -15,16 +15,23 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/gin-gonic/gin"
+	"github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/protocol/packp"
+	"github.com/go-git/go-git/v5/plumbing/protocol/packp/capability"
 	"github.com/go-git/go-git/v5/storage"
 	sl "go.starlark.net/starlark"
 )
@@ -161,10 +168,18 @@ func TestWritersBranchAPIs(t *testing.T) {
 	read_branch(t, repo, "feature", work)
 	read_branch(t, repo, "old", base)
 
+	// A merge into a branch the caller may not write to is answered, not
+	// raised: {"success": false, "error": "errors.branch_protected"}.
 	merge := func(as *sl.Thread, target string) error {
-		_, err := read_call(t, as, api_git_merge_perform, sl.String(id), sl.String("feature"), sl.String(target),
+		value, err := read_call(t, as, api_git_merge_perform, sl.String(id), sl.String("feature"), sl.String(target),
 			sl.String("merge"), sl.String("Name"), sl.String(""), sl.String("merge"))
-		return err
+		if err != nil {
+			return err
+		}
+		if answer := read_dict(t, value); answer["success"] != true {
+			return fmt.Errorf("merge answered %v", answer)
+		}
+		return nil
 	}
 	create := func(as *sl.Thread, name string) error {
 		_, err := read_call(t, as, api_git_branch_create, sl.String(id), sl.String(name), sl.String("main"))
@@ -277,6 +292,90 @@ func TestWritersBranchAPIs(t *testing.T) {
 	}
 	if err := merge(alice, "topic"); err == nil {
 		t.Error("the branch's first creator could still write to it after another recreated it")
+	}
+}
+
+// TestWritersMergeJudgesTheIdentityItIsFor. An event acting on a remote
+// request runs as the owner, whose merges the writers setting never refuses,
+// so the repositories app asked branch.writable for the sender and merged in a
+// second call: a branch that changed hands between the two was merged into by
+// a sender the setting refuses. merge.perform judges the identity it names,
+// with the caller where the caller is not the owner, and the move judges it
+// again under the push lock the move holds.
+func TestWritersMergeJudgesTheIdentityItIsFor(t *testing.T) {
+	id, owner, thread, alice, bob := writers_env(t, "writersmerge")
+	repo, err := git_open(owner, test_app, id)
+	if err != nil {
+		t.Fatalf("git_open: %v", err)
+	}
+	defer git_close(repo.Storer)
+	base := read_commit(t, repo, nil, read_snapshot(t, repo, map[string]read_file{"a": read_text("a")}), "base")
+	work := read_commit(t, repo, []plumbing.Hash{base}, read_snapshot(t, repo, map[string]read_file{"a": read_text("b")}), "work")
+	read_branch(t, repo, "main", base)
+	read_branch(t, repo, "feature", work)
+	if _, err := read_call(t, thread, api_git_writers_set, sl.String(id), sl.String("creator")); err != nil {
+		t.Fatalf("writers.set: %v", err)
+	}
+	if _, err := read_call(t, alice, api_git_branch_create, sl.String(id), sl.String("topic"), sl.String("main")); err != nil {
+		t.Fatalf("branch.create: %v", err)
+	}
+
+	merge := func(as *sl.Thread, identity ...string) map[string]any {
+		t.Helper()
+		args := []sl.Value{sl.String(id), sl.String("feature"), sl.String("topic"), sl.String("merge"), sl.String("Name"), sl.String(""), sl.String("merge")}
+		for _, value := range identity {
+			args = append(args, sl.String(value))
+		}
+		value, err := read_call(t, as, api_git_merge_perform, args...)
+		if err != nil {
+			t.Fatalf("merge for %v raised %v, want it answered", identity, err)
+		}
+		return read_dict(t, value)
+	}
+	refused := func(answer map[string]any, why string) {
+		t.Helper()
+		if answer["success"] != false || answer["error"] != "errors.branch_protected" {
+			t.Errorf("THE POINT: %s answered %v, want errors.branch_protected", why, answer)
+		}
+		if tip := read_resolve(t, repo, "topic"); *tip != base {
+			t.Errorf("THE POINT: %s moved the branch", why)
+		}
+	}
+
+	refused(merge(thread, writers_bob), "the owner merging for another collaborator into the branch's creator's")
+	refused(merge(thread, ""), "the owner merging for no one into a collaborator's branch")
+	refused(merge(bob, writers_alice), "a collaborator naming the branch's creator")
+	if _, err := read_call(t, thread, api_git_merge_perform, sl.String(id), sl.String("feature"), sl.String("topic"),
+		sl.String("merge"), sl.String("Name"), sl.String(""), sl.String("merge"), sl.String("not an entity")); err == nil {
+		t.Error("merge.perform accepted an identity that is not an entity id")
+	}
+	if answer := merge(thread, writers_alice); answer["success"] != true {
+		t.Errorf("the owner merging for the branch's creator answered %v", answer)
+	}
+	read_branch(t, repo, "topic", base)
+	if answer := merge(thread); answer["success"] != true {
+		t.Errorf("the owner merging for itself answered %v", answer)
+	}
+
+	// The move judges again, under the owner's push lock that a branch's
+	// deletion and creation hold: a branch deleted and made again by another
+	// collaborator while the merge worked can hold the commit the merge read,
+	// which the compare-and-set alone would take as unchanged.
+	read_branch(t, repo, "topic", base)
+	if err := git_creators_record(repo.Storer, map[plumbing.ReferenceName]string{plumbing.NewBranchReferenceName("topic"): writers_bob}); err != nil {
+		t.Fatalf("record bob as topic's creator: %v", err)
+	}
+	if err := git_update_branch(repo, git_mover{owner: owner, identities: []string{writers_alice}}, "topic", base, work); !errors.Is(err, error_git_protected) {
+		t.Errorf("THE POINT: the move for the branch's former creator answered %v, want error_git_protected", err)
+	}
+	if tip := read_resolve(t, repo, "topic"); *tip != base {
+		t.Error("THE POINT: the move for the branch's former creator moved it")
+	}
+	if err := git_update_branch(repo, git_mover{owner: owner, identities: []string{writers_bob}}, "topic", base, work); err != nil {
+		t.Errorf("the move for the branch's creator answered %v", err)
+	}
+	if tip := read_resolve(t, repo, "topic"); *tip != work {
+		t.Error("the move for the branch's creator did not move it")
 	}
 }
 
@@ -798,6 +897,29 @@ func TestWritersHeadSettle(t *testing.T) {
 			t.Errorf("with %s writers a collaborator's first push left HEAD on %s, want %s", test.writers, head.Target(), test.want)
 		}
 	}
+
+	// #92: with "creator" writers a collaborator may create master, which is
+	// not HEAD's target. The owner's push of a tag then leaves HEAD unborn, and
+	// of develop settles it on develop, not on the collaborator's master.
+	if err := git_init(user, test_app, "preferred"); err != nil {
+		t.Fatalf("git_init: %v", err)
+	}
+	writers_mode(t, user, "preferred", git_writers_creator)
+	hash := push_object(t, user, "preferred", []byte("theirs"))
+	master := plumbing.NewBranchReferenceName("master")
+	push_report_by(t, user, alice, "preferred", push_pack(t), &packp.Command{Name: master, Old: plumbing.ZeroHash, New: hash})
+	if _, err := push_store(t, user, "preferred").Reference(master); err != nil {
+		t.Fatalf("CONTROL: the collaborator's master was not created: %v", err)
+	}
+	push_report(t, user, "preferred", push_pack(t), &packp.Command{Name: plumbing.NewTagReferenceName("v1"), Old: plumbing.ZeroHash, New: hash})
+	if head, err := push_store(t, user, "preferred").Reference(plumbing.HEAD); err != nil || head.Target() != plumbing.NewBranchReferenceName("main") {
+		t.Errorf("THE POINT: the owner's push of a tag settled HEAD on %v, want it left unborn on main", head)
+	}
+	develop := plumbing.NewBranchReferenceName("develop")
+	push_report(t, user, "preferred", push_pack(t), &packp.Command{Name: develop, Old: plumbing.ZeroHash, New: hash})
+	if head, err := push_store(t, user, "preferred").Reference(plumbing.HEAD); err != nil || head.Target() != develop {
+		t.Errorf("THE POINT: the owner's push of develop settled HEAD on %v, want develop and not the collaborator's master", head)
+	}
 }
 
 // TestBranchCreateNeverMovesABranch. Creating a branch under a name that
@@ -848,5 +970,118 @@ func TestBranchCreateNeverMovesABranch(t *testing.T) {
 	}
 	if err := create("other", "release"); err != nil {
 		t.Errorf("CONTROL: a branch could not be created from a branch: %v", err)
+	}
+}
+
+// writers_counted is a repository's storage counting the reads git_writable
+// makes of the config and of single references.
+type writers_counted struct {
+	storage.Storer
+	configs    int
+	references int
+}
+
+func (s *writers_counted) Config() (*config.Config, error) {
+	s.configs++
+	return s.Storer.Config()
+}
+
+func (s *writers_counted) Reference(name plumbing.ReferenceName) (*plumbing.Reference, error) {
+	s.references++
+	return s.Storer.Reference(name)
+}
+
+// TestWritersJudgeAPushOnce is #99: a collaborator's push read and parsed the
+// config, with a creator record for every reference collaborators made, and
+// looked up HEAD and the reference, once for each command, under the owner's
+// push lock: quadratic in a push of many references. They are read once for
+// the push, and each command is judged as before.
+func TestWritersJudgeAPushOnce(t *testing.T) {
+	user, _ := create_git_test_env(t)
+	if err := git_init(user, test_app, "judged"); err != nil {
+		t.Fatalf("git_init: %v", err)
+	}
+	writers_mode(t, user, "judged", git_writers_creator)
+	path := git_repo_path(user, test_app, "judged")
+	hash := push_object(t, user, "judged", []byte("judged"))
+	store := git_kept(path)
+	defer git_close(store)
+	creators := map[plumbing.ReferenceName]string{}
+	for i := 0; i < 2000; i++ {
+		creators[plumbing.NewTagReferenceName(fmt.Sprintf("t%04d", i))] = writers_alice
+	}
+	mine, theirs, unrecorded := plumbing.NewTagReferenceName("t0001"), plumbing.NewTagReferenceName("bobs"), plumbing.NewTagReferenceName("owners")
+	creators[theirs] = writers_bob
+	if err := git_creators_record(store, creators); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []plumbing.ReferenceName{mine, theirs, unrecorded} {
+		if err := store.SetReference(plumbing.NewHashReference(name, hash)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var commands []*packp.Command
+	for i := 0; i < 2000; i++ {
+		commands = append(commands, &packp.Command{Name: plumbing.NewTagReferenceName(fmt.Sprintf("new%04d", i)), Old: plumbing.ZeroHash, New: hash})
+	}
+	commands = append(commands,
+		&packp.Command{Name: mine, Old: hash, New: plumbing.ZeroHash},
+		&packp.Command{Name: theirs, Old: hash, New: plumbing.ZeroHash},
+		&packp.Command{Name: unrecorded, Old: hash, New: plumbing.ZeroHash},
+		&packp.Command{Name: plumbing.NewBranchReferenceName("main"), Old: plumbing.ZeroHash, New: hash})
+	counted := &writers_counted{Storer: store}
+	refused := git_unwritable_judged(counted, user, writers_alice, commands)
+	if counted.configs != 1 || counted.references > 1 {
+		t.Errorf("THE POINT: a push of %d commands read the config %d times and %d references, want once and HEAD alone", len(commands), counted.configs, counted.references)
+	}
+	want := map[plumbing.ReferenceName]string{theirs: "protected tag", unrecorded: "protected tag", plumbing.NewBranchReferenceName("main"): "protected branch"}
+	if fmt.Sprint(refused) != fmt.Sprint(want) {
+		t.Errorf("the push's commands were refused as %v, want %v", refused, want)
+	}
+	for _, command := range commands {
+		_, refusing := refused[command.Name]
+		if git_writable(store, user, writers_alice, command.Name) == refusing {
+			t.Errorf("CONTROL: %s judged in a push (refused %v) as git_writable does not", command.Name, refusing)
+		}
+	}
+}
+
+// TestPushNamesAtMostSoManyReferences is #99: nothing bounded how many
+// references a push names, each judged, applied and recorded under the
+// owner's push lock.
+func TestPushNamesAtMostSoManyReferences(t *testing.T) {
+	user, _ := create_git_test_env(t)
+	if err := git_init(user, test_app, "bounded"); err != nil {
+		t.Fatalf("git_init: %v", err)
+	}
+	saved := git_push_commands_maximum
+	git_push_commands_maximum = 3
+	t.Cleanup(func() { git_push_commands_maximum = saved })
+	hash := push_object(t, user, "bounded", []byte("bounded"))
+	command := func(name string) *packp.Command {
+		return &packp.Command{Name: plumbing.NewBranchReferenceName(name), Old: plumbing.ZeroHash, New: hash}
+	}
+	if got := push_send(t, user, "bounded", command("a"), command("b"), command("c")); got["refs/heads/a"] != "ok" {
+		t.Fatalf("CONTROL: a push of three references answered %v", got)
+	}
+
+	request := packp.NewReferenceUpdateRequest()
+	request.Capabilities.Set(capability.ReportStatus)
+	request.Commands = []*packp.Command{command("d"), command("e"), command("f"), command("g")}
+	request.Packfile = io.NopCloser(bytes.NewReader(push_pack(t)))
+	var body bytes.Buffer
+	if err := request.Encode(&body); err != nil {
+		t.Fatal(err)
+	}
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest("POST", "/", nil)
+	git_receive_pack(context, git_repo_path(user, test_app, "bounded"), io.NopCloser(&body), user, user, 1<<20)
+	if recorder.Code != http.StatusBadRequest {
+		t.Errorf("THE POINT: a push of four references over a bound of three answered %d: %s", recorder.Code, recorder.Body.String())
+	}
+	if _, err := push_store(t, user, "bounded").Reference(plumbing.NewBranchReferenceName("d")); err == nil {
+		t.Error("THE POINT: a push over the bound moved a reference")
 	}
 }

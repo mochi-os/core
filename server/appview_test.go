@@ -571,6 +571,29 @@ func TestAtprotoGenerator(t *testing.T) {
 	if there.Code != 400 || there.Body.String() != never.Body.String() {
 		t.Errorf("THE POINT: a feed's skeleton through another domain = %d %s, one never made = %s", there.Code, there.Body.String(), never.Body.String())
 	}
+	// The identities read for a host are those of its domains' accounts
+	// alone, and one describeFeedGenerator lists a bounded number of records.
+	for _, c := range []struct {
+		domain string
+		listed bool
+	}{{"example.com", true}, {"other.example", false}} {
+		found := false
+		for _, did := range atproto_identities_here([]any{c.domain}, "") {
+			found = found || did == f.did
+		}
+		if found != c.listed {
+			t.Errorf("THE POINT: the identities read for %s name the account: %v, want %v", c.domain, found, c.listed)
+		}
+	}
+	if _, err := api_account_object_create(thread, fn, sl.Tuple{sl.String("b1"), sl_encode(map[string]any{"$type": "app.bsky.feed.generator", "did": "did:web:example.com", "displayName": "More picks", "createdAt": "2026-10-15T00:00:00Z"})}, nil); err != nil {
+		t.Fatal(err)
+	}
+	saved_maximum := atproto_generators_maximum
+	atproto_generators_maximum = 1
+	t.Cleanup(func() { atproto_generators_maximum = saved_maximum })
+	if _, described := atproto_json(t, "/xrpc/app.bsky.feed.describeFeedGenerator"); len(described["feeds"].([]any)) != 1 {
+		t.Errorf("THE POINT: describeFeedGenerator past its bound = %v", described)
+	}
 }
 
 // TestAtprotoGeneratorsRenamed: a generator record made while every record

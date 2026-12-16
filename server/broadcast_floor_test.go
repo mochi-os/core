@@ -509,9 +509,9 @@ func TestBroadcastFloorOnlyAnswersAResync(t *testing.T) {
 	broadcast_resync_ask("u9", "appA", "peer1", "key1", "key1", 49, false)
 	broadcast_resync_lock.Lock()
 	tag := broadcast_stream_tag("u9", "appA", "peer1", "key1", "key1")
-	request := broadcast_resync_requests[tag]
+	request := broadcast_resync_requests.entries[tag]
 	request.asked = now() - broadcast_resync_expiry - 1
-	broadcast_resync_requests[tag] = request
+	broadcast_resync_requests.set(tag, request)
 	broadcast_resync_lock.Unlock()
 	floor(90)
 	if last := broadcast_received_get(db, "peer1", "key1", "key1"); last != 49 {

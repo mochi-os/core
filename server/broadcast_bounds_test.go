@@ -26,8 +26,8 @@ func broadcast_bounds_reset() {
 	broadcast_stall_lock.Unlock()
 
 	broadcast_resync_lock.Lock()
-	broadcast_resync_inflight = map[string]int64{}
-	broadcast_resync_requests = map[string]broadcast_resync_request{}
+	broadcast_resync_inflight = broadcast_resync_table_new[broadcast_resync_flag]()
+	broadcast_resync_requests = broadcast_resync_table_new[broadcast_resync_request]()
 	broadcast_resync_lock.Unlock()
 }
 
@@ -40,7 +40,7 @@ func broadcast_stall_size() int {
 func broadcast_resync_size() int {
 	broadcast_resync_lock.Lock()
 	defer broadcast_resync_lock.Unlock()
-	return len(broadcast_resync_inflight)
+	return len(broadcast_resync_inflight.entries)
 }
 
 // TestBroadcastStallMapIsBounded. The key is attacker-chosen, so the ceiling
@@ -185,15 +185,15 @@ func TestBroadcastResyncSweepDropsExpired(t *testing.T) {
 	expired := broadcast_stream_tag("u1", "feeds", "peer-x", "entity-x", "expired")
 	fresh := broadcast_stream_tag("u1", "feeds", "peer-x", "entity-x", "fresh")
 	broadcast_resync_lock.Lock()
-	broadcast_resync_inflight[expired] = time.Now().Unix() - timeout - 1
-	broadcast_resync_inflight[fresh] = time.Now().Unix()
+	broadcast_resync_inflight.set(expired, broadcast_resync_flag{peer: "peer-x", at: time.Now().Unix() - timeout - 1})
+	broadcast_resync_inflight.set(fresh, broadcast_resync_flag{peer: "peer-x", at: time.Now().Unix()})
 	broadcast_resync_lock.Unlock()
 
 	broadcast_resync_sweep()
 
 	broadcast_resync_lock.Lock()
-	_, kept_expired := broadcast_resync_inflight[expired]
-	_, kept_fresh := broadcast_resync_inflight[fresh]
+	_, kept_expired := broadcast_resync_inflight.entries[expired]
+	_, kept_fresh := broadcast_resync_inflight.entries[fresh]
 	broadcast_resync_lock.Unlock()
 
 	if kept_expired {
@@ -488,5 +488,113 @@ func TestBroadcastKeyIsBounded(t *testing.T) {
 	e.content["key"] = long[:broadcast_key_maximum]
 	if err := floor_answer(t, e, "appA", 1, true); err != nil || !broadcast_received_anchored(db, "peer-x", "sender", long[:broadcast_key_maximum]) {
 		t.Errorf("a floor with a key at the bound was refused: %v", err)
+	}
+}
+
+// TestBroadcastResyncShareIsPerPeer is #71: both resync maps were capped for
+// the whole server alone, so one peer inventing a key per event held them full
+// and no other stream's gap was asked about until the hourly sweep. A peer
+// holds at most its share; at the ceiling the expired go first, then the
+// oldest of the peer holding the most, never the few another peer holds.
+func TestBroadcastResyncShareIsPerPeer(t *testing.T) {
+	broadcast_bounds_reset()
+	defer broadcast_bounds_reset()
+
+	for i := 0; i < broadcast_resync_share+50; i++ {
+		key := fmt.Sprintf("invented-%d", i)
+		broadcast_resync_throttle("u1", "feeds", "peer-x", "entity-x", key)
+		broadcast_resync_ask("u1", "feeds", "peer-x", "entity-x", key, 1, true)
+	}
+	broadcast_resync_lock.Lock()
+	held, asked := broadcast_resync_inflight.held["peer-x"], broadcast_resync_requests.held["peer-x"]
+	broadcast_resync_lock.Unlock()
+	if held != broadcast_resync_share || asked != broadcast_resync_share {
+		t.Errorf("one peer holds %d in flight and %d asked, want its share of %d in each", held, asked, broadcast_resync_share)
+	}
+	if !broadcast_resync_throttle("u1", "feeds", "peer-honest", "feed", "feed") || !broadcast_resync_ask("u1", "feeds", "peer-honest", "feed", "feed", 1, false) {
+		t.Fatal("THE POINT: one peer's invented streams kept another peer's gap from being asked")
+	}
+
+	// Peers minted to fill the ceiling between them displace one another.
+	for peer := 1; len(broadcast_resync_requests.entries) < broadcast_resync_maximum; peer++ {
+		for i := 0; i < broadcast_resync_share && len(broadcast_resync_requests.entries) < broadcast_resync_maximum; i++ {
+			broadcast_resync_ask("u1", "feeds", fmt.Sprintf("minted-%d", peer), "entity-x", fmt.Sprintf("invented-%d", i), 1, true)
+		}
+	}
+	if !broadcast_resync_ask("u1", "feeds", "peer-newcomer", "feed", "feed", 1, false) {
+		t.Error("THE POINT: a full map refused a new peer's request")
+	}
+	broadcast_resync_lock.Lock()
+	_, kept := broadcast_resync_requests.entries[broadcast_stream_tag("u1", "feeds", "peer-honest", "feed", "feed")]
+	size := len(broadcast_resync_requests.entries)
+	broadcast_resync_lock.Unlock()
+	if !kept {
+		t.Error("THE POINT: a newcomer displaced the one request a peer with a real gap held")
+	}
+	if size > broadcast_resync_maximum {
+		t.Errorf("the requests map holds %d, over its ceiling of %d", size, broadcast_resync_maximum)
+	}
+
+	// At the ceiling the expired go before anything is displaced.
+	broadcast_resync_lock.Lock()
+	for tag, request := range broadcast_resync_requests.entries {
+		if request.peer != "peer-honest" {
+			request.asked = now() - broadcast_resync_expiry - 1
+			broadcast_resync_requests.set(tag, request)
+		}
+	}
+	broadcast_resync_lock.Unlock()
+	broadcast_resync_ask("u1", "feeds", "peer-later", "feed", "feed", 1, false)
+	broadcast_resync_lock.Lock()
+	size = len(broadcast_resync_requests.entries)
+	broadcast_resync_lock.Unlock()
+	if size != 2 {
+		t.Errorf("a full map of expired requests holds %d after a new one, want the 2 live", size)
+	}
+}
+
+// TestBroadcastRefusedFreshStreamAsksNothing is #71's last part: a gapped
+// event of a stream with no position asked where the stream starts even when
+// the buffer refused it, so a sender inventing streams past its buffer share
+// still filled the resync maps. One with nothing held asks nothing.
+func TestBroadcastRefusedFreshStreamAsksNothing(t *testing.T) {
+	user, _ := broadcast_entity_receiver(t, "refusedfeeds")
+	db := db_app_system(user, app_by_id("refusedfeeds"))
+	defer db.close()
+	for i := 0; i < broadcast_pending_streams_maximum; i++ {
+		broadcast_pending_insert(db, "origin", fmt.Sprintf("held-%d", i), 5, fmt.Sprintf("held-%d", i), "receiver", "refusedfeeds", "message", "", "", "", []byte{1})
+	}
+	inflight := func(key string) bool {
+		tag := broadcast_stream_tag(user.UID, "refusedfeeds", "origin", key, key)
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			broadcast_resync_lock.Lock()
+			_, found := broadcast_resync_inflight.entries[tag]
+			broadcast_resync_lock.Unlock()
+			if found {
+				return true
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		return false
+	}
+
+	e := &Event{id: event_id(), from: "fresh", to: "receiver", user: user, service: "refusedfeeds", event: "message", peer: "origin",
+		content: map[string]any{broadcast_content_key: "fresh", broadcast_content_sequence: int64(8)}}
+	if err := e.route(); err == nil {
+		t.Fatal("CONTROL: the buffer took a stream past the peer's share")
+	}
+	if inflight("fresh") {
+		t.Error("THE POINT: a fresh stream the buffer refused asked a resync")
+	}
+
+	db.exec("delete from pending where key=?", "held-0")
+	e = &Event{id: event_id(), from: "fresh", to: "receiver", user: user, service: "refusedfeeds", event: "message", peer: "origin",
+		content: map[string]any{broadcast_content_key: "fresh", broadcast_content_sequence: int64(8)}}
+	if err := e.route(); err != nil {
+		t.Fatalf("route: %v", err)
+	}
+	if !inflight("fresh") {
+		t.Error("a fresh stream whose event was held asked no resync")
 	}
 }

@@ -372,23 +372,37 @@ func clients_authenticate(c *gin.Context) *clients_session {
 		c.JSON(http.StatusUnauthorized, map[string]any{"errcode": "M_UNKNOWN_TOKEN", "error": "Unknown or expired access token", "soft_logout": soft}) // i18n-ok: Matrix error codes and their text are protocol, read by clients
 		return nil
 	}
+	busy := func() *clients_session {
+		clients_busy(c)
+		return nil
+	}
 	// A token of an account on another domain is refused as one never given
 	// (signin_arrived).
-	t := token_lookup(raw)
-	if t == nil {
-		// One that expired is still in the store: the client refreshes it,
-		// once its user is no longer suspended.
-		var expired Token
-		if db_open("db/users.db").scan(&expired, "select hash, user, account, kind from tokens where hash=?", token_hash(raw)) && expired.Kind == token_signin && signin_token_arrived(c, expired.User, expired.Account) {
-			if user_suspended(expired.User) {
-				clients_locked(c)
-				return nil
-			}
-			return refuse(true)
-		}
+	t, err := signin_token_find(clients_token_query, token_hash(raw))
+	if err != nil {
+		return busy()
+	}
+	if t == nil || t.Kind != token_signin {
 		return refuse(false)
 	}
-	if t.Kind != token_signin || t.Network != "matrix" || t.Device == "" || !signin_token_arrived(c, t.User, t.Account) {
+	arrived, err := signin_token_arrived_read(c, t.User, t.Account)
+	if err != nil {
+		return busy()
+	}
+	if !arrived {
+		return refuse(false)
+	}
+	if t.Expires > 0 && now() > t.Expires {
+		// One that expired is still in the store: the client refreshes it,
+		// once its user is no longer suspended.
+		if user_suspended(t.User) {
+			clients_locked(c)
+			return nil
+		}
+		return refuse(true)
+	}
+	json.Unmarshal([]byte(t.ScopesDB), &t.Scopes)
+	if t.Network != "matrix" || t.Device == "" {
 		return refuse(false)
 	}
 	if !clients_scoped(t) {
@@ -402,9 +416,7 @@ func clients_authenticate(c *gin.Context) *clients_session {
 	user, err := signin_user(t.User)
 	clients_deciding()
 	if err != nil {
-		c.Header("Retry-After", strconv.Itoa(signin_busy))
-		clients_error(c, http.StatusServiceUnavailable, "M_UNKNOWN", "The account could not be read now")
-		return nil
+		return busy()
 	}
 	if user == nil {
 		return refuse(false)
@@ -422,7 +434,14 @@ func clients_authenticate(c *gin.Context) *clients_session {
 		clients_error(c, http.StatusServiceUnavailable, "M_UNKNOWN", "The account is being restored")
 		return nil
 	}
-	h := matrix_hosted_of(user, account_hosted_get(user, t.Account))
+	account, err := account_hosted_read(user, t.Account)
+	if err != nil {
+		return busy()
+	}
+	h, err := matrix_hosted_read(user, account)
+	if err != nil {
+		return busy()
+	}
 	if h == nil {
 		return refuse(false)
 	}
@@ -469,29 +488,58 @@ var clients_deciding = func() {}
 // be past its life: a suspended user's is kept for the client to renew once
 // the suspension is lifted (clients_locked), so it is still the device's. A
 // user whose files a restore is replacing is not answered, as
-// clients_authenticate asks them to come back.
-func clients_held(c *gin.Context) *clients_session {
+// clients_authenticate asks them to come back. A read that fails answers its
+// error, on which the request is asked to come back (clients_busy), not
+// answered as one clients_authenticate refuses.
+func clients_held(c *gin.Context) (*clients_session, error) {
 	raw := clients_credential(c)
 	if raw == "" {
-		return nil
+		return nil, nil
 	}
-	var t Token
-	if !db_open("db/users.db").scan(&t, "select hash, user, name, scopes, created, expires, kind, client, account, network, device from tokens where hash=?", token_hash(raw)) || t.Kind != token_signin || t.Network != "matrix" || t.Device == "" || !signin_token_arrived(c, t.User, t.Account) {
-		return nil
+	t, err := signin_token_find(clients_token_query, token_hash(raw))
+	if err != nil || t == nil || t.Kind != token_signin || t.Network != "matrix" || t.Device == "" {
+		return nil, err
+	}
+	arrived, err := signin_token_arrived_read(c, t.User, t.Account)
+	if err != nil || !arrived {
+		return nil, err
 	}
 	json.Unmarshal([]byte(t.ScopesDB), &t.Scopes)
-	if !clients_scoped(&t) {
-		return nil
+	if !clients_scoped(t) {
+		return nil, nil
 	}
-	user := user_held(t.User)
-	if user == nil || !user.Suspended || user_pending(user) {
-		return nil
+	user, err := signin_user(t.User)
+	if err != nil || user == nil || !user.Suspended || user_pending(user) {
+		return nil, err
 	}
-	h := matrix_hosted_of(user, account_hosted_get(user, t.Account))
-	if h == nil {
-		return nil
+	// signin_user reads no more of a suspended user; their device's account
+	// is read through their identity.
+	identity, err := user.identity_read()
+	if err != nil || identity == nil {
+		return nil, err
 	}
-	return &clients_session{token: &t, user: user, h: h, device: t.Device}
+	user.Identity, user.Preferences = identity, user_preferences_load(user)
+	account, err := account_hosted_read(user, t.Account)
+	if err != nil {
+		return nil, err
+	}
+	h, err := matrix_hosted_read(user, account)
+	if err != nil || h == nil {
+		return nil, err
+	}
+	return &clients_session{token: t, user: user, h: h, device: t.Device}, nil
+}
+
+// clients_token_query reads the sign-in a request's token names.
+const clients_token_query = "select hash, user, app, name, scopes, action, entity, created, expires, kind, client, account, network, jkt, refresh, device, scram, password from tokens where hash=?"
+
+// clients_busy asks a client to come back, its session kept, after a read
+// that failed - of the token, where its account is reached, the user or the
+// account: an unknown token would tell it its session is gone, and it would
+// discard its keys with it.
+func clients_busy(c *gin.Context) {
+	c.Header("Retry-After", strconv.Itoa(signin_busy))
+	clients_error(c, http.StatusServiceUnavailable, "M_UNKNOWN", "The account could not be read now")
 }
 
 // clients_logout signs the session's device out, or every device signed in
@@ -731,7 +779,12 @@ func clients_dispatch(c *gin.Context, domain spec.ServerName, parts []string) {
 	// A suspended user may still sign their devices out, which
 	// clients_authenticate refuses them (clients_held).
 	if route == "POST logout" || route == "POST logout/all" {
-		if s := clients_held(c); s != nil {
+		s, err := clients_held(c)
+		if err != nil {
+			clients_busy(c)
+			return
+		}
+		if s != nil {
 			clients_logout(c, s, route == "POST logout/all")
 			return
 		}

@@ -11,7 +11,10 @@
 
 package main
 
-import "os"
+import (
+	"os"
+	"path/filepath"
+)
 
 // directories_guard does nothing off Windows.
 func directories_guard() {}
@@ -52,6 +55,27 @@ func ini_same(path, installer string) bool {
 	second, err := os.Stat(installer)
 	return err == nil && os.SameFile(first, second)
 }
+
+// ini_strays removes from path's directory each regular file at a name
+// ini_create writes its copy under (ini_temporary), which an interrupted
+// start left; anything else at such a name is passed over, as it stops
+// nothing.
+func ini_strays(path string) {
+	folder := filepath.Dir(path)
+	entries, err := os.ReadDir(folder)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if ini_temporary(path, entry.Name()) && entry.Type().IsRegular() {
+			os.Remove(filepath.Join(folder, entry.Name()))
+		}
+	}
+}
+
+// ini_pending refuses nothing off Windows, where nothing is moved out beside
+// the configuration.
+func ini_pending(_ string) error { return nil }
 
 // ini_place puts temporary, a file ini_create wrote, at path without replacing
 // a file there, which is fs.ErrExist: a link, which never replaces, then the

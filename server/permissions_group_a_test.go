@@ -104,8 +104,8 @@ func TestEntityReadIsStandard(t *testing.T) {
 }
 
 // TestAccessCheckNeedsAPermission. The other seven mochi.access.* builtins
-// touch only the app's own table; check resolves the subject's role out of
-// core's users.db, which accounts/read otherwise gates.
+// touch only the app's own table; check, check.any and decide resolve the
+// subject's role out of core's users.db, which accounts/read otherwise gates.
 func TestAccessCheckNeedsAPermission(t *testing.T) {
 	create_test_routing_env(t)
 
@@ -120,6 +120,11 @@ func TestAccessCheckNeedsAPermission(t *testing.T) {
 	if !errors.As(err, &denied) || denied.Permission != "access/read" {
 		t.Fatalf("api_access_check returned %v, want an access/read PermissionError", err)
 	}
+	_, err = api_access_decide(thread, sl.NewBuiltin("mochi.access.decide", nil),
+		sl.Tuple{sl.String("someone"), sl.String("probe"), sl.String("*")}, nil)
+	if !errors.As(err, &denied) || denied.Permission != "access/read" {
+		t.Fatalf("api_access_decide returned %v, want an access/read PermissionError", err)
+	}
 
 	source, err := os.ReadFile("access.go")
 	if err != nil {
@@ -131,8 +136,8 @@ func TestAccessCheckNeedsAPermission(t *testing.T) {
 	text := string(source)
 	calls := strings.Count(text, "require_permission(t, fn,") +
 		strings.Count(text, "require_permission_acting(t, fn,")
-	if calls != 2 {
-		t.Errorf("access.go has %d permission checks, want exactly 2 - check and check.any, the two read APIs. The others write or read only the app's own table and are meant to stay ungated", calls)
+	if calls != 3 {
+		t.Errorf("access.go has %d permission checks, want exactly 3 - check, check.any and decide, the read APIs that resolve a subject's role. The others write or read only the app's own table and are meant to stay ungated", calls)
 	}
 }
 

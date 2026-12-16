@@ -731,7 +731,9 @@ func xmpp_room_in(a *xmpp_account, s *xmpp_stanza, from jid.JID) {
 		if sender, known := omemo_sender(a.id, room, from.Resourcepart()); known {
 			omemo_read(a.user, a.id, &m, sender, "", "")
 		}
-		events := xmpp_events(&m, m.Delay, from, conversation, conversation, from.Resourcepart(), "", false)
+		// Taken now by the account's own server, which stamped nothing: a
+		// time it carries is its sender's word.
+		events := xmpp_events(&m, nil, from, conversation, conversation, from.Resourcepart(), "", false)
 		xmpp_payload_add(events, s)
 		xmpp_tell(a, events)
 		return

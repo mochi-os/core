@@ -14,6 +14,7 @@ package main
 import (
 	"cmp"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -82,8 +83,8 @@ const (
 	peer_maximum_addresses = 20
 	peer_expiry            = 14 * 86400 // addresses unseen this long prune
 	// peer_unproven_maximum bounds the strangers the registry holds: peers
-	// another host introduced that this host has neither reached by dialling nor
-	// completed a hello with. An announcement is self-signed and a keypair is
+	// another host introduced, or that introduced themselves, that this host has
+	// not reached by dialling. An announcement is self-signed and a keypair is
 	// free, so without a ceiling a flood of minted ids grows `peers` and peers.db
 	// at the inbound pubsub rate. At the ceiling a newcomer is still taken, and a
 	// stranger gives way (peer_strangers_displace).
@@ -133,11 +134,11 @@ func peer_held(id string) bool {
 }
 
 // peer_stranger is a held peer nothing has proven: no address of it this host
-// dialled has connected, and it has not completed a hello with this host either
-// way round. source is the host that introduced it - the relaying neighbour of
-// an announcement or record, the peer itself for one that came of its own
-// accord, "" for one restored from peers.db - and seen is when the registry
-// last took an address for it.
+// dialled has connected, and this host's configuration does not name it.
+// source is what introduced it (peer_network): the network of the connection
+// an announcement or record came over, or of the peer's own for one that came
+// of its own accord, "" for one restored from peers.db - and seen is when the
+// registry last took an address for it.
 type peer_stranger struct {
 	source string
 	seen   int64
@@ -176,29 +177,110 @@ func peer_stranger_remove(id string) {
 	}
 }
 
+// peer_source_self is the source of a peer that introduced itself over no
+// connection this host can read a network from: all such share one.
+const peer_source_self = "self"
+
+// peer_network_address is the source introductions arriving over a connection
+// from address are charged to: the IPv4 /24 or IPv6 /56 its IP lies in, so the
+// identities one host mints share one source and displace each other
+// (peer_strangers_displace). A circuit address names the relay's IP, so the
+// peers reaching this host through one relay share a source of their own,
+// apart from the relay's direct neighbours; one with no IP is charged to the
+// relay's id. "" for an address with neither.
+func peer_network_address(address multiaddr.Multiaddr) string {
+	relay, circuit := "", false
+	for i := range address {
+		component := &address[i]
+		switch component.Protocol().Code {
+		case multiaddr.P_P2P:
+			if !circuit {
+				relay = component.Value()
+			}
+		case multiaddr.P_CIRCUIT:
+			circuit = true
+		}
+	}
+	network := ""
+	for _, protocol := range []int{multiaddr.P_IP4, multiaddr.P_IP6} {
+		value, err := address.ValueForProtocol(protocol)
+		if err != nil {
+			continue
+		}
+		parsed, err := netip.ParseAddr(value)
+		if err != nil {
+			break
+		}
+		parsed = parsed.Unmap().WithZone("")
+		bits := 56
+		if parsed.Is4() {
+			bits = 24
+		}
+		if prefix, err := parsed.Prefix(bits); err == nil {
+			network = prefix.String()
+		}
+		break
+	}
+	switch {
+	case circuit && network != "":
+		return "relay " + network
+	case circuit && relay != "":
+		return "relay " + relay
+	case network != "":
+		return "network " + network
+	}
+	return ""
+}
+
+// peer_network is the source introductions arriving from a connected peer are
+// charged to: the network of its connection (peer_network_address), "" when
+// this host holds no connection to it it can read one from.
+func peer_network(id string) string {
+	pid, err := p2p_peer.Decode(id)
+	if err != nil || net_me == nil {
+		return ""
+	}
+	for _, c := range net_me.Network().ConnsToPeer(pid) {
+		if source := peer_network_address(c.RemoteMultiaddr()); source != "" {
+			return source
+		}
+	}
+	return ""
+}
+
+// peer_network_self is the source of a peer that introduced itself at address:
+// the network the address lies in, else that of its connection, else
+// peer_source_self.
+func peer_network_self(id string, address multiaddr.Multiaddr) string {
+	if address != nil {
+		if source := peer_network_address(address); source != "" {
+			return source
+		}
+	}
+	if source := peer_network(id); source != "" {
+		return source
+	}
+	return peer_source_self
+}
+
+// peer_registry_remove takes id out of the registry with its stranger record,
+// so every key of peer_strangers stays a key of peers. Caller holds peers_lock.
+func peer_registry_remove(id string) {
+	delete(peers, id)
+	peer_stranger_remove(id)
+}
+
 // peer_strangers_displace makes room for a newcomer source introduces once the
 // strangers reach peer_unproven_maximum: the least recently seen stranger of
 // the source that introduced the most gives way, the newcomer's own source when
-// it is tied for the most. A neighbour relaying minted ids therefore displaces
-// only its own once it holds more than any other, never the peers other
-// neighbours introduced. A stranger greeted since it was taken (relay_probe
-// greets without the registry hearing) is proven on the way instead, and none
-// connected or being dialled is displaced; with none to displace the newcomer
-// is taken over the ceiling, which the host's connection limits then bound.
-// Removes the one displaced from the registry and answers it with when it was
-// last seen, "" for none. Caller holds peers_lock.
+// it is tied for the most. Sources are networks (peer_network), so a host
+// minting ids, whether announcing each itself or relaying them, displaces only
+// its own once it holds more than any other, never the peers other networks
+// introduced. None connected or being dialled is displaced; with none to
+// displace the newcomer is taken over the ceiling, which the host's connection
+// limits then bound. Removes the one displaced from the registry and answers it
+// with when it was last seen, "" for none. Caller holds peers_lock.
 func peer_strangers_displace(source string) (string, int64) {
-	if len(peer_strangers) < peer_unproven_maximum {
-		return "", 0
-	}
-	peer_greetings_lock.Lock()
-	cutoff := now() - peer_expiry
-	for id := range peer_strangers {
-		if seen, found := peer_greetings[id]; found && seen >= cutoff {
-			peer_stranger_remove(id)
-		}
-	}
-	peer_greetings_lock.Unlock()
 	if len(peer_strangers) < peer_unproven_maximum {
 		return "", 0
 	}
@@ -217,8 +299,7 @@ func peer_strangers_displace(source string) (string, int64) {
 		return "", 0
 	}
 	seen := peer_strangers[victim].seen
-	peer_stranger_remove(victim)
-	delete(peers, victim)
+	peer_registry_remove(victim)
 	return victim, seen
 }
 
@@ -241,22 +322,16 @@ func peer_strangers_oldest(source string, every bool) string {
 	return victim
 }
 
-// peer_proven takes id out of the strangers: it completed a hello, or an
-// address of it this host dialled connected.
-func peer_proven(id string) {
-	peers_lock.Lock()
-	peer_stranger_remove(id)
-	peers_lock.Unlock()
-}
-
 // peer_hello records that a peer completed a /mochi/2 hello with this host,
-// either way round: the evidence the relay admits on (peer_greet), and what
-// proves the peer to the registry, out of the strangers a newcomer displaces.
-// A peer the registry does not yet hold is taken as proven when it is
-// registered (peer_discovered_work).
+// either way round: the evidence the relay admits on (peer_greet). It does not
+// prove the peer to the registry: a hello costs a minted identity one
+// connection, so only an address this host dialled connecting
+// (peer_refresh_connected_address) or this host's own configuration
+// (peer_add_known) takes a peer out of the strangers. A peer this host needs is
+// dialled, and so proven; one that only ever dials in is answered over its own
+// connection and needs no registry entry.
 func peer_hello(id string) {
 	peer_greet(id)
-	peer_proven(id)
 }
 
 // peer_forget drops what was kept of a stranger the registry let go, last seen
@@ -681,15 +756,21 @@ func peers_add_from_db(dial int) {
 		// newest of its addresses survive the cap's eviction.
 		seen[row.ID] = row.Updated
 	}
-	// A peer no dial of this host's ever reached is a stranger again: the hello
-	// that proved one is not kept across a restart. One already held keeps what
-	// it was.
+	// A peer no dial of this host's ever reached is a stranger. One already
+	// held keeps what it was.
 	for id, at := range seen {
 		if !held[id] && !peer_reached(peers[id]) {
 			peer_stranger_add(id, "", at)
 		}
 	}
+	// The ceiling holds across a restart: past it, the least recently seen of
+	// the restored strangers are let go, as newcomers would have displaced them.
+	dropped := peers_restored_shed()
 	peers_lock.Unlock()
+	for _, id := range dropped {
+		peer_forget(id, seen[id])
+		delete(seen, id)
+	}
 
 	// Most recently seen first: the peers this host was talking to last.
 	ids := make([]string, 0, len(seen))
@@ -709,6 +790,36 @@ func peers_add_from_db(dial int) {
 		}
 		go peer_connect_retry(id)
 	}
+}
+
+// peers_restored_shed takes the strangers restored from peers.db (source "")
+// out of the registry, least recently seen first, until the strangers are back
+// at peer_unproven_maximum or none restored is left, and answers those taken.
+// Caller holds peers_lock.
+func peers_restored_shed() []string {
+	over := len(peer_strangers) - peer_unproven_maximum
+	if over <= 0 {
+		return nil
+	}
+	restored := []string{}
+	for id, s := range peer_strangers {
+		if s.source == "" {
+			restored = append(restored, id)
+		}
+	}
+	slices.SortFunc(restored, func(a, b string) int {
+		if order := cmp.Compare(peer_strangers[a].seen, peer_strangers[b].seen); order != 0 {
+			return order
+		}
+		return strings.Compare(a, b)
+	})
+	if len(restored) > over {
+		restored = restored[:over]
+	}
+	for _, id := range restored {
+		peer_registry_remove(id)
+	}
+	return restored
 }
 
 // Add already known peer to memory, merging any new addresses with the
@@ -794,10 +905,11 @@ func peer_address_valid(id, address string) bool {
 }
 
 // peer_discovered registers a connected peer at the addresses libp2p holds for
-// it, under the admission rule, as introduced by itself. The queue is woken
-// only when that added the peer or an address: this runs for the relaying
-// neighbour of every pubsub message, almost always one already known at those
-// addresses, and each wake is a queue pass and a claim from every open Sender.
+// it, under the admission rule, as introduced by itself: charged to the network
+// of its connection (peer_network_self). The queue is woken only when that
+// added the peer or an address: this runs for the relaying neighbour of every
+// pubsub message, almost always one already known at those addresses, and each
+// wake is a queue pass and a claim from every open Sender.
 func peer_discovered(id string) {
 	p, err := p2p_peer.Decode(id)
 	if err != nil || net_me == nil {
@@ -805,8 +917,12 @@ func peer_discovered(id string) {
 	}
 
 	changed := false
+	source := ""
 	for _, a := range net_me.Peerstore().Addrs(p) {
-		if peer_discovered_work(id, a.String()+"/p2p/"+id, id) {
+		if source == "" {
+			source = peer_network_self(id, nil)
+		}
+		if peer_discovered_work(id, a.String()+"/p2p/"+id, source) {
 			changed = true
 		}
 	}
@@ -840,9 +956,12 @@ func peer_returnable(address multiaddr.Multiaddr) bool {
 }
 
 // peer_discovered_address registers a peer at one address it gave of itself -
-// an mDNS answer, the far end of a stream it opened - under the admission rule.
+// an mDNS answer, the far end of a stream it opened - under the admission rule,
+// charged to the network the address lies in (peer_network_self), not to the
+// peer itself: one host's minted identities then share one source.
 func peer_discovered_address(id string, address string) {
-	peer_introduced(id, address, id)
+	parsed, _ := multiaddr.NewMultiaddr(address)
+	peer_introduced(id, address, peer_network_self(id, parsed))
 }
 
 // peer_introduced registers a peer at one address source gave for it under the
@@ -858,10 +977,11 @@ func peer_introduced(id, address, source string) {
 // added the peer or the address. This is the admission rule for every path by
 // which another host can introduce a peer id: an announcement, a relayed
 // record, a pubsub neighbour, an mDNS answer, an inbound stream. A peer already
-// held is updated. A peer new to the registry is taken as proven when it has
-// completed a hello with this host, and otherwise as a stranger source
+// held is updated. A peer new to the registry is taken as a stranger source
 // introduced, displacing another at the ceiling (peer_strangers_displace) under
-// the lock the insert takes, so concurrent discoveries cannot overshoot it. The
+// the lock the insert takes, so concurrent discoveries cannot overshoot it:
+// a hello it completed proves nothing (peer_hello), since one costs a minted
+// identity a connection. The
 // row is written when the address is new to this host or its last write is
 // peer_save_interval old: the throttle is per address, so every address of a
 // peer discovered with several reaches peers.db and keeps its row clear of the
@@ -874,10 +994,8 @@ func peer_discovered_work(id, address, source string) bool {
 	displaced, seen := "", int64(0)
 	if !found {
 		p = Peer{ID: id}
-		if !peer_greeted(id) {
-			displaced, seen = peer_strangers_displace(source)
-			peer_stranger_add(id, source, t)
-		}
+		displaced, seen = peer_strangers_displace(source)
+		peer_stranger_add(id, source, t)
 	} else if s, stranger := peer_strangers[id]; stranger {
 		s.seen = t
 		peer_strangers[id] = s
@@ -1048,8 +1166,7 @@ func peers_prune() {
 
 		// Remove peer from memory if no addresses remain and not connected
 		if len(p.addresses) == 0 && p.state != peer_state_connected {
-			delete(peers, id)
-			peer_stranger_remove(id)
+			peer_registry_remove(id)
 		} else {
 			peers[id] = p
 		}

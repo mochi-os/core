@@ -977,7 +977,9 @@ func api_file_exists(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	return sl.True, nil
 }
 
-// mochi.file.list(subdirectory) -> list: List files in a subdirectory
+// mochi.file.list(subdirectory) -> list: List files in a subdirectory. The
+// app's file root ("" or ".") lists as empty before anything is stored in it,
+// as mochi.file.exists answers False there, so a sweep needs no guard.
 func api_file_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if len(args) != 1 {
 		return sl_error(fn, "syntax: <subdirectory: string>")
@@ -1005,6 +1007,9 @@ func api_file_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tupl
 	base := api_file_base(user, app)
 	root, err := os.OpenRoot(base)
 	if err != nil {
+		if dir == "." && errors.Is(err, fs.ErrNotExist) {
+			return sl.NewList(nil), nil
+		}
 		return sl_error(fn, "does not exist")
 	}
 	defer root.Close()
@@ -1305,8 +1310,11 @@ func cache_cleanup() {
 	cutoff := time.Now().Add(-cache_age_maximum)
 	marker := filepath.Join(cache_dir, directories_marker)
 	apps := filepath.Join(cache_dir, "apps") + string(os.PathSeparator)
+	// A partial a transfer is appending to is left alone, as the eviction
+	// walk leaves it, judged as the walk reaches it, since an append may have
+	// begun since the walk started.
 	filepath.Walk(cache_dir, func(path string, information os.FileInfo, err error) error {
-		if err != nil || information.IsDir() || path == marker {
+		if err != nil || information.IsDir() || path == marker || cache_held(path) {
 			return nil
 		}
 		// An app's entry ages from its last use, which cache_used records in

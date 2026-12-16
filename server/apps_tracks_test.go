@@ -14,6 +14,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -339,15 +340,28 @@ func tracks_refresh(user *User, id string) (sl.Value, error) {
 	return api_app_version_refresh(thread, fn, sl.Tuple{sl.String(id)}, nil)
 }
 
+// tracks_refreshed calls mochi.app.version.refresh as an administrator and
+// answers what it said: answered, installed and failed, as text.
+func tracks_refreshed(t *testing.T, id string) (bool, string, string) {
+	t.Helper()
+	value, err := tracks_refresh(&User{UID: "u1", Username: "user1@example.com", Role: "administrator"}, id)
+	if err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	answer := read_dict(t, value)
+	answered, _ := answer["answered"].(bool)
+	return answered, fmt.Sprint(answer["installed"]), fmt.Sprint(answer["failed"])
+}
+
 // mochi.app.version.refresh brings an app up to date with its publisher and
-// says whether the publisher answered; it is gated as a download is.
+// says whether the publisher answered and what it installed; it is gated as a
+// download is.
 func TestTracksRefresh(t *testing.T) {
 	p, id := tracks_setup(t)
 	administrator := &User{UID: "u1", Username: "user1@example.com", Role: "administrator"}
 
-	answer, err := tracks_refresh(administrator, id)
-	if err != nil || answer != sl.True {
-		t.Fatalf("THE POINT: the refresh answered %v %v, want True", answer, err)
+	if answered, installed, failed := tracks_refreshed(t, id); !answered || installed != "[2.4 2.6]" || failed != "[]" {
+		t.Fatalf("THE POINT: the refresh answered %v, installed %s, failed %s; want the publisher's two versions installed", answered, installed, failed)
 	}
 	if !app_has_version(id, "2.4") || !app_has_version(id, "2.6") || app_by_id(id).tracks()["development"] != "2.6" {
 		t.Error("THE POINT: the refresh did not install and record the publisher's tracks")
@@ -356,8 +370,8 @@ func TestTracksRefresh(t *testing.T) {
 	p.lock.Lock()
 	p.refused[""] = true
 	p.lock.Unlock()
-	if answer, err := tracks_refresh(administrator, id); err != nil || answer != sl.False {
-		t.Errorf("with the publisher unreachable the refresh answered %v %v, want False", answer, err)
+	if answered, installed, failed := tracks_refreshed(t, id); answered || installed != "[]" || failed != "[]" {
+		t.Errorf("with the publisher unreachable the refresh answered %v, installed %s, failed %s; want no answer", answered, installed, failed)
 	}
 
 	db_open("db/settings.db").exec("create table if not exists settings (name text primary key, value text not null)")
@@ -367,5 +381,52 @@ func TestTracksRefresh(t *testing.T) {
 	}
 	if _, err := tracks_refresh(administrator, "not an id"); err == nil {
 		t.Error("an id that is not an entity was accepted")
+	}
+}
+
+// A refresh whose download failed answered True, as the publisher had answered,
+// so the apps page reported the app upgraded while it ran the version before;
+// and the check recorded the track naming the version it did not hold. The
+// refresh says which versions failed, and a track is recorded only once its
+// version is held: until then it keeps the version it named, and the default
+// stays as it was.
+func TestTracksRefreshSaysWhatFailed(t *testing.T) {
+	p, id := tracks_setup(t)
+	if !app_check_install(id) {
+		t.Fatal("CONTROL: the first check had no answer")
+	}
+
+	// Each track moves on; the publisher holds development's release alone.
+	p.lock.Lock()
+	p.tracks = map[string]string{"production": "2.7", "development": "2.8", "beta": "2.9"}
+	p.lock.Unlock()
+	p.release(t, "2.8")
+
+	answered, installed, failed := tracks_refreshed(t, id)
+	if !answered || installed != "[2.8]" || failed != "[2.7 2.9]" {
+		t.Errorf("THE POINT: the refresh answered %v, installed %s, failed %s; want 2.8 installed and 2.7 and 2.9 failed", answered, installed, failed)
+	}
+	a := app_by_id(id)
+	if got := a.tracks(); len(got) != 2 || got["production"] != "2.4" || got["development"] != "2.8" {
+		t.Errorf("THE POINT: the tracks recorded are %v, want production kept at 2.4 and development at 2.8, beta not recorded", got)
+	}
+	if track, version := a.published_record(); track != "production" || version != "2.4" {
+		t.Errorf("THE POINT: the default recorded is %q %q, want production 2.4 kept while 2.7 is not held", track, version)
+	}
+	if got := tracks_active(t, id, nil); got != "2.4" {
+		t.Errorf("the server runs %s, want 2.4", got)
+	}
+
+	// The releases arrive, and the next check records every track.
+	p.release(t, "2.7")
+	p.release(t, "2.9")
+	if !app_check_install(id) {
+		t.Fatal("the scheduled check had no answer")
+	}
+	if got := a.tracks(); len(got) != 3 || got["production"] != "2.7" || got["development"] != "2.8" || got["beta"] != "2.9" {
+		t.Errorf("once the releases arrived the tracks recorded are %v", got)
+	}
+	if track, version := a.published_record(); track != "production" || version != "2.7" {
+		t.Errorf("once the releases arrived the default recorded is %q %q, want production 2.7", track, version)
 	}
 }

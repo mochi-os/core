@@ -232,14 +232,15 @@ func TestPasskeyCeremoniesRunOnlyOnServedHosts(t *testing.T) {
 
 // TestPasskeyBeginChargesTheSignInLimit: a begin's success stores a ceremony
 // for anyone who asks, so the sign-in limit kept no count of them once it gave
-// back every success.
+// back every success. Begins are counted apart from wrong guesses
+// (rate_limit_starts).
 func TestPasskeyBeginChargesTheSignInLimit(t *testing.T) {
 	load_core_labels()
 	passkey_test_thread(t)
 	gin.SetMode(gin.TestMode)
-	saved := rate_limit_login
-	rate_limit_login = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 3, window: 300}
-	t.Cleanup(func() { rate_limit_login = saved })
+	saved := rate_limit_starts
+	rate_limit_starts = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 3, window: 60}
+	t.Cleanup(func() { rate_limit_starts = saved })
 	router := gin.New()
 	web_system_routes(router)
 	begin := func() int {

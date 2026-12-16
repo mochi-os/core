@@ -31,6 +31,7 @@ func oauth_binding_setup(t *testing.T) {
 	sessions.exec("create table reauthentication (id text primary key, user text not null, session text not null default '', methods text not null default '', expires integer not null)")
 	sessions.exec("create table verifications (oauth integer not null, user text not null, last integer not null, primary key (oauth, user))")
 	sessions.exec("create table failures (user text primary key, count integer not null default 0, updated integer not null)")
+	sessions.exec("create table lockouts (user text primary key, count integer not null default 0, trips integer not null default 0, expires integer not null default 0, updated integer not null)")
 	db_open("db/settings.db").exec("create table settings (name text primary key, value text not null default '')")
 
 	users := db_open("db/users.db")
@@ -803,13 +804,14 @@ func TestOauthBeginTreatsAnUnknownModeAsWebLogin(t *testing.T) {
 // TestOauthBeginChargesTheSignInLimit: a begin's success stores a ceremony
 // for anyone who asks, so the sign-in limit kept no count of them once it gave
 // back every success; and the row kept the target and the address as sent, a
-// megabyte each.
+// megabyte each. A begin's success is charged to the limit on sign-in starts
+// (rate_limit_starts).
 func TestOauthBeginChargesTheSignInLimit(t *testing.T) {
 	oauth_binding_setup(t)
 	gin.SetMode(gin.TestMode)
-	saved := rate_limit_login
-	rate_limit_login = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 3, window: 300}
-	t.Cleanup(func() { rate_limit_login = saved })
+	saved := rate_limit_starts
+	rate_limit_starts = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 3, window: 60}
+	t.Cleanup(func() { rate_limit_starts = saved })
 	router := gin.New()
 	web_system_routes(router)
 	begin := func() int {

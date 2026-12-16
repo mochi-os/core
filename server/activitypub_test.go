@@ -2149,6 +2149,26 @@ func TestActivityPubQueue(t *testing.T) {
 	if n := inbound_process(); n != 0 {
 		t.Errorf("an empty queue handled %d", n)
 	}
+
+	// A row the queue refuses to delete ends the pass as one that handled
+	// nothing, so the manager waits before offering it again; the manager
+	// goes on.
+	inbound_add(alice, "f2", bob.id, "Like", []byte(`{"type":"Like"}`))
+	db.exec("create trigger refuse_inbound before delete on inbound begin select raise(abort, 'refused'); end")
+	handled := -1
+	panicked := true
+	func() {
+		defer func() { recover() }()
+		handled = inbound_process()
+		panicked = false
+	}()
+	if panicked || handled != 0 {
+		t.Errorf("THE POINT: a pass whose row the queue refused to delete panicked (%v) or answered %d handled, want 0", panicked, handled)
+	}
+	db.exec("drop trigger refuse_inbound")
+	if n := inbound_process(); n != 1 {
+		t.Errorf("CONTROL: the row the queue refused was not offered again once it could go: %d", n)
+	}
 }
 
 // TestActivityPubObjects: an object the account published is served from its
@@ -2324,11 +2344,17 @@ func TestActivityPubRemoval(t *testing.T) {
 		t.Error("followers kept after removal")
 	}
 
-	// The tombstone is dropped after its time.
+	// The tombstone is dropped after its time, though a user's own database
+	// refuses its part of the cleanup.
 	networks_database().exec("update actors set deleted=1 where id='f1'")
-	activitypub_cleanup()
+	own := db_user(alice, "networks")
+	own.exec("insert or ignore into seen (id, account, created) values ('old', 'f1', 1)")
+	own.exec("create trigger refuse_seen before delete on seen begin select raise(abort, 'refused'); end")
+	guard("test cleanup", nil, activitypub_cleanup)
+	own.exec("drop trigger refuse_seen")
+	own.close()
 	if actor_get("f1") != nil {
-		t.Error("tombstone kept past its age")
+		t.Error("THE POINT: tombstone kept past its age, by a user's database refusing its part of the cleanup")
 	}
 }
 
@@ -3392,6 +3418,22 @@ func TestActivityPubFollowersAddressed(t *testing.T) {
 	}
 	if activitypub_queued("f2", "Create") != 1 {
 		t.Errorf("the direct message reached the account it was for %d times, want once", activitypub_queued("f2", "Create"))
+	}
+	// A reply to a post of another account here is for that account where
+	// it is public, not where it is for the replier's followers alone.
+	reply := func() map[string]any {
+		object := note()
+		object["inReplyTo"] = "https://example.com/~f2/notes/1"
+		return object
+	}
+	before := activitypub_queued("f2", "Create")
+	send("Create", reply(), bob.id+"/followers")
+	if activitypub_queued("f2", "Create") != before {
+		t.Error("THE POINT: a reply for the replier's followers reached the account whose post it answers")
+	}
+	send("Create", reply(), activitystreams_public)
+	if activitypub_queued("f2", "Create") != before+1 {
+		t.Error("a public reply did not reach the account whose post it answers")
 	}
 }
 

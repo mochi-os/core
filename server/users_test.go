@@ -290,6 +290,7 @@ func create_test_sessions_db(t *testing.T) {
 	db.exec("create table partial (id text primary key, user text not null, completed text not null default '', remaining text not null, expires integer not null)")
 	db.exec("create table reauthentication (id text primary key, user text not null, session text not null default '', methods text not null default '', expires integer not null)")
 	db.exec("create table failures (user text primary key, count integer not null default 0, updated integer not null)")
+	db.exec("create table lockouts (user text primary key, count integer not null default 0, trips integer not null default 0, expires integer not null default 0, updated integer not null)")
 
 }
 
@@ -1336,6 +1337,7 @@ func TestARemovedOwnersAccessCallsAreRefused(t *testing.T) {
 	}{
 		{"mochi.access.check", api_access_check, sl.Tuple{sl.String("u-other"), sl.String("thing/1"), sl.String("view")}},
 		{"mochi.access.check.any", api_access_check_any, sl.Tuple{sl.String("u-other"), sl.String("thing/1"), sl.NewList([]sl.Value{sl.String("view")})}},
+		{"mochi.access.decide", api_access_decide, sl.Tuple{sl.String("u-other"), sl.String("thing/1"), sl.String("view")}},
 		{"mochi.access.allow", api_access_allow, sl.Tuple{sl.String("u-other"), sl.String("thing/1"), sl.String("view"), sl.String(u.UID)}},
 		{"mochi.access.revoke", api_access_revoke, sl.Tuple{sl.String("u-other"), sl.String("thing/1"), sl.String("view")}},
 		{"mochi.access.clear.resource", api_access_clear_resource, sl.Tuple{sl.String("thing/1")}},
@@ -2415,6 +2417,37 @@ func TestBackgroundManagersAreGuarded(t *testing.T) {
 	for _, manager := range []struct{ file, function, pass string }{
 		{"closure.go", "func closure_manager(", "closure_run_due"},
 		{"users.go", "func sessions_manager(", "sessions_cleanup"},
+		{"delivery.go", "func delivery_manager(", "delivery_cleanup"},
+		{"delivery.go", "func delivery_manager(", "delivery_start"},
+		{"delivery.go", "func delivery_worker(", "delivery_host("},
+		{"entities.go", "func entities_manager(", "entities_republish"},
+		{"users.go", "func sessions_manager(", "ceremonies_cleanup"},
+		{"tokens.go", "func tokens_manager(", "tokens_sweep"},
+		{"websub.go", "func websub_announce(", "websub_distribute(topic)"},
+		{"websub.go", "func api_websub_unsubscribe(", "\tgo "},
+		{"interests.go", "func interests_regenerate(", "interests_summarise"},
+		{"webmention.go", "func webmention_manager(", "webmention_work"},
+		{"webmention.go", "func webmention_work(", "webmention_attempt"},
+		{"world.go", "func world_manager(", "world_sweep"},
+		{"db.go", "func db_manager(", "qid_prune_due"},
+		{"apps.go", "func apps_manager(", "app_check_install"},
+		{"apps.go", "func apps_manager(", "apps_pin_default_services"},
+		{"apps.go", "func apps_manager(", "apps_pin_default_paths"},
+		{"apps.go", "func apps_manager(", "apps_seed_default_permissions"},
+		{"apps.go", "func apps_manager(", "apps_cleanup_unused_versions"},
+		{"apps.go", "func apps_seed_default_permissions(", "app_user_setup"},
+		{"update.go", "func update_manager(", "update_check"},
+		{"update.go", "func update_install_start(", "update_install_attempt"},
+		{"accounts.go", "func account_changed(", "account_change_send"},
+		{"repository.go", "func atproto_manager(", "stream_cleanup"},
+		{"repository.go", "func atproto_manager(", "atproto_repair_pass"},
+		{"links.go", "func xmpp_links_upkeep(", "xmpp_account_upkeep"},
+		{"activitypub.go", "func inbound_manager(", "inbound_process"},
+		{"activitypub.go", "func activitypub_cleanup(", "activitypub_cleanup_user"},
+		{"pushers.go", "func pushers_send(", "pushers_post"},
+		{"mastodon_streaming.go", "func mastodon_heard(", "mastodon_heard_notification"},
+		{"mastodon_streaming.go", "func mastodon_heard(", "mastodon_heard_post"},
+		{"mastodon_streaming.go", "func mastodon_heard(", "mastodon_heard_direct"},
 	} {
 		passes := 0
 		for _, line := range strings.Split(function_body(t, manager.file, manager.function), "\n") {
@@ -2429,6 +2462,29 @@ func TestBackgroundManagersAreGuarded(t *testing.T) {
 		if passes == 0 {
 			t.Errorf("%s no longer runs %s; this test is checking the wrong function", manager.function, manager.pass)
 		}
+	}
+}
+
+// The sign-in ceremonies anyone may start are swept on a short tick of their
+// own, an expired one gone, a live one kept.
+func TestCeremoniesCleanupSweepsExpiredCeremonies(t *testing.T) {
+	create_test_sessions_db(t)
+	db := db_open("db/sessions.db")
+	db.exec("insert into ceremonies (id, type, challenge, expires) values ('stale', 'login', x'00', ?)", now()-1)
+	db.exec("insert into ceremonies (id, type, challenge, expires) values ('live', 'login', x'00', ?)", now()+300)
+	ceremonies_cleanup()
+	if found, _ := db.exists("select 1 from ceremonies where id='stale'"); found {
+		t.Error("THE POINT: an expired ceremony was not swept")
+	}
+	if found, _ := db.exists("select 1 from ceremonies where id='live'"); !found {
+		t.Error("CONTROL: a ceremony still running was swept")
+	}
+	source, err := os.ReadFile("users.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body := static_function_source(t, string(source), "func sessions_manager("); !strings.Contains(body, "minute := time.NewTicker(time.Minute)") || !strings.Contains(body, "case <-minute.C:\n\t\t\tguard(\"ceremonies cleanup\", nil, ceremonies_cleanup)") {
+		t.Errorf("THE POINT: sessions_manager does not sweep the ceremonies every minute:\n%s", body)
 	}
 }
 

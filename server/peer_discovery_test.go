@@ -630,8 +630,9 @@ func TestPeerDiscoveredSavesEveryAddress(t *testing.T) {
 // TestPeerDiscoveryAdmits is #154. The stream handlers, the pubsub neighbour
 // and the mDNS answer each registered a peer with no admission check; every
 // discovery now passes the one rule, under which a newcomer at the ceiling
-// displaces a stranger rather than being refused, and a peer that completed a
-// hello is no stranger at all.
+// displaces a stranger rather than being refused. A peer that completed a hello
+// is a stranger like any other (#79): a hello costs a minted identity one
+// connection, so it proves nothing to the registry.
 func TestPeerDiscoveryAdmits(t *testing.T) {
 	setup_peer_discovery_test(t)
 	peer_discovery_fill(t)
@@ -661,16 +662,119 @@ func TestPeerDiscoveryAdmits(t *testing.T) {
 		delete(peer_greetings, greeted)
 		peer_greetings_lock.Unlock()
 	})
-	peer_greet(greeted)
+	peer_hello(greeted)
 	peer_discovered_address(greeted, "/ip4/192.0.2.32/tcp/1443/p2p/"+greeted)
 	if !peer_held(greeted) {
 		t.Fatal("a peer that completed a hello was refused")
 	}
+	if count, _ := peer_strangers_count(peer_flood); count != peer_unproven_maximum {
+		t.Errorf("THE POINT: a peer that completed a hello was taken outside the ceiling: %d strangers, want %d", count, peer_unproven_maximum)
+	}
 	peers_lock.Lock()
 	_, strange := peer_strangers[greeted]
 	peers_lock.Unlock()
-	if strange {
-		t.Error("THE POINT: a peer that completed a hello was taken as a stranger")
+	if !strange {
+		t.Error("THE POINT: a peer that completed a hello was taken as proven")
+	}
+	if !peer_greeted(greeted) {
+		t.Error("the hello was not recorded for the relay's admission")
+	}
+}
+
+// TestPeerSelfIntroducedShareTheirNetwork is #78: a peer that introduced
+// itself was its own source, so identities minted on one host, each
+// connecting once, never held more strangers than an honest neighbour's
+// source and displaced its introductions down to one each. Self-introduced
+// peers are charged to their address's network, a relay's to the relay's, so
+// one host's identities displace only each other.
+func TestPeerSelfIntroducedShareTheirNetwork(t *testing.T) {
+	setup_peer_discovery_test(t)
+	setup_peer_names_test(t)
+
+	honest := "12D3KooWHonestNeighbour"
+	kept := make([]string, 3)
+	for i := range kept {
+		kept[i], _ = test_host(t)
+		peer_publish_event(&Event{origin: kept[i], peer: honest, content: map[string]any{"addresses": fmt.Sprintf("/ip4/198.51.100.%d/tcp/1443/p2p/%s", i+1, kept[i])}})
+	}
+	// The least recently seen of all, so only the rule by source spares them.
+	peers_lock.Lock()
+	for _, id := range kept {
+		peer_strangers[id] = peer_stranger{source: honest, seen: 1}
+	}
+	peers_lock.Unlock()
+
+	for i := 0; i < peer_unproven_maximum+50; i++ {
+		minted, _ := test_host(t)
+		peer_discovered_address(minted, fmt.Sprintf("/ip4/203.0.113.%d/tcp/1443/p2p/%s", i%250+1, minted))
+	}
+	for i := 0; i < 20; i++ {
+		minted, _ := test_host(t)
+		peer_discovered_address(minted, fmt.Sprintf("/ip6/2001:db8:0:%x::%x/tcp/1443/p2p/%s", i, i+1, minted))
+	}
+	for _, id := range kept {
+		if !peer_held(id) {
+			t.Errorf("THE POINT: identities minted on one network displaced %s, a stranger an honest neighbour introduced", id)
+		}
+	}
+	count, ipv4 := peer_strangers_count("network 203.0.113.0/24")
+	if count > peer_unproven_maximum || ipv4 < peer_unproven_maximum-30 {
+		t.Errorf("after the flood: %d strangers, %d of them the /24's", count, ipv4)
+	}
+	if _, ipv6 := peer_strangers_count("network 2001:db8::/56"); ipv6 != 20 {
+		t.Errorf("identities of one /56 were charged to %d sources, want one holding all 20 (it holds %d)", 20, ipv6)
+	}
+
+	relay, _ := test_host(t)
+	for _, address := range []string{
+		"/ip4/192.0.2.7/tcp/1443/p2p/" + relay + "/p2p-circuit",
+		"/ip4/192.0.2.8/tcp/1443/p2p/" + relay + "/p2p-circuit",
+	} {
+		if source := peer_network_address(multiaddr.StringCast(address)); source != "relay 192.0.2.0/24" {
+			t.Errorf("a circuit address %q was charged to %q, want the relay's network", address, source)
+		}
+	}
+	if source := peer_network_address(multiaddr.StringCast("/p2p/" + relay + "/p2p-circuit")); source != "relay "+relay {
+		t.Errorf("a circuit address with no IP was charged to %q, want the relay's id", source)
+	}
+	if source := peer_network_address(multiaddr.StringCast("/dns4/example.com/tcp/1443")); source != "" {
+		t.Errorf("an address with no IP was charged to %q", source)
+	}
+}
+
+// TestPeerRestoredStrangersKeepTheCeiling is #79's reload half: peers.db
+// restored every stranger it held, so the ceiling did not survive a restart.
+// Past it the least recently seen restored strangers are let go with their
+// rows, and a peer once reached is kept.
+func TestPeerRestoredStrangersKeepTheCeiling(t *testing.T) {
+	setup_peer_discovery_test(t)
+	db := db_open("db/peers.db")
+	over := 25
+	ids := make([]string, peer_unproven_maximum+over)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("restored-peer-%d", i)
+		db.exec("insert into peers ( id, address, updated ) values ( ?, ?, ? )", ids[i], "/ip4/192.0.2.60/tcp/1443/p2p/"+ids[i], now()-int64(len(ids))+int64(i))
+	}
+	reached := "restored-peer-reached"
+	db.exec("insert into peers ( id, address, updated, success ) values ( ?, ?, 1, 1 )", reached, "/ip4/192.0.2.61/tcp/1443/p2p/"+reached)
+	peer_reconnect_lock.Lock()
+	peer_reconnects = map[string]PeerReconnect{}
+	peer_reconnect_lock.Unlock()
+	peers_add_from_db(0)
+
+	if count, _ := peer_strangers_count(""); count != peer_unproven_maximum {
+		t.Errorf("THE POINT: %d strangers restored, want the ceiling of %d", count, peer_unproven_maximum)
+	}
+	for i, id := range ids {
+		if held := peer_held(id); held != (i >= over) {
+			t.Errorf("restored stranger %d held %v; want only the %d least recently seen let go", i, held, over)
+		}
+	}
+	if n := db.integer("select count(*) from peers where id like 'restored-peer-%' and id!=?", reached); n != peer_unproven_maximum {
+		t.Errorf("peers.db holds %d restored strangers, want the %d kept", n, peer_unproven_maximum)
+	}
+	if !peer_held(reached) {
+		t.Error("a peer this host once reached was let go with the strangers")
 	}
 }
 
@@ -742,12 +846,12 @@ func peer_test_hosts(t *testing.T) (p2p_host.Host, p2p_host.Host) {
 	return near, far
 }
 
-// TestPeerDiallingInProvesIt: 41d8818d proved a peer only by an address this
-// host dialled, so every server that only ever dialled in - nearly all of a
-// bootstrap's - counted against the unproven ceiling, and a busy bootstrap
-// filled it alone. One that completes a hello on a stream it opens is proven,
-// and a flood of strangers then never displaces it.
-func TestPeerDiallingInProvesIt(t *testing.T) {
+// TestPeerDiallingInDoesNotProveIt is #79: a hello on a stream a peer opens
+// proved it, outside the strangers ceiling, and a hello costs a minted identity
+// one connection. Only a dial of this host's or its configuration proves a
+// peer; one that only ever dials in stays a stranger, charged to its network,
+// so a flood another source introduces still does not displace it.
+func TestPeerDiallingInDoesNotProveIt(t *testing.T) {
 	setup_peer_discovery_test(t)
 	setup_peer_names_test(t)
 	near, far := peer_test_hosts(t)
@@ -760,8 +864,8 @@ func TestPeerDiallingInProvesIt(t *testing.T) {
 	})
 
 	peer_discovered_address(inbound, "/ip4/192.0.2.110/tcp/1443/p2p/"+inbound)
-	if _, flood := peer_strangers_count(inbound); flood != 1 {
-		t.Fatal("CONTROL: a peer that introduced itself was not a stranger")
+	if _, own := peer_strangers_count("network 192.0.2.0/24"); own != 1 {
+		t.Fatal("CONTROL: a peer that introduced itself was not a stranger of its network")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -783,22 +887,25 @@ func TestPeerDiallingInProvesIt(t *testing.T) {
 		t.Fatalf("caps: %v", err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, own := peer_strangers_count(inbound); own == 0 {
-			break
-		}
+	for !peer_greeted(inbound) {
 		if time.Now().After(deadline) {
-			t.Fatal("THE POINT: a peer that dialled in and completed a hello stayed a stranger")
+			t.Fatal("CONTROL: the hello was never recorded")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	peers_lock.Lock()
+	_, strange := peer_strangers[inbound]
+	peers_lock.Unlock()
+	if !strange {
+		t.Error("THE POINT: a peer that dialled in and completed a hello was taken as proven")
 	}
 
 	for i := 0; i < peer_unproven_maximum+10; i++ {
 		minted, _ := test_host(t)
-		peer_publish_event(&Event{origin: minted, peer: peer_flood, content: map[string]any{"addresses": "/ip4/192.0.2.111/tcp/1443/p2p/" + minted}})
+		peer_publish_event(&Event{origin: minted, peer: peer_flood, content: map[string]any{"addresses": "/ip4/198.51.100.111/tcp/1443/p2p/" + minted}})
 	}
 	if !peer_held(inbound) {
-		t.Error("THE POINT: a flood of strangers displaced a peer that had completed a hello")
+		t.Error("a flood another source introduced displaced a peer that dialled in")
 	}
 }
 

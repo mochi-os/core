@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	sl "go.starlark.net/starlark"
 )
 
@@ -779,5 +780,35 @@ func TestResolveSignedByHostedAccount(t *testing.T) {
 	found, _ := sl_decode(value).(map[string]any)
 	if found == nil || found["name"] != "bob" || found["id"] != bob.id {
 		t.Errorf("signed lookup = %v", sl_decode(value))
+	}
+
+	// A visitor's lookup through a public action of alice's is signed as
+	// the server's own account on the domain the request came by, never as
+	// an account of hers, whose address the server the visitor names would
+	// learn.
+	signer := ""
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		request, _ := http.NewRequestWithContext(ctx, "GET", address, nil)
+		if sign := resolve_signed_by(ctx); sign != nil {
+			sign(request)
+		}
+		signer = request.Header.Get("Signature")
+		return nil, &resolve_refusal{Status: 404}
+	}
+	visitor := create_test_thread(nil, create_external_app("app7"))
+	visitor.SetLocal("owner", alice)
+	visitor.SetLocal("context", context.Background())
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "https://example.com/feeds/-/follow", nil)
+	visitor.SetLocal("action", &Action{web: c})
+	api_account_resolve(visitor, fn, sl.Tuple{sl.String("https://elsewhere.example/users/probe")}, nil)
+	if !strings.Contains(signer, `keyId="`+activitypub_server_actor("example.com")+`#main-key"`) {
+		t.Errorf("THE POINT: a visitor's lookup was signed %q, want the server's own account", signer)
+	}
+	c.Request = httptest.NewRequest("POST", "https://unserved.example/feeds/-/follow", nil)
+	signer = "unread"
+	api_account_resolve(visitor, fn, sl.Tuple{sl.String("https://elsewhere.example/users/other")}, nil)
+	if signer != "" {
+		t.Errorf("THE POINT: a visitor's lookup by no domain of the server's was signed %q", signer)
 	}
 }

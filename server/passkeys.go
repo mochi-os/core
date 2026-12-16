@@ -413,12 +413,13 @@ func web_passkey_login_finish(c *gin.Context) {
 		Ceremony string `json:"ceremony"`
 		Network  string `json:"network"`
 		Proof    string `json:"proof"`
+		Join     bool   `json:"join"`
 	}
 	if err := json.Unmarshal(body, &input); err != nil || input.Ceremony == "" {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
-	if !network_login_carry(c, input.Network, input.Proof) {
+	if !network_login_carry(c, input.Network, input.Proof, input.Join) {
 		return
 	}
 
@@ -499,19 +500,7 @@ func web_passkey_login_finish(c *gin.Context) {
 	// sequence begun by another factor instead of starting over.
 	partial, remaining := partial_continue(c, user, "passkey")
 	if len(remaining) > 0 {
-		// If email is required, send the code now
-		for _, method := range remaining {
-			if method == "email" {
-				code_send(user.Username, c)
-				break
-			}
-		}
-
-		c.JSON(http.StatusOK, gin.H{
-			"mfa":       true,
-			"partial":   partial,
-			"remaining": remaining,
-		})
+		c.JSON(http.StatusOK, auth_further(partial, remaining, auth_code_further(c, user, remaining)))
 		return
 	}
 

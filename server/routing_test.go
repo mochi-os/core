@@ -930,6 +930,50 @@ func TestXMPPArrivalOneAtATime(t *testing.T) {
 	wait(t, "THE POINT: an arrival after the last ended asks carol again", func() bool { return probes() == 3 })
 }
 
+// TestXMPPPresenceCoalesced: a client changing its presence again and again
+// has its contacts sent it at once the first time, then no oftener than
+// xmpp_presence_interval, the last carrying the presence it came to; and its
+// contacts' presence is asked for it once, however often it comes online
+// again within xmpp_probe_interval.
+func TestXMPPPresenceCoalesced(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	remote := env.remote(t, "remote.test")
+	xmpp_presence_interval, xmpp_probe_interval = 2*time.Second, time.Minute
+	a := &xmpp_account{user: env.alice, id: "x1", address: mustjid("alice@example.com")}
+	xmpp_roster_save(a, &xmpp_item{address: "carol@remote.test", subscription: "both", listed: true})
+	c, err := env.connect(t, "alice@example.com", env.mint(t, env.alice, "x1", "Phone"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := func() []string {
+		return remote.heard("<presence", `to="carol@remote.test"`, `from="`+c.full.String()+`"`)
+	}
+	probes := func() int { return len(remote.heard(`type="probe"`, `to="carol@remote.test"`)) }
+	c.online(t)
+	wait(t, "CONTROL: alice's presence at carol's server", func() bool { return len(sent()) == 1 })
+	wait(t, "CONTROL: carol's presence asked for", func() bool { return probes() == 1 })
+	for n := range 10 {
+		c.send(t, `<presence xmlns="jabber:client" type="unavailable"/>`)
+		c.send(t, `<presence xmlns="jabber:client"><status>Round `+itoa(n)+`</status></presence>`)
+	}
+	c.send(t, `<presence xmlns="jabber:client"><show>away</show><status>Last</status></presence>`)
+	wait(t, "THE POINT: alice's last presence at carol's server", func() bool {
+		heard := sent()
+		return strings.Contains(heard[len(heard)-1], "Last")
+	})
+	time.Sleep(xmpp_presence_interval + 500*time.Millisecond)
+	heard := sent()
+	if len(heard) > 3 {
+		t.Errorf("THE POINT: twenty-one changes of alice's presence sent carol's server %d presences, want at most three", len(heard))
+	}
+	if last := heard[len(heard)-1]; !strings.Contains(last, "Last") || !strings.Contains(last, "<show>away</show>") || strings.Contains(last, `type="unavailable"`) {
+		t.Errorf("THE POINT: the last presence carol's server was sent is not the one alice came to: %s", last)
+	}
+	if n := probes(); n != 1 {
+		t.Errorf("THE POINT: alice's client coming online ten times in a minute asked carol's presence %d times, want once", n)
+	}
+}
+
 // TestXMPPShareInTurn: a hosted XMPP account's showing of the user's
 // presence, changed by an app, is told in turn with the other tellings of
 // the user's presence to XMPP, so the last to run reads what the state came
@@ -1663,6 +1707,45 @@ func TestXMPPSubscriptionRequestsBounded(t *testing.T) {
 	}
 	rate_limit_subscription_domain.limit = backstop
 
+	// One domain holds a share of the requests waiting, not the whole pool;
+	// and where the pool is full, a sender of a domain holding none is taken,
+	// the oldest stranger's request of a domain holding more than one giving
+	// way, and a second of the same new domain is not.
+	share := xmpp_pending_share
+	xmpp_pending_share = 2
+	t.Cleanup(func() { xmpp_pending_share = share })
+	ask := func(address string) *xmpp_item {
+		xmpp_subscription_in(bob, "subscribe", mustjid(address), xmpp_make("presence", "", "type", "subscribe"))
+		return xmpp_row(bob, address)
+	}
+	if ask("a1@crowd.test") == nil || ask("a2@crowd.test") == nil {
+		t.Fatal("CONTROL: a domain's requests within its share were refused")
+	}
+	if item := ask("a3@crowd.test"); item != nil {
+		t.Errorf("THE POINT: a request past its domain's share: %+v", item)
+	}
+	if item := ask("b1@other.test"); item == nil {
+		t.Error("THE POINT: a request of another domain refused once one domain had its share")
+	}
+	waiting := func() int {
+		return db_user_brief(env.bob, "networks").integer("select count(*) from roster where account='x2' and pending=1")
+	}
+	full := waiting()
+	xmpp_pending_maximum = full
+	if xmpp_row(bob, "s1@remote.test") == nil {
+		t.Fatal("CONTROL: the oldest request of a domain holding more than one is not held")
+	}
+	if item := ask("c1@new.test"); item == nil || xmpp_row(bob, "s1@remote.test") != nil || waiting() != full {
+		t.Errorf("THE POINT: with the requests full, a new domain's request = %+v, the oldest of a domain holding more than one kept %v, %d waiting, want %d", item, xmpp_row(bob, "s1@remote.test") != nil, waiting(), full)
+	}
+	wait(t, "THE POINT: people told the request that gave way went", func() bool {
+		return len(fake.called("xmpp/roster", "user", "u-bob", "address", "s1@remote.test", "pending", false)) == 1
+	})
+	if item := ask("c2@new.test"); item != nil || waiting() != full {
+		t.Errorf("THE POINT: with the requests full, a second request of a domain holding one = %+v, %d waiting", item, waiting())
+	}
+	xmpp_pending_maximum, xmpp_pending_share = 100, share
+
 	// A request refused for now is answered as such, never as a denial.
 	xmpp_pending_maximum = 0
 	b.send(t, `<presence xmlns="jabber:client" to="alice@example.com" type="subscribe"/>`)
@@ -1683,6 +1766,119 @@ func TestXMPPSubscriptionRequestsBounded(t *testing.T) {
 	wait(t, "THE POINT: people told the request went", func() bool {
 		return len(fake.called("xmpp/roster", "user", "u-bob", "address", "old@remote.test", "pending", false)) == 1
 	})
+}
+
+// TestXMPPUpkeepPassesOverAFailingAccount: the hourly upkeep passes over an
+// account whose database refuses its writes, and expires the requests of the
+// accounts after it as ever.
+func TestXMPPUpkeepPassesOverAFailingAccount(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	hosted := xmpp_hosted()
+	if len(hosted) != 2 || hosted[0].user.UID == hosted[1].user.UID {
+		t.Fatalf("CONTROL: the accounts hosted are %v, want alice's and bob's", hosted)
+	}
+	first, last := hosted[0], hosted[1]
+	for _, a := range hosted {
+		db := db_user(a.user, "networks")
+		db.exec("insert into roster (account, address, subscription, pending, listed, created, updated) values (?, 'old@remote.test', 'none', 1, 0, 1, 1)", a.id)
+		db.close()
+	}
+	refusing := db_user(first.user, "networks")
+	refusing.exec("create trigger refuse_expiry before delete on roster begin select raise(abort, 'refused'); end")
+	refusing.close()
+	// As xmpp_links_manager runs it.
+	guard("XMPP upkeep", nil, xmpp_links_upkeep)
+	if item := xmpp_row(first, "old@remote.test"); item == nil {
+		t.Fatal("CONTROL: the request on the account refusing its writes went")
+	}
+	if item := xmpp_row(last, "old@remote.test"); item != nil {
+		t.Errorf("THE POINT: the account after one whose database refused its writes kept a request past its time: %+v", item)
+	}
+}
+
+// TestXMPPDelayForgedStripped: a time a message to a hosted account claims
+// the account or its server stamped it with, which its sender wrote, is
+// taken out before the account's clients are given it, and the apps are told
+// of it as taken now; from a client here or from another server. A time the
+// sender gives as their own stays with the message.
+func TestXMPPDelayForgedStripped(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	fake := env.apps(t)
+	remote := env.remote(t, "remote.test")
+	a, b := env.pair(t)
+	fake.allow(env.alice, "bob@example.com")
+	fake.allow(env.alice, "carol@remote.test")
+	told := func(body string) int64 {
+		return as_int64(env.log.find(t, "message", func(e map[string]any) bool { return e["account"] == "x1" && e["body"] == body })["created"])
+	}
+
+	b.send(t, `<message xmlns="jabber:client" to="alice@example.com" type="chat" id="d1"><body>Back then</body><delay xmlns="urn:xmpp:delay" from="example.com" stamp="2020-01-01T00:00:00Z"/><x xmlns="jabber:x:delay" from="alice@example.com" stamp="20200101T00:00:00"/><delay xmlns="urn:xmpp:delay" from="bob@example.com" stamp="2021-01-01T00:00:00Z"/></message>`)
+	given := a.expect(t, "bob's message at alice's client", "Back then")
+	if strings.Contains(given, "2020") {
+		t.Errorf("THE POINT: a time bob claimed alice's server or alice stamped reached her client: %s", given)
+	}
+	if !strings.Contains(given, "2021") {
+		t.Errorf("CONTROL: the time bob gave as his own was taken out: %s", given)
+	}
+	if created := told("Back then"); created < now()-60 {
+		t.Errorf("THE POINT: bob's message told as made at %d, want now", created)
+	}
+
+	x, answer := remote.link(t, false)
+	if answer != "valid" {
+		t.Fatalf("CONTROL: the remote's link was refused: %s", answer)
+	}
+	x.write(`<message xmlns="jabber:server" from="carol@remote.test/phone" to="alice@example.com" type="chat" id="d2"><body>Earlier still</body><delay xmlns="urn:xmpp:delay" from="alice@example.com" stamp="2019-01-01T00:00:00Z"/></message>`)
+	given = a.expect(t, "carol's message at alice's client", "Earlier still")
+	if strings.Contains(given, "2019") {
+		t.Errorf("THE POINT: a time carol claimed alice stamped reached her client: %s", given)
+	}
+	if created := told("Earlier still"); created < now()-60 {
+		t.Errorf("THE POINT: carol's message told as made at %d, want now", created)
+	}
+
+	// A message the account takes is taken now, by its own server, whatever
+	// time it carries: a stamp that came past the stripping is its sender's.
+	s, err := xmpp_parse(`<message xmlns="jabber:client" from="carol@remote.test/phone" to="alice@example.com" type="chat" id="d3"><body>Past the strip</body><delay xmlns="urn:xmpp:delay" from="example.com" stamp="2018-01-01T00:00:00Z"/></message>`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice := &xmpp_account{user: env.alice, id: "x1", address: mustjid("alice@example.com")}
+	xmpp_message_in(alice, s, mustjid("carol@remote.test/phone"), mustjid("alice@example.com"), false)
+	if created := told("Past the strip"); created < now()-60 {
+		t.Errorf("THE POINT: a message carrying its recipient's server's stamp told as made at %d, want now", created)
+	}
+}
+
+// TestXMPPRoomPrivateDelayTakenNow: a private message from someone in a room
+// to Mochi's own sessions is taken now, whatever time it carries, which is its
+// sender's word: a stamp claiming the recipient's own address is not taken.
+func TestXMPPRoomPrivateDelayTakenNow(t *testing.T) {
+	saved := xmpp_history_wait
+	xmpp_history_wait = 100 * time.Millisecond
+	t.Cleanup(func() { xmpp_history_wait = saved })
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	alice := env.raw(t, "alice@example.com", env.mint(t, env.alice, "x1", "Phone"), "phone")
+	room := "club@rooms.example.com"
+	alice.send(`<presence xmlns="jabber:client" to="` + room + `/Alice"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+	alice.expect(t, "the room made", `code="201"`)
+	xmpp_configure(t, alice, room, "c1", "muc#roomconfig_persistentroom", "1")
+	xmpp_call(t, env.bob, api_account_room_join, sl.Tuple{sl.String("x2"), sl.String(room)})
+	alice.expect(t, "bob joined", `from="`+room+`/bob"`)
+	a := &xmpp_account{user: env.bob, id: "x2", address: jid.MustParse("bob@example.com")}
+	s, err := xmpp_parse(`<message xmlns="jabber:client" from="` + room + `/Alice" to="bob@example.com/mochi" type="chat" id="p1"><body>Privately then</body><x xmlns="http://jabber.org/protocol/muc#user"/><delay xmlns="urn:xmpp:delay" from="bob@example.com" stamp="2018-01-01T00:00:00Z"/></message>`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	xmpp_room_in(a, s, jid.MustParse(room+"/Alice"))
+	event := env.log.find(t, "message", func(e map[string]any) bool { return e["account"] == "x2" && e["body"] == "Privately then" })
+	if created := as_int64(event["created"]); created < now()-60 {
+		t.Errorf("THE POINT: a private message through a room told as made at %d, by a stamp claiming its recipient", created)
+	}
+	// The join settles before the test's databases go.
+	wait(t, "the join settled", func() bool { return xmpp_joining_of(a, room) == nil })
 }
 
 // TestXMPPErrorsAnswerWhatWasSent: an error message reaches the account's

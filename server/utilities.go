@@ -789,8 +789,32 @@ var url_transport = &http.Transport{
 	MaxResponseHeaderBytes: url_header_maximum,
 }
 
-// url_header_maximum bounds the response headers url_transport reads.
+// url_header_maximum bounds the response headers url_transport and
+// vendor_transport read.
 const url_header_maximum = 64 << 10
+
+// vendor_transport is the outbound transport for the services core itself
+// calls at fixed or administrator-set addresses - the AI providers, Firebase,
+// Google, Pushbullet, Wikidata, sign-in providers, the update server, the
+// certificate authority - which no stranger chooses. It is Go's default
+// transport, the environment's proxy included, with url_transport's bound on
+// response headers; url_transport's private-address guard would refuse a
+// development stand-in on loopback and means nothing for a fixed host. A test
+// swaps it to answer in place of the vendor.
+var vendor_transport http.RoundTripper = vendor_transport_new()
+
+// vendor_transport_new makes vendor_transport.
+func vendor_transport_new() *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxResponseHeaderBytes = url_header_maximum
+	return transport
+}
+
+// vendor_client is a client on vendor_transport whose requests end after
+// timeout, or, at zero, with their context.
+func vendor_client(timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, Transport: vendor_transport}
+}
 
 // url_timeout_maximum caps an app-supplied request timeout. A Starlark call is
 // already bounded by the compute timeout through the context below, so this
@@ -894,6 +918,26 @@ func (e *url_redirect_refused) Error() string {
 	return fmt.Sprintf("redirect to %s not allowed by granted url permissions", e.host)
 }
 
+// display_format reports whether a character is one a "display" name may not
+// hold: a format (Cf) character other than the zero-width non-joiner and
+// joiner (valid).
+func display_format(character rune) bool {
+	return character != 0x200c && character != 0x200d && unicode.Is(unicode.Cf, character)
+}
+
+// display_strip takes out of a name the format characters a "display" name
+// may not hold, for a name written before they were refused (a restored
+// bundle's), which an honest one may hold as a mark, a soft hyphen or a word
+// joiner.
+func display_strip(s string) string {
+	return strings.Map(func(character rune) rune {
+		if display_format(character) {
+			return -1
+		}
+		return character
+	}, s)
+}
+
 // valid checks s against a named validator type, or against match itself as a
 // regex when the name is not one. Patterns here are compile-time constants, so
 // the process-global cache is bounded; app-chosen patterns use valid_with.
@@ -960,13 +1004,8 @@ func valid_with(s string, match string, compile func(string) *regexp.Regexp) boo
 		// effect is in the text layer, not the markup. Cf is refused except the
 		// zero-width non-joiner and joiner, which are ordinary Persian and Indic
 		// orthography and join every composite emoji.
-		for _, character := range s {
-			if character == '‌' || character == '‍' {
-				continue
-			}
-			if unicode.Is(unicode.Cf, character) {
-				return false
-			}
+		if strings.ContainsFunc(s, display_format) {
+			return false
 		}
 		match = "^[^<>\r\n]{1,1000}$"
 	case "line":

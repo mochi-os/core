@@ -2228,7 +2228,7 @@ func queue_send_self_loop_fast(q *QueueEntry) (busy bool) {
 	// row sent a second time - its acknowledgement lost to queue.db and the row
 	// handed back - is answered from the record rather than run again.
 	if q.FromEntity != "" {
-		state, refusal := message_begin(q.ID, net_id, reply)
+		state, refusal := message_begin(q.ID, net_id, q.FromEntity, reply)
 		switch state {
 		case message_running:
 			if refusal != "" {

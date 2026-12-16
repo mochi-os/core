@@ -25,7 +25,7 @@ func schedule_bounds_setup(t *testing.T) *sl.Thread {
 	data_dir = t.TempDir()
 	os.MkdirAll(data_dir+"/db", 0755)
 	db := db_open("db/schedule.db")
-	db.exec("create table schedule (id integer primary key, user text not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null, started int not null default 0)")
+	db.exec("create table schedule (id integer primary key, user text not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null, started int not null default 0, claimed int not null default 0)")
 	db.exec("create index schedule_due on schedule(due)")
 
 	thread := &sl.Thread{Name: "test"}
@@ -152,6 +152,13 @@ func TestScheduleRefusesAnOverflowingSpan(t *testing.T) {
 	}
 	if _, err := schedule_create("u-schedule", "scheduler", now(), "schedule_far", "{}", 1<<63-1); err == nil {
 		t.Error("schedule_create stored an interval past the ceiling")
+	}
+	// The event's name is held to a function name by schedule_create itself,
+	// so a restore's rows and an export's notice inherit it.
+	for _, event := range []string{strings.Repeat("e", 101), "not a function", ""} {
+		if _, err := schedule_create("u-schedule", "scheduler", now()+3600, event, "{}", 0); err == nil {
+			t.Errorf("THE POINT: schedule_create stored the event name %.20q", event)
+		}
 	}
 }
 

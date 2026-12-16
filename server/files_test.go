@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -47,6 +48,39 @@ func file_api_environment(t *testing.T) (string, *sl.Thread) {
 	thread.SetLocal("user", user)
 	thread.SetLocal("app", app)
 	return base, thread
+}
+
+// TestFileListMissingRoot. An app's file root is made by its first write, and
+// mochi.file.exists answers False before then; listing the root must answer
+// an empty list too, so a sweep over an app's files needs no guard of its
+// own. A missing subdirectory is still refused: only the root is implied.
+func TestFileListMissingRoot(t *testing.T) {
+	test_data_directory(t)
+	user := &User{UID: "listuser"}
+	app := &App{id: "files"}
+	if _, err := os.Stat(api_file_base(user, app)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the file root already exists (%v); this test would pass vacuously", err)
+	}
+	thread := &sl.Thread{Name: "test"}
+	thread.SetLocal("user", user)
+	thread.SetLocal("app", app)
+	list := sl.NewBuiltin("mochi.file.list", api_file_list)
+
+	for _, dir := range []string{"", "."} {
+		value, err := api_file_list(thread, list, sl.Tuple{sl.String(dir)}, nil)
+		if err != nil {
+			t.Fatalf("THE POINT: listing %q with no file root yet raised %v, where mochi.file.exists answers False", dir, err)
+		}
+		if l, ok := value.(*sl.List); !ok || l.Len() != 0 {
+			t.Errorf("listing %q with no file root answered %v, want an empty list", dir, value)
+		}
+	}
+	if _, err := api_file_list(thread, list, sl.Tuple{sl.String("missing")}, nil); err == nil {
+		t.Error("a missing subdirectory listed without error; only the root is implied")
+	}
+	if _, err := os.Stat(api_file_base(user, app)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("listing made the file root (%v); a read must not lay storage", err)
+	}
 }
 
 // TestFileCopy covers the primitive that lets an app duplicate an attachment
@@ -1036,6 +1070,54 @@ func TestCacheCleanupAgesEntriesByLastUse(t *testing.T) {
 	}
 	if file_exists(spool) {
 		t.Error("an upload spool file written eight days ago was kept because something read it")
+	}
+}
+
+// A resumable transfer's partial is used by each append, as an entry is by a
+// read, and the finished entry from its move into place; a partial an append
+// is running on is never swept, whatever its age.
+func TestCacheCleanupKeepsAPartialBeingFilled(t *testing.T) {
+	original := cache_dir
+	cache_dir = t.TempDir()
+	defer func() { cache_dir = original }()
+
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	partial := filepath.Join(cache_dir, "apps", "u1", "feeds", "partial")
+	finished := filepath.Join(cache_dir, "apps", "u1", "feeds", "finished")
+	held := filepath.Join(cache_dir, "apps", "u1", "feeds", "held")
+	for _, path := range []string{partial, finished + ".partial", held} {
+		if err := file_write(path, []byte("bytes")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if information, err := os.Stat(partial); err != nil || file_accessed(information).After(old.Add(time.Hour)) {
+		t.Skip("this file system does not keep the access time set")
+	}
+	if _, err := cache_append_file(partial, strings.NewReader(" more"), 5, 1<<20, "", false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache_append_file(finished+".partial", strings.NewReader("!"), 5, 2, finished, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	running, taken := cache_hold_take(held)
+	if !taken {
+		t.Fatal("the hold on the third partial was not taken")
+	}
+
+	cache_cleanup()
+	cache_hold_release(held, running)
+
+	if !file_exists(partial) {
+		t.Error("THE POINT: a partial first made eight days ago and appended to today was removed")
+	}
+	if !file_exists(finished) {
+		t.Error("THE POINT: an entry finished today from a partial made eight days ago was removed")
+	}
+	if !file_exists(held) {
+		t.Error("THE POINT: a partial an append is running on was removed")
 	}
 }
 

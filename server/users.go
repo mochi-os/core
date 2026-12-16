@@ -445,12 +445,28 @@ func login_delete(cookie string) {
 	db_open("db/sessions.db").exec("delete from sessions where code=?", session_hash(cookie))
 }
 
-// sessions_manager periodically cleans up expired sessions and related data.
-// Each pass is guarded, so a panic in one costs that pass and not the server.
+// sessions_manager periodically cleans up expired sessions and related data,
+// hourly, and the sign-in ceremonies every minute: anyone may start one, so
+// what an address may write is bounded by how long a row outlives its expiry
+// as much as by the sign-in limit. Each pass is guarded, so a panic in one
+// costs that pass and not the server.
 func sessions_manager() {
-	for range time.Tick(time.Hour) {
-		guard("sessions cleanup", nil, sessions_cleanup)
+	minute := time.NewTicker(time.Minute)
+	hour := time.NewTicker(time.Hour)
+	for {
+		select {
+		case <-minute.C:
+			guard("ceremonies cleanup", nil, ceremonies_cleanup)
+		case <-hour.C:
+			guard("sessions cleanup", nil, sessions_cleanup)
+		}
 	}
+}
+
+// ceremonies_cleanup deletes the expired sign-in ceremonies, a passkey's or a
+// provider's, through their expiry index.
+func ceremonies_cleanup() {
+	db_open("db/sessions.db").exec_bg("ceremonies cleanup", "delete from ceremonies where expires<?", now())
 }
 
 // sessions_cleanup deletes expired sessions, codes, ceremonies, partial auth

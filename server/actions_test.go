@@ -10,6 +10,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1294,5 +1295,56 @@ func TestEtagMatch(t *testing.T) {
 		if got := etag_match(c.header, c.etag); got != c.want {
 			t.Errorf("etag_match(%q, %q) = %v, want %v", c.header, c.etag, got, c.want)
 		}
+	}
+}
+
+// TestErrorLabelCarriesItsKey is #267: a client read a refusal by its status
+// alone, so two refusals sharing one were told apart by nothing but the
+// translated text. a.error.label's JSON answer carries the key it resolved
+// beside the message; a.error's carries none, and an HTML answer neither.
+func TestErrorLabelCarriesItsKey(t *testing.T) {
+	labels_apps(t)
+	app := app_external("labelled")
+	app.internal = labels_version(t, app, "1.0", labels_catalogues)
+	thread := &sl.Thread{}
+	thread.SetLocal("app", app)
+	answer := func(accept string, call func(a *Action)) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "/labelled/-/send", nil)
+		c.Request.Header.Set("Accept", accept)
+		c.Request.Header.Set("Accept-Language", "de")
+		call(&Action{web: c})
+		return w
+	}
+	labelled := func(a *Action) {
+		if _, err := a.sl_error_label(thread, sl.NewBuiltin("label", nil), sl.Tuple{sl.MakeInt(409), sl.String("greeting")}, []sl.Tuple{{sl.String("log"), sl.False}}); err != nil {
+			t.Fatalf("a.error.label: %v", err)
+		}
+	}
+
+	w := answer("application/json", labelled)
+	var body map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decoding %q: %v", w.Body.String(), err)
+	}
+	if w.Code != 409 || body["error"] != "Hallo" {
+		t.Errorf("CONTROL: a.error.label answered %d %v, want 409 and the German label", w.Code, body)
+	}
+	if body["label"] != "greeting" {
+		t.Errorf("THE POINT: a.error.label's JSON answer carries label %v, want the key \"greeting\"", body["label"])
+	}
+
+	w = answer("application/json", func(a *Action) { a.error(409, "plain") })
+	body = map[string]any{}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decoding %q: %v", w.Body.String(), err)
+	}
+	if _, found := body["label"]; found || body["error"] != "plain" {
+		t.Errorf("a.error answered %v, want the message and no label", body)
+	}
+
+	if w = answer("text/html", labelled); !strings.Contains(w.Body.String(), "Hallo") || strings.Contains(w.Body.String(), "greeting") {
+		t.Errorf("a.error.label's HTML answer = %q, want the message alone", w.Body.String())
 	}
 }

@@ -1069,6 +1069,7 @@ func (s *Starlark) call(function string, args sl.Tuple, kwargs ...[]sl.Tuple) (s
 				s.thread.SetLocal("streams", nil)
 			}
 			transaction_close(s.thread)
+			lock_release(s.thread)
 			done <- out
 		}()
 		value, err := sl.Call(s.thread, f, args, kw)

@@ -347,14 +347,15 @@ func ical_resolve(cal *ical.Calendar) *ical.Calendar {
 					continue
 				}
 				fixed := time.FixedZone(name, offset)
-				values := strings.Split(prop.Value, ",")
-				for j, value := range values {
-					value = strings.TrimSpace(value)
-					if t, err := time.ParseInLocation("20060102T150405", value, fixed); err == nil {
-						values[j] = t.UTC().Format("20060102T150405Z")
-					}
+				value, ok := ical_fixed(prop.Value, fixed)
+				if !ok {
+					// A value it cannot place keeps the property's zone,
+					// whose name no zone source loads, so the event is
+					// refused rather than read in a zone it was not
+					// written in.
+					continue
 				}
-				prop.Value = strings.Join(values, ",")
+				prop.Value = value
 				prop.Params.Del(ical.ParamTimezoneID)
 				if key == ical.PropDateTimeStart && strings.HasSuffix(prop.Value, "Z") {
 					started = fixed
@@ -378,6 +379,49 @@ func ical_resolve(cal *ical.Calendar) *ical.Calendar {
 	}
 	rewrite(copied.Component)
 	return copied
+}
+
+// ical_fixed is a property's value, a list, with each local date-time in it
+// read on fixed's clock and written in UTC instead: a date-time, both ends of
+// a period (a duration left as written), while a date, which names no time,
+// and a time already in UTC stay as they are. It answers false, and the value
+// as written, when any part is none of these, for the property to keep the
+// zone it was written in.
+func ical_fixed(value string, fixed *time.Location) (string, bool) {
+	values := strings.Split(value, ",")
+	for j, item := range values {
+		head, tail, period := strings.Cut(strings.TrimSpace(item), "/")
+		start, ok := ical_fixed_time(head, fixed, !period)
+		if !ok {
+			return value, false
+		}
+		if period {
+			end := tail
+			if !strings.HasPrefix(strings.TrimLeft(tail, "+-"), "P") {
+				if end, ok = ical_fixed_time(tail, fixed, false); !ok {
+					return value, false
+				}
+			}
+			start += "/" + end
+		}
+		values[j] = start
+	}
+	return strings.Join(values, ","), true
+}
+
+// ical_fixed_time is one date-time read on fixed's clock and written in UTC,
+// one already in UTC as it is, and, where dates are allowed, a date as it is.
+func ical_fixed_time(value string, fixed *time.Location, dated bool) (string, bool) {
+	if t, err := time.ParseInLocation("20060102T150405", value, fixed); err == nil {
+		return t.UTC().Format("20060102T150405Z"), true
+	}
+	if _, err := time.Parse("20060102T150405Z", value); err == nil {
+		return value, true
+	}
+	if _, err := time.Parse("20060102", value); err == nil && dated {
+		return value, true
+	}
+	return value, false
 }
 
 // ical_until_fixed is rule, an RRULE's text, with an UNTIL written without Z

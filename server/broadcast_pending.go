@@ -122,8 +122,9 @@ func broadcast_pending_streams(db *DB, peer string) int {
 
 // broadcast_pending_insert buffers one out-of-order event of the stream source
 // sends under key from peer, returning false if a cap refused it. Either way
-// the caller still fires the resync request - the buffer is an optimisation,
-// not the gap-fill mechanism.
+// the caller still fires the resync request for a stream with a position -
+// the buffer is an optimisation, not the gap-fill mechanism - but not for one
+// without, which has nothing held for the answer to release.
 func broadcast_pending_insert(db *DB, peer, key string, sequence int64, source, target, service, event, message, sender_app, sender_services string, content []byte) bool {
 	// Byte checks first: each costs one indexed read, and refusing an
 	// oversized row before counting anything keeps the counts for payloads
@@ -423,9 +424,18 @@ func broadcast_pending_gc(force bool) int {
 		return 0
 	}
 	skipped := 0
+	// A (user, app) whose worker did not finish one stream in time is passed
+	// over for the rest of this pass: each of its streams would wait as long
+	// again, and the pass is broadcast_manager's, which also runs the stall
+	// and resync sweeps of every user.
+	late := map[user_app_key]bool{}
 	for _, s := range stalled {
 		if !force && s.Oldest >= cutoff {
 			// Still within the operator window; defer.
+			continue
+		}
+		key := user_app_key{user: s.User, app: s.App}
+		if late[key] {
 			continue
 		}
 		// Resolve user + app so broadcast_advance_local has the
@@ -446,7 +456,8 @@ func broadcast_pending_gc(force bool) int {
 		if !worker_task(s.User, s.App, broadcast_pending_gc_wait, func() {
 			result <- broadcast_pending_gc_stream(u, a, stream, cutoff, force)
 		}) {
-			info("Broadcast pending GC: stream (peer=%q, entity=%q, key=%q) of user=%q app=%q not skipped this pass: its worker did not finish it in time", s.Peer, s.Entity, s.Key, s.User, s.App)
+			info("Broadcast pending GC: stream (peer=%q, entity=%q, key=%q) of user=%q app=%q not skipped this pass, nor the app's other streams: its worker did not finish it in time", s.Peer, s.Entity, s.Key, s.User, s.App)
+			late[key] = true
 			continue
 		}
 		select {

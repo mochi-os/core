@@ -463,6 +463,7 @@ func TestAccountRateLimit(t *testing.T) {
 	users.exec("insert into users (uid, username, methods) values ('u-limit', 'limit@example.com', 'totp')")
 	users.exec("insert into totp (user, secret, verified, created) values ('u-limit', 'JBSWY3DPEHPK3PXP', 1, 1)")
 	db_open("db/sessions.db").exec("create table failures (user text primary key, count integer not null default 0, updated integer not null)")
+	db_open("db/sessions.db").exec("create table lockouts (user text primary key, count integer not null default 0, trips integer not null default 0, expires integer not null default 0, updated integer not null)")
 	defer account_login.reset("u-limit")
 	defer account_shared.reset("u-limit")
 

@@ -1060,18 +1060,22 @@ func TestNetworkStrangerShare(t *testing.T) {
 // to their share by what does not verify, not by every lookup: each request a
 // sender's request makes takes a unit of the share before it is made, and the
 // request that verifies as the host's own gives back what it took, its later
-// requests to the host taking nothing, so the host's own server is held by
-// the host's budget for strangers alone; one never verifying is held back
+// requests to the host taking nothing, and gives back what it spent of the
+// host's budget for strangers, so the host's own server is held by the
+// server's own budget for the host alone; one never verifying is held back
 // once it has asked its share of times, and another address is not; a request
 // the host's budget refuses gives its unit back, as never made; a visitor's
 // lookup takes nothing of the sender's share.
 func TestNetworkSenderShare(t *testing.T) {
 	create_activitypub_test_env(t)
-	saved, saved_unverified, saved_share := rate_limit_provoked, network_unverified, network_share
+	saved, saved_unverified, saved_share, saved_host := rate_limit_provoked, network_unverified, network_share, rate_limit_host
 	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 4, window: 60}
 	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 2, window: 60}
 	network_share = 2
-	t.Cleanup(func() { rate_limit_provoked, network_unverified, network_share = saved, saved_unverified, saved_share })
+	rate_limit_host = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 4, window: 60}
+	t.Cleanup(func() {
+		rate_limit_provoked, network_unverified, network_share, rate_limit_host = saved, saved_unverified, saved_share, saved_host
+	})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	t.Cleanup(server.Close)
 	host := url_host(strings.Split(strings.TrimPrefix(server.URL, "http://"), ":")[0])
@@ -1106,13 +1110,22 @@ func TestNetworkSenderShare(t *testing.T) {
 	if got := taken("198.51.100.1"); got != 0 {
 		t.Errorf("THE POINT: a request that verified still holds %d of its share", got)
 	}
+	rate_limit_provoked.lock.Lock()
+	spent := 0
+	if entry := rate_limit_provoked.entries[host+"|provoked"]; entry != nil {
+		spent = entry.count
+	}
+	rate_limit_provoked.lock.Unlock()
+	if spent != 0 {
+		t.Errorf("THE POINT: a request that verified still holds %d of the host's budget for strangers", spent)
+	}
 	for i := range 2 {
 		if err := send(one); err != nil {
 			t.Fatalf("THE POINT: lookup %d of a request verified as the host's: %v, want only the host's budget to hold it", i, err)
 		}
 	}
-	if err := send(one); !errors.As(err, &limited) || strings.Contains(err.Error(), "198.51.100.1") {
-		t.Errorf("past the host's budget for strangers: %v, want the host's refusal", err)
+	if err := send(one); !errors.As(err, &limited) || strings.Contains(err.Error(), "198.51.100.1") || strings.Contains(err.Error(), "others caused") {
+		t.Errorf("past the server's own budget for the host: %v, want its refusal", err)
 	}
 
 	network_settled(one)
@@ -1690,6 +1703,40 @@ func TestNetworkProvokedBudget(t *testing.T) {
 	if err := send(context.Background()); err != nil {
 		t.Errorf("THE POINT: the server's own request after strangers spent theirs: %v", err)
 	}
+
+	// Senders at other addresses whose requests do not verify spend the
+	// strangers' budget; a sender verified as the host's own is still
+	// admitted, charged to the server's own budget for the host, and what a
+	// sender spent of the strangers' before it verified is given back.
+	rate_limit_provoked.reset(url_host("127.0.0.1") + "|provoked")
+	early := network_sender(context.Background(), "192.0.2.10")
+	if err := send(early); err != nil {
+		t.Fatalf("a sender's first request: %v", err)
+	}
+	for i, address := range []string{"192.0.2.11", "192.0.2.12"} {
+		stranger := network_sender(context.Background(), address)
+		err := send(stranger)
+		network_settled(stranger)
+		if i == 0 && err != nil {
+			t.Fatalf("a stranger's request within the budget: %v", err)
+		}
+		if i == 1 && !errors.As(err, &limited) {
+			t.Fatalf("CONTROL: a stranger's request past the budget: %v, want refused", err)
+		}
+	}
+	host := network_sender(context.Background(), "192.0.2.13")
+	network_verified(host, "127.0.0.1")
+	if err := send(host); err != nil {
+		t.Errorf("THE POINT: the host's own verified request after strangers spent their budget: %v", err)
+	}
+	network_settled(host)
+	network_verified(early, "127.0.0.1")
+	network_settled(early)
+	late := network_sender(context.Background(), "192.0.2.14")
+	if err := send(late); err != nil {
+		t.Errorf("THE POINT: a stranger's request after a sender's verified request gave back its unit: %v", err)
+	}
+	network_settled(late)
 
 	// Who caused what is fetched.
 	asked := map[string]bool{}

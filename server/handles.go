@@ -400,19 +400,46 @@ func handle_reserve(user *User, domain string, name string, kind string) (*handl
 // own; an administrator may release any. A name is released on the domain
 // named, there being no default one.
 func handle_release(user *User, domain string, name string) error {
-	domain = strings.ToLower(strings.TrimSpace(domain))
-	if domain == "" {
-		return fmt.Errorf("domain")
-	}
-	name = handle_normalise(name)
-	h := handle_get(domain, name)
-	if h == nil {
-		return fmt.Errorf("unknown")
-	}
-	if h.User != user.UID && !user.administrator() {
-		return fmt.Errorf("not holder")
+	h, err := handle_release_check(user, domain, name)
+	if err != nil {
+		return err
 	}
 	return handle_delete(h)
+}
+
+// handle_release_check is the row user may release, or why they may not:
+// "domain" for none named, "unknown" for a name not reserved there, "not
+// holder" for one another user holds and user is no administrator.
+func handle_release_check(user *User, domain string, name string) (*handle, error) {
+	domain = strings.ToLower(strings.TrimSpace(domain))
+	if domain == "" {
+		return nil, fmt.Errorf("domain")
+	}
+	h := handle_get(domain, handle_normalise(name))
+	if h == nil {
+		return nil, fmt.Errorf("unknown")
+	}
+	if h.User != user.UID && !user.administrator() {
+		return nil, fmt.Errorf("not holder")
+	}
+	return h, nil
+}
+
+// handle_release_refusal is the refusal mochi.handle.release answers for a
+// reason handle_release_check gives, nil for any other error or none.
+func handle_release_refusal(domain string, name string, err error) *Refusal {
+	if err == nil {
+		return nil
+	}
+	switch err.Error() {
+	case "domain":
+		return refuse(http.StatusBadRequest, "errors.invalid_request", nil)
+	case "unknown":
+		return refuse(http.StatusNotFound, "errors.not_found", nil)
+	case "not holder":
+		return refuse(http.StatusForbidden, "errors.handle_not_held", map[string]any{"handle": handle_normalise(name), "domain": strings.ToLower(strings.TrimSpace(domain))})
+	}
+	return nil
 }
 
 // handle_occupied reports whether a name or a name under it carries a hosted
@@ -1095,12 +1122,25 @@ func api_handle_release(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	if err != nil {
 		return sl_error(fn, "%v", err)
 	}
+	// A name that cannot be released is refused as the caller's mistake
+	// before the step-up is asked for, so the app is told what is wrong
+	// with the request and not that it needs a proof it has spent.
+	if _, err := handle_release_check(user, domain, name); err != nil {
+		if refusal := handle_release_refusal(domain, name, err); refusal != nil {
+			return sl_error(fn, "%v", refusal)
+		}
+		return sl_error(fn, "cannot release handle: %v", err)
+	}
 	// The hosted accounts on it go with it, so it needs the step-up removing
 	// one does (api_account_remove).
 	if !reauthenticated(t) && handle_occupied(domain, name) {
 		return sl_error(fn, "%v", refuse(http.StatusBadRequest, "errors.reauthentication_required", nil))
 	}
 	if err := handle_release(user, domain, name); err != nil {
+		// Released or given away since the check above.
+		if refusal := handle_release_refusal(domain, name, err); refusal != nil {
+			return sl_error(fn, "%v", refusal)
+		}
 		return sl_error(fn, "cannot release handle: %v", err)
 	}
 	audit_handle(user.Username, "release", domain, handle_normalise(name))

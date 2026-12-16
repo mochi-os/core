@@ -1001,6 +1001,35 @@ func TestMatrixKeyType(t *testing.T) {
 	}
 }
 
+// TestMatrixOriginsIndexed: the domains the queue is sent from, which every
+// request sent reads, are read by searches of the queue's origin index, each
+// once, never by a walk of the queue.
+func TestMatrixOriginsIndexed(t *testing.T) {
+	test_bare_directory(t)
+	db := networks_database()
+	federation_create(db)
+	for _, origin := range []string{"b.example", "", "a.example", "b.example", "a.example"} {
+		db.exec("insert into outbox (destination, origin, kind, body, created) values ('there.example', ?, 'pdu', '{}', ?)", origin, now())
+	}
+	rows, err := db.rows(federation_origins)
+	var origins []string
+	for _, row := range rows {
+		origins = append(origins, row_string(row, "origin"))
+	}
+	if err != nil || !slices.Equal(origins, []string{"a.example", "b.example"}) {
+		t.Errorf("the queue's origins = %v (%v), want each once", origins, err)
+	}
+	plan, err := db.rows("explain query plan " + federation_origins)
+	if err != nil || len(plan) == 0 {
+		t.Fatalf("CONTROL: the plan = %v (%v)", plan, err)
+	}
+	for _, step := range plan {
+		if detail := row_string(step, "detail"); strings.Contains(detail, "outbox") && !strings.HasPrefix(detail, "SEARCH outbox USING COVERING INDEX outbox_origin") {
+			t.Errorf("THE POINT: the queue's origins are read by %q", detail)
+		}
+	}
+}
+
 // TestMatrixRequests: a request from another server is taken only with its
 // signature, by its own key, for this server; and not from a server blocked
 // here.
@@ -1069,6 +1098,24 @@ func TestMatrixRequests(t *testing.T) {
 		if status, body := matrix_engine_request(t, httptest.NewRequest(c.method, "http://example.com"+c.path, nil)); status != c.status || body["errcode"] != "M_UNRECOGNIZED" {
 			t.Errorf("THE POINT: %s %s = %d %v, want %d", c.method, c.path, status, body, c.status)
 		}
+	}
+	// A domain this server only still sends as, its last events queued,
+	// answers what a server sent them asks after.
+	if networks_key("matrix gone.example", key_ed25519) == "" {
+		t.Fatal("CONTROL: no key for the domain still sent as")
+	}
+	networks_database().exec("insert into outbox (destination, origin, kind, body, created) values ('unreached.example', 'gone.example', 'pdu', '{}', ?)", now())
+	asked := fclient.NewFederationRequest("GET", r.name, "gone.example", "/_matrix/federation/v1/event/"+url.PathEscape("$missing"))
+	if err := asked.Sign(r.name, r.key, r.private); err != nil {
+		t.Fatal(err)
+	}
+	built, err := asked.HTTPRequest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	built.Host, built.URL.Scheme, built.URL.Host, built.Body = "gone.example", "http", "gone.example", http.NoBody
+	if status, body := matrix_engine_request(t, built); status != 404 || body["errcode"] != "M_NOT_FOUND" {
+		t.Errorf("THE POINT: a request to a domain still sent as = %d %v, want the event looked for", status, body)
 	}
 	networks_database().exec("insert into blocks (domain, created) values ('127.0.0.1', 1)")
 	if status, _ := r.call(t, "GET", path, nil); status != 403 {
@@ -2347,6 +2394,13 @@ func TestMatrixHistoryRedactions(t *testing.T) {
 	room := r.room("History redactions", "invite")
 	r.event(room, bob, spec.MRoomMember, &carol, map[string]any{"membership": "invite"})
 	r.event(room, carol, spec.MRoomMember, &carol, map[string]any{"membership": "join"})
+	// A message older than the history fetched on joining, which bob, who
+	// may redact anyone's, redacts within it.
+	hidden := r.event(room, carol, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "hidden"})
+	for i := range rooms_history {
+		r.event(room, bob, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": fmt.Sprintf("between %d", i)})
+	}
+	moderated := r.redaction(room, bob, hidden.EventID())
 	gone := r.event(room, carol, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "soon gone"})
 	applied := r.redaction(room, bob, gone.EventID())
 	nowhere := "$nowhere:" + string(r.name)
@@ -2368,6 +2422,16 @@ func TestMatrixHistoryRedactions(t *testing.T) {
 	}
 	if told("delete", nowhere) || clients_visible(room, "@alice:example.com", waiting.EventID()) != nil {
 		t.Error("THE POINT: a redaction of the history naming an event not held is told, or given to clients")
+	}
+	// The message the redaction names comes later, as an older page of the
+	// history brings it: the redaction is applied to it then, judged by the
+	// state the history had at the redaction, in which bob may redact it.
+	if rooms_event(hidden.EventID()) != nil || !rooms_outlier(moderated.EventID()) {
+		t.Fatalf("CONTROL: the message held %v before its page, its redaction kept from the history %v", rooms_event(hidden.EventID()) != nil, rooms_outlier(moderated.EventID()))
+	}
+	rooms_keep(hidden, 0, false, true, nil)
+	if stored := rooms_event(hidden.EventID()); stored == nil || !stored.Redacted() || clients_visible(room, "@alice:example.com", moderated.EventID()) == nil {
+		t.Errorf("THE POINT: a message a redaction of the history names, come later, is held redacted %v, the redaction given to clients %v", stored != nil && stored.Redacted(), clients_visible(room, "@alice:example.com", moderated.EventID()) != nil)
 	}
 }
 
@@ -2519,6 +2583,26 @@ func TestMatrixACLList(t *testing.T) {
 		if got := rooms_acl_read(c.content).allows(spec.ServerName(c.server)); got != c.want {
 			t.Errorf("THE POINT: %v allows %q = %v, want %v", c.content, c.server, got, c.want)
 		}
+	}
+}
+
+// TestMatrixJoinKeepsVersion: a join through a server that answers, for a
+// room held here, a version other than the one held is refused, and the
+// room's version stays: every event it holds is read by it.
+func TestMatrixJoinKeepsVersion(t *testing.T) {
+	create_matrix_test_env(t)
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV9)
+	room := r.room("Held", "public")
+	networks_database().exec("insert into rooms (id, version, state, created) values (?, '10', 0, ?)", room, now())
+	if _, err := rooms_join(context.Background(), "@alice:example.com", room, r.name); err == nil {
+		t.Error("THE POINT: a join answered in another version than the room's here was made")
+	}
+	if held := rooms_version(room); held == nil || held.Version() != gomatrixserverlib.RoomVersionV10 {
+		t.Errorf("THE POINT: the room held in version 10 is now of %v", held)
+	}
+	other := r.room("Unheld", "public")
+	if _, err := rooms_join(context.Background(), "@alice:example.com", other, r.name); err != nil {
+		t.Errorf("CONTROL: a join of a room not held here = %v", err)
 	}
 }
 
@@ -3109,7 +3193,7 @@ func TestMatrixDecline(t *testing.T) {
 // it; and a user joined already is answered their join the room holds, with
 // the state before it.
 func TestMatrixMembershipSentAgain(t *testing.T) {
-	create_matrix_test_env(t)
+	user, _ := create_matrix_test_env(t)
 	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
 	watcher := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
 	alice := "@alice:example.com"
@@ -3172,6 +3256,29 @@ func TestMatrixMembershipSentAgain(t *testing.T) {
 	held, _ := r.version.NewEventFromUntrustedJSON(mustjson(body["event"]))
 	if listed, _ := body["state"].([]any); status != 200 || held == nil || held.EventID() != first || len(listed) < 5 {
 		t.Errorf("THE POINT: a join of someone joined already = %d, event %v, %d state events", status, held, len(listed))
+	}
+	// Joined already by a join held outside the room's timeline, one in the
+	// state this server joined the room with: answered the room's state
+	// without the user's membership, there being none kept before the join.
+	elsewhere := r.room("Elsewhere", "public")
+	matrix_join(t, r, user, elsewhere)
+	kept := rooms_current_view(elsewhere)[rooms_key(spec.MRoomMember, bob)]
+	if row, _ := networks_database().row("select before from events where id=?", kept); kept == "" || row_int(row, "before") != 0 {
+		t.Fatalf("CONTROL: bob's join in the state the room was joined with = %q %v", kept, row)
+	}
+	r.lock.Lock()
+	rejoin := r.build(elsewhere, bob, spec.MRoomMember, &bob, map[string]any{"membership": "join"}, r.edge[elsewhere], r.state[elsewhere])
+	r.lock.Unlock()
+	status, body = r.call(t, "PUT", "/_matrix/federation/v2/send_join/"+url.PathEscape(elsewhere)+"/"+url.PathEscape(rejoin.EventID()), json.RawMessage(rejoin.JSON()))
+	listed, _ := body["state"].([]any)
+	member := false
+	for _, item := range listed {
+		if e, _ := item.(map[string]any); e["type"] == spec.MRoomMember && e["state_key"] == bob {
+			member = true
+		}
+	}
+	if status != 200 || len(listed) < 4 || member {
+		t.Errorf("THE POINT: a join of someone joined by the state the room was joined with = %d, %d state events, their own membership among them %v", status, len(listed), member)
 	}
 
 	// What is passed on is watched from another server in the room.
@@ -3524,6 +3631,37 @@ func TestMatrixResolveKept(t *testing.T) {
 	case <-closed:
 	case <-time.After(5 * time.Second):
 		t.Error("THE POINT: a transport that went kept its idle connection open")
+	}
+}
+
+// TestMatrixTransportBoundsResponseHeaders: a server another names answers
+// with headers read only as far as url_transport reads a stranger's, not Go's
+// default of 10 MiB.
+func TestMatrixTransportBoundsResponseHeaders(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		size, _ := strconv.Atoi(r.URL.Query().Get("size"))
+		w.Header().Set("X-Padding", strings.Repeat("n", size))
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+	// The transport as made, dialling the test's own server, which its guard
+	// on where it dials would refuse.
+	transport := federation_transports("headers.invalid").Clone()
+	transport.DialContext = (&net.Dialer{}).DialContext
+	t.Cleanup(transport.CloseIdleConnections)
+	client := &http.Client{Transport: transport}
+	fetch := func(size int) error {
+		response, err := client.Get(server.URL + "/?size=" + strconv.Itoa(size))
+		if err == nil {
+			response.Body.Close()
+		}
+		return err
+	}
+	if err := fetch(url_header_maximum / 2); err != nil {
+		t.Fatalf("CONTROL: headers within the bound were refused: %v", err)
+	}
+	if err := fetch(url_header_maximum * 2); err == nil {
+		t.Error("THE POINT: headers past the bound were read")
 	}
 }
 

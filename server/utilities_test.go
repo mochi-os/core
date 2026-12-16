@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -51,6 +52,56 @@ func TestUrlTransportBoundsResponseHeaders(t *testing.T) {
 	}
 	if err := fetch(url_header_maximum * 2); err == nil {
 		t.Error("THE POINT: headers past the bound were read")
+	}
+}
+
+// The clients core calls its fixed services with share vendor_transport, which
+// bounds a response's headers as url_transport does; none is left on Go's
+// default client or transport, which read 10 MiB of them.
+func TestVendorClientsBoundResponseHeaders(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		size, _ := strconv.Atoi(r.URL.Query().Get("size"))
+		w.Header().Set("Filler", strings.Repeat("n", size))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	fetch := func(size int) error {
+		response, err := vendor_client(10 * time.Second).Get(server.URL + "/?size=" + strconv.Itoa(size))
+		if err == nil {
+			response.Body.Close()
+		}
+		return err
+	}
+	if err := fetch(url_header_maximum / 2); err != nil {
+		t.Errorf("CONTROL: headers within the bound were refused: %v", err)
+	}
+	if err := fetch(url_header_maximum * 2); err == nil {
+		t.Error("THE POINT: headers past the bound were read")
+	}
+
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		source, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for number, line := range strings.Split(string(source), "\n") {
+			code, _, _ := strings.Cut(line, "//")
+			// vendor_transport_new copies Go's default transport.
+			copied := file == "utilities.go" && strings.Contains(code, "http.DefaultTransport.(*http.Transport).Clone()")
+			if strings.Contains(code, "http.DefaultClient") || (strings.Contains(code, "http.DefaultTransport") && !copied) {
+				t.Errorf("THE POINT: %s:%d calls out on Go's default client or transport: %s", file, number+1, strings.TrimSpace(line))
+			}
+			if strings.Contains(code, "&http.Client{") && !strings.Contains(code, "Transport:") {
+				t.Errorf("THE POINT: %s:%d makes a client on Go's default transport: %s", file, number+1, strings.TrimSpace(line))
+			}
+		}
 	}
 }
 

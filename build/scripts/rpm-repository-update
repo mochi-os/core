@@ -15,8 +15,9 @@ key=$2
 # signed its index from the beginning, so an rpm user was getting materially
 # weaker guarantees than a deb user on the same release, without being told.
 #
-# Re-signing an already-signed package replaces the signature, so re-running a
-# release is safe.
+# --addsign leaves a package already signed with this key untouched, so a
+# re-run signs only the packages added since and every published rpm keeps
+# its bytes.
 rpmsign --define "_gpg_name $key" --addsign "$root"/Packages/*.rpm
 
 # Refuse to publish anything unsigned. A package that slipped through would

@@ -49,8 +49,13 @@ func TestContentHeaders(t *testing.T) {
 	for _, kind := range []string{"text/html", "image/svg+xml", "IMAGE/SVG+XML; charset=utf-8", "application/xml", "image/x-thing+xml", "application/xhtml+xml", "application/octet-stream", ""} {
 		content_served(t, kind, content_headers_sent(kind, "", nil), "attachment")
 	}
-	for _, kind := range []string{"image/png", "image/jpeg; charset=binary", "video/mp4", "audio/mpeg", "application/pdf"} {
+	for _, kind := range []string{"image/png", "image/jpeg; charset=binary", "video/mp4", "audio/mpeg"} {
 		content_served(t, kind, content_headers_sent(kind, "", nil), "inline")
+	}
+	// A PDF downloads, under the sandbox still: the browsers' viewers do not
+	// show one in a sandboxed document, whatever list a route passes.
+	for _, inline := range [][]string{nil, {"application/pdf"}} {
+		content_served(t, "a PDF", content_headers_sent("Application/PDF", "", inline), "attachment")
 	}
 	if disposition := content_headers_sent("text/html", "page one.html", nil).Get("Content-Disposition"); disposition != "attachment; filename*=utf-8''page%20one.html" {
 		t.Errorf("a named download's disposition = %q", disposition)

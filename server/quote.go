@@ -336,18 +336,56 @@ func api_url_picture(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		author, _ := quote["author"].(map[string]any)
 		address, _ = author["avatar"].(string)
 	}
+	network, _ := quote["network"].(string)
+	return quote_picture_read(ctx, user, network, address), nil
+}
+
+// quote_picture_read fetches a picture at an address something on another
+// network named, as {type, body}: https (or http where development allows
+// private addresses), a raster image, at most quote_picture_maximum. None for
+// anything else.
+func quote_picture_read(ctx context.Context, user *User, network string, address string) sl.Value {
 	u, err := url.Parse(address)
 	if err != nil || u.Host == "" || u.Scheme != "https" && !(u.Scheme == "http" && url_allow_private) {
-		return sl.None, nil
+		return sl.None
 	}
-	network, _ := quote["network"].(string)
 	body, err := quote_picture_fetch(ctx, user, network, address)
 	if err != nil || len(body) == 0 || len(body) > quote_picture_maximum {
-		return sl.None, nil
+		return sl.None
 	}
 	kind := quote_picture_type(body)
 	if kind == "" {
+		return sl.None
+	}
+	return sl_encode(map[string]any{"type": kind, "body": body})
+}
+
+// mochi.account.picture(identifier) -> dict | None: The avatar of a person on
+// another network, fetched by this server, so a page showing the person never
+// has the reader's browser ask the person's server for it. The person is
+// looked up as mochi.account.resolve looks them up, under the same policy,
+// and the picture is the one their profile names, read as mochi.url.picture
+// reads one. Answers {type, body}, or None where the person cannot be looked
+// up, names no avatar, or the avatar is not a raster image of at most 4 MB
+func api_account_picture(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	if len(args) != 1 || len(kwargs) != 0 {
+		return sl_error(fn, "syntax: <identifier: string>")
+	}
+	user, ctx := resolve_caller(t)
+	if user == nil {
+		return sl_error(fn, "no user")
+	}
+	identifier, ok := sl.AsString(args[0])
+	if !ok {
+		return sl_error(fn, "invalid identifier")
+	}
+	identifier = strings.TrimSpace(identifier)
+	if resolve_allowed(user, identifier) != nil {
 		return sl.None, nil
 	}
-	return sl_encode(map[string]any{"type": kind, "body": body}), nil
+	r, err := author_resolve(ctx, identifier)
+	if err != nil || r == nil || r.Avatar == "" {
+		return sl.None, nil
+	}
+	return quote_picture_read(ctx, user, r.Network, r.Avatar), nil
 }

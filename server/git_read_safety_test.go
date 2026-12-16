@@ -277,6 +277,96 @@ func TestBlobWriteServesTheBytesAsHeld(t *testing.T) {
 	}
 }
 
+// TestBlobWriteAbortsAFailedDownload is #95: a file whose read fails after
+// bytes have gone out marks the action broken, so web_action_written aborts
+// the response, as mochi.git.archive's does, rather than ending it as a whole
+// file ends and leaving the client part of the file as the file.
+func TestBlobWriteAbortsAFailedDownload(t *testing.T) {
+	id, owner, repo, thread := read_env(t, "downloadcut")
+	data := make([]byte, 2*git_held_maximum)
+	rand.New(rand.NewSource(1)).Read(data)
+	blob := read_blob(t, repo, data)
+	read_branch(t, repo, "main", read_commit(t, repo, nil, read_tree(t, repo, object.TreeEntry{Name: "cut.bin", Mode: filemode.Regular, Hash: blob}), "cut"))
+	loose := git_loose_path(git_repo_path(owner, test_app, id), blob)
+	information, err := os.Stat(loose)
+	if err != nil {
+		t.Fatalf("CONTROL: the blob is not loose: %v", err)
+	}
+	// Loose objects are stored read-only.
+	if err := os.Chmod(loose, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(loose, information.Size()/2); err != nil {
+		t.Fatal(err)
+	}
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	action := &Action{web: c}
+	thread.SetLocal("action", action)
+	_, err = read_call(t, thread, api_git_blob_write, sl.String(id), sl.String("main"), sl.String("cut.bin"))
+	if err == nil || recorder.Body.Len() == 0 || recorder.Body.Len() >= len(data) {
+		t.Fatalf("CONTROL: the read did not fail part way: %v after %d bytes", err, recorder.Body.Len())
+	}
+	if !action.broken.Load() {
+		t.Error("THE POINT: a download whose read failed part way was not marked broken")
+	}
+}
+
+// TestArchiveCarriesAControlCharacterName is #98: git and its fsck take a name
+// holding a control character, as the Finder's "Icon\r" does, and the archive
+// carries it as its member's name rather than failing the whole archive. The
+// blob builtins read the file a listing names, where go-git's commit.File
+// refused its path.
+func TestArchiveCarriesAControlCharacterName(t *testing.T) {
+	id, repo, thread := read_env_repo(t, "archivecontrol")
+	tree := read_snapshot(t, repo, map[string]read_file{"Icon\r": read_text("icon"), "a.txt": read_text("a"), "folder/Icon\r": read_text("inner")})
+	hash := read_commit(t, repo, nil, tree, "icon")
+	read_branch(t, repo, "main", hash)
+	commit, err := repo.CommitObject(hash)
+	if err != nil {
+		t.Fatalf("commit object: %v", err)
+	}
+	for path, want := range map[string]string{"Icon\r": "icon", "folder/Icon\r": "inner", "a.txt": "a"} {
+		value, err := read_call(t, thread, api_git_blob_content, sl.String(id), sl.String("main"), sl.String(path))
+		if content, _ := sl.AsString(value); err != nil || content != want {
+			t.Errorf("THE POINT: blob.content of %q answered %v, %v; want %q", path, value, err, want)
+		}
+		value, err = read_call(t, thread, api_git_blob_get, sl.String(id), sl.String("main"), sl.String(path))
+		if err != nil || value == sl.None {
+			t.Errorf("THE POINT: blob.get of %q answered %v, %v", path, value, err)
+		}
+	}
+	for _, path := range []string{"missing", "folder", "a.txt/x", "folder/missing", ""} {
+		if value, err := read_call(t, thread, api_git_blob_get, sl.String(id), sl.String("main"), sl.String(path)); err == nil && value != sl.None {
+			t.Errorf("CONTROL: blob.get of %q answered %v, %v; want None", path, value, err)
+		}
+	}
+	root, err := commit.Tree()
+	if err != nil {
+		t.Fatalf("tree: %v", err)
+	}
+	var buffer bytes.Buffer
+	if err := git_archive_write_tar(&buffer, repo.Storer, root, "p/", time.Unix(0, 0)); err != nil {
+		t.Fatalf("THE POINT: the archive of a tree holding Icon\\r failed: %v", err)
+	}
+	names := map[string]bool{}
+	reader := tar.NewReader(&buffer)
+	for {
+		header, err := reader.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("read archive: %v", err)
+		}
+		names[header.Name] = true
+	}
+	if !names["p/Icon\r"] || !names["p/a.txt"] {
+		t.Errorf("THE POINT: the archive holds %v, want p/Icon\\r and p/a.txt", names)
+	}
+}
+
 // TestArchiveSkipsAnImplausibleSymlink. The archive writer reads a symlink's
 // target with Contents(), and a pusher can store any blob under symlink mode.
 // A target longer than any path the OS accepts is left out of the archive.
@@ -382,6 +472,79 @@ func read_copy(offset, size uint32) []byte {
 	return append([]byte{command}, operands...)
 }
 
+// read_alternating is a base over git_held_maximum, and a delta onto it of
+// one-byte copies alternating between its two ends, with the delta's result:
+// go-git's stream of the result goes back to the start of the base at every
+// other copy.
+func read_alternating() (base, result, delta []byte) {
+	base = make([]byte, 2<<20)
+	base[0], base[len(base)-1] = 'a', 'z'
+	result = append([]byte("hello"), base[1:1+0x10000]...)
+	instructions := append([]byte{5}, "hello"...)
+	instructions = append(instructions, read_copy(1, 0x10000)...)
+	for len(result) < 3<<19 {
+		result = append(result, 'z', 'a')
+		instructions = append(instructions, read_copy(uint32(len(base)-1), 1)...)
+		instructions = append(instructions, read_copy(0, 1)...)
+	}
+	delta = append(append(push_delta_size(uint64(len(base))), push_delta_size(uint64(len(result)))...), instructions...)
+	return base, result, delta
+}
+
+// TestPushWalkReadsADeltaThroughItsBase is #608: the walk of what a push
+// reaches (git_unconnected) read its pack's objects through go-git's reader,
+// so a pushed tree over git_held_maximum stored as read_alternating's delta
+// cost a core minutes on every push, with nothing to stop it. The pushed
+// pack's large deltas are read as a stored pack's are (git_chain), and the
+// read stops with the push's request.
+func TestPushWalkReadsADeltaThroughItsBase(t *testing.T) {
+	id, owner, _, _ := read_env(t, "pushedpatched")
+	base, result, delta := read_alternating()
+	staging, index := store_receive(t, git_repo_path(owner, test_app, id), push_delta_pack(t, base, delta), 0)
+	if index == nil {
+		t.Fatal("CONTROL: the push's pack was not kept whole")
+	}
+	hash := plumbing.ComputeHash(plumbing.BlobObject, result)
+	read := func(ctx context.Context) (plumbing.EncodedObject, []byte, error) {
+		t.Helper()
+		pushed, done, err := git_pushed_open(ctx, staging, index)
+		if err != nil {
+			t.Fatalf("git_pushed_open: %v", err)
+		}
+		defer done()
+		object, err := pushed.EncodedObject(plumbing.AnyObject, hash)
+		if err != nil {
+			t.Fatalf("the delta's result: %v", err)
+		}
+		// Fatal: read through go-git's stream it would run for hours.
+		if _, patched := object.(*git_pushed_patched); !patched {
+			t.Fatalf("THE POINT: a pushed delta over git_held_maximum was read by go-git's stream (%T)", object)
+		}
+		reader, err := object.Reader()
+		if err != nil {
+			return object, nil, err
+		}
+		defer reader.Close()
+		content, err := io.ReadAll(reader)
+		return object, content, err
+	}
+
+	started := time.Now()
+	_, content, err := read(context.Background())
+	if err != nil || !bytes.Equal(content, result) {
+		t.Fatalf("the pushed delta read back %d bytes (%v), not its %d", len(content), err, len(result))
+	}
+	if elapsed := time.Since(started); elapsed > 30*time.Second {
+		t.Errorf("THE POINT: reading the pushed delta took %v", elapsed)
+	}
+
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := read(ended); err == nil {
+		t.Error("THE POINT: a read of a pushed delta went on past the end of its push")
+	}
+}
+
 // TestBlobReadsADeltaThroughItsBase is #88: a file over git_held_maximum that
 // a pushed pack holds as a delta was read by go-git's stream, which went back
 // to the start of its base at every copy from before where the last ended,
@@ -391,17 +554,7 @@ func read_copy(offset, size uint32) []byte {
 // offsets each copy names, and the read stops when its call does.
 func TestBlobReadsADeltaThroughItsBase(t *testing.T) {
 	id, owner, repo, thread := read_env(t, "patched")
-	base := make([]byte, 2<<20)
-	base[0], base[len(base)-1] = 'a', 'z'
-	result := append([]byte("hello"), base[1:1+0x10000]...)
-	instructions := append([]byte{5}, "hello"...)
-	instructions = append(instructions, read_copy(1, 0x10000)...)
-	for len(result) < 3<<19 {
-		result = append(result, 'z', 'a')
-		instructions = append(instructions, read_copy(uint32(len(base)-1), 1)...)
-		instructions = append(instructions, read_copy(0, 1)...)
-	}
-	delta := append(append(push_delta_size(uint64(len(base))), push_delta_size(uint64(len(result)))...), instructions...)
+	base, result, delta := read_alternating()
 	store_push(t, git_repo_path(owner, test_app, id), push_delta_pack(t, base, delta), 0)
 
 	// A tree naming the delta's result, which is stored nowhere else.
@@ -2249,6 +2402,82 @@ func TestTreeListsADirectoryInPages(t *testing.T) {
 		t.Errorf("THE POINT: the pages listed %v, want %v", paged, whole)
 	}
 
+	// #94: pages of one, each asked from the last one's next, list sub.c and
+	// the directory sub, which git orders after it, once each.
+	page := func(after string, limit int) (names []string, next string, more bool) {
+		value, err := api_git_tree(thread, nil, sl.Tuple{sl.String(id), sl.String("main"), sl.None},
+			[]sl.Tuple{{sl.String("after"), sl.String(after)}, {sl.String("limit"), sl.MakeInt(limit)}})
+		if err != nil {
+			t.Fatalf("page: %v", err)
+		}
+		answer := read_dict(t, value)
+		for _, entry := range answer["entries"].([]any) {
+			names = append(names, entry.(map[string]any)["name"].(string))
+		}
+		next, _ = answer["next"].(string)
+		return names, next, answer["more"] == true
+	}
+	paged = nil
+	after = "f23"
+	for pages := 0; ; pages++ {
+		if pages > 5 {
+			t.Fatal("THE POINT: the pages of one never ended")
+		}
+		names, next, more := page(after, 1)
+		paged = append(paged, names...)
+		after = next
+		if !more {
+			break
+		}
+	}
+	if fmt.Sprint(paged) != "[f24 sub.c sub]" {
+		t.Errorf("THE POINT: pages of one from each next listed %v, want [f24 sub.c sub]", paged)
+	}
+
+	// A cursor naming a file removed since: the entries git orders between
+	// "name" and "name/" come next, not after "name/".
+	removed := read_tree(t, repo,
+		object.TreeEntry{Name: "README-old", Mode: filemode.Regular, Hash: blob},
+		object.TreeEntry{Name: "README.md", Mode: filemode.Regular, Hash: blob},
+		object.TreeEntry{Name: "zeta", Mode: filemode.Regular, Hash: blob})
+	read_branch(t, repo, "main", read_commit(t, repo, nil, removed, "removed"))
+	if names, _, _ := page("README", 10); fmt.Sprint(names) != "[README-old README.md zeta]" {
+		t.Errorf("THE POINT: the page after the removed README listed %v, want [README-old README.md zeta]", names)
+	}
+
+	// #97: a tree stored out of git's order, as one pushed before pushes were
+	// checked may be, pages through whole and ends, in the order stored.
+	unsorted := repo.Storer.NewEncodedObject()
+	if err := (push_raw_tree{
+		{Name: "z", Mode: filemode.Regular, Hash: blob},
+		{Name: "a", Mode: filemode.Regular, Hash: blob},
+		{Name: "b", Mode: filemode.Regular, Hash: blob},
+	}).Encode(unsorted); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := repo.Storer.SetEncodedObject(unsorted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read_branch(t, repo, "main", read_commit(t, repo, nil, stored, "unsorted"))
+	paged = nil
+	after = ""
+	for pages := 0; ; pages++ {
+		if pages > 5 {
+			t.Fatalf("THE POINT: the pages of an unsorted tree never ended: %v", paged)
+		}
+		names, next, more := page(after, 1)
+		paged = append(paged, names...)
+		after = next
+		if !more {
+			break
+		}
+	}
+	if fmt.Sprint(paged) != "[z a b]" {
+		t.Errorf("THE POINT: pages of an unsorted tree listed %v, want [z a b]", paged)
+	}
+	read_branch(t, repo, "main", read_commit(t, repo, nil, read_tree(t, repo, entries...), "many"))
+
 	value, err = read_call(t, thread, api_git_tree, sl.String(id), sl.String("main"), sl.String("sub"))
 	if err != nil || fmt.Sprint(names(value)) != "[inside]" {
 		t.Errorf("a listing of sub answered %v, %v", value, err)
@@ -2537,10 +2766,13 @@ func TestMergeRefusesATargetThatIsNoBranch(t *testing.T) {
 		t.Fatalf("tag: %v", err)
 	}
 
-	_, err := read_call(t, thread, api_git_merge_perform, sl.String(id), sl.String("feature"), sl.String("v1"),
+	value, err := read_call(t, thread, api_git_merge_perform, sl.String(id), sl.String("feature"), sl.String("v1"),
 		sl.String("merge"), sl.String("Merger"), sl.String("merger@example.com"))
-	if err == nil {
-		t.Error("a merge into a tag was performed")
+	if err != nil {
+		t.Fatalf("a merge into a tag raised %v, want it answered", err)
+	}
+	if answer := read_dict(t, value); answer["success"] != false || answer["error"] != "errors.target_not_found" {
+		t.Errorf("a merge into a tag answered %v, want errors.target_not_found", answer)
 	}
 	if _, err := os.Stat(filepath.Join(git_repo_path(owner, test_app, id), "refs", "heads", "v1")); !os.IsNotExist(err) {
 		t.Errorf("THE POINT: a merge into a tag left refs/heads/v1 behind (%v)", err)
@@ -2551,6 +2783,53 @@ func TestMergeRefusesATargetThatIsNoBranch(t *testing.T) {
 	}
 	if err := references.ForEach(func(*plumbing.Reference) error { return nil }); err != nil {
 		t.Errorf("listing references after a merge into a tag: %v", err)
+	}
+}
+
+// TestMergeAnswersWhatItCannotMerge. merge.perform raised for a source that
+// resolves to no commit, a target that is no branch and two branches with no
+// history in common, which an app cannot catch: an event acting on a remote
+// request ended with no answer for the requester, and core warned the
+// administrator of each. Each is answered, as a conflict is, by every method.
+func TestMergeAnswersWhatItCannotMerge(t *testing.T) {
+	id, repo, thread := read_env_repo(t, "mergeanswers")
+	tree := read_snapshot(t, repo, map[string]read_file{"a": read_text("a")})
+	base := read_commit(t, repo, nil, tree, "base")
+	feature := read_commit(t, repo, []plumbing.Hash{base}, read_snapshot(t, repo, map[string]read_file{"a": read_text("b")}), "feature")
+	other := read_commit(t, repo, nil, read_snapshot(t, repo, map[string]read_file{"z": read_text("z")}), "unrelated")
+	read_branch(t, repo, "main", base)
+	read_branch(t, repo, "feature", feature)
+	read_branch(t, repo, "other", other)
+	if err := repo.Storer.SetReference(plumbing.NewHashReference(plumbing.NewTagReferenceName("tree"), tree)); err != nil {
+		t.Fatalf("tag: %v", err)
+	}
+
+	for _, test := range []struct {
+		source, target, want string
+	}{
+		{"gone", "main", "errors.source_not_found"},
+		{"tree", "main", "errors.source_not_found"},
+		{"feature", "gone", "errors.target_not_found"},
+		{"feature", "a..b", "errors.target_not_found"},
+		{"other", "main", "errors.no_common_ancestor"},
+	} {
+		for _, method := range []string{"merge", "squash", "rebase"} {
+			value, err := read_call(t, thread, api_git_merge_perform, sl.String(id), sl.String(test.source), sl.String(test.target),
+				sl.String(method), sl.String("Merger"), sl.String("merger@example.com"), sl.String(method))
+			if err != nil {
+				t.Errorf("THE POINT: a %s of %s into %s raised %v, want %s answered", method, test.source, test.target, err, test.want)
+				continue
+			}
+			if answer := read_dict(t, value); answer["success"] != false || answer["error"] != test.want {
+				t.Errorf("a %s of %s into %s answered %v, want %s", method, test.source, test.target, answer, test.want)
+			}
+		}
+	}
+	if tip := read_resolve(t, repo, "main"); *tip != base {
+		t.Error("a refused merge moved main")
+	}
+	if answer := read_merge(t, thread, id, "feature", "main", "merge"); answer["success"] != true {
+		t.Errorf("CONTROL: a merge of related branches answered %v", answer)
 	}
 }
 

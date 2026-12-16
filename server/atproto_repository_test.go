@@ -35,6 +35,7 @@ import (
 	"github.com/ipfs/go-cid"
 	"github.com/ipld/go-car"
 	carutil "github.com/ipld/go-car/util"
+	sl "go.starlark.net/starlark"
 )
 
 // repository_test_post is a post record saying text.
@@ -775,6 +776,13 @@ func TestRepositoryCommitNormalised(t *testing.T) {
 	repository_commit_size = 6000
 	r = repository_get(alice, "b1")
 	after = stream_last()
+	repository_trees_lock.Lock()
+	before := repository_trees[repository_tree_key(alice, "b1")]
+	repository_trees_lock.Unlock()
+	if before == nil {
+		t.Fatal("CONTROL: no tree kept before the change")
+	}
+	kept := before.tree
 	ops = nil
 	for i := range 6 {
 		ops = append(ops, repository_test_operation(t, fmt.Sprintf("app.bsky.feed.post/3b%d", i), strings.Repeat(strconv.Itoa(i), 1500)))
@@ -794,6 +802,21 @@ func TestRepositoryCommitNormalised(t *testing.T) {
 		t.Errorf("THE POINT: six large records went as %d commits carrying %d", len(commits), carried)
 	}
 	repository_test_chain(t, commits, r.root, r.rev)
+	// The kept tree is changed in place, each part given up undone, so it
+	// stands at the root committed.
+	repository_trees_lock.Lock()
+	held := repository_trees[repository_tree_key(alice, "b1")]
+	repository_trees_lock.Unlock()
+	if held == nil {
+		t.Fatal("CONTROL: no tree kept after the change")
+	}
+	if held.tree != kept {
+		t.Error("THE POINT: the change was made on a copy of the kept tree")
+	}
+	copied := held.tree.Copy()
+	if root, err := copied.RootCID(); err != nil || root.String() != repository_get(alice, "b1").root || held.root != root.String() {
+		t.Errorf("THE POINT: the kept tree stands at %v (%v), the repository at %s", root, err, repository_get(alice, "b1").root)
+	}
 	repository_commit_size = saved_size
 
 	r = repository_get(alice, "b1")
@@ -1711,6 +1734,14 @@ func TestAtprotoSyncDeactivatedOwn(t *testing.T) {
 		db_open("db/users.db").exec("update users set role=? where uid='u-root'", name)
 	}
 	t.Cleanup(func() { role("administrator") })
+	upload, err := api_account_upload(atproto_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("b1"), sl.Bytes("\x89PNG\r\n\x1a\nimage"), sl.String("image/png")}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob, _ := sl_decode_map(upload)["id"].(string)
+	if w := repository_test_read(t, "/xrpc/com.atproto.sync.getBlob?did="+did+"&cid="+blob, ""); w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "public, max-age=31536000, immutable" {
+		t.Errorf("a blob of a repository served to anyone = %d, Cache-Control %q", w.Code, w.Header().Get("Cache-Control"))
+	}
 	if err := db_user_brief(alice, "user").account_data_set("b1", map[string]any{"deactivated": true}); err != nil {
 		t.Fatal(err)
 	}
@@ -1718,8 +1749,13 @@ func TestAtprotoSyncDeactivatedOwn(t *testing.T) {
 		"/xrpc/com.atproto.sync.getRepo?did=" + did,
 		"/xrpc/com.atproto.sync.getLatestCommit?did=" + did,
 		"/xrpc/com.atproto.sync.getRecord?did=" + did + "&collection=app.bsky.actor.profile&rkey=self",
+		"/xrpc/com.atproto.sync.getBlob?did=" + did + "&cid=" + blob,
 	}
 	role("user")
+	// Served to the account alone, its blob is kept by no cache.
+	if w := repository_test_read(t, paths[3], own); w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "private, no-store" {
+		t.Errorf("THE POINT: a blob of a deactivated repository, read by the account itself = %d, Cache-Control %q", w.Code, w.Header().Get("Cache-Control"))
+	}
 	for _, path := range paths {
 		for _, reader := range []struct{ name, token string }{{"anyone", ""}, {"another account", other}} {
 			if w := repository_test_read(t, path, reader.token); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "RepoDeactivated") {

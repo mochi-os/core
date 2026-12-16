@@ -14,9 +14,11 @@ package main
 
 import (
 	"archive/zip"
+	"bufio"
 	"context"
 	"crypto/ed25519"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1041,11 +1043,16 @@ func restore_entities(uid string, account export_account, keys map[string]string
 		warn("Restore refusing the bundle for user %q: it holds no single person entity", uid)
 		return false
 	}
-	for _, e := range account.Entities {
+	for i, e := range account.Entities {
 		private := keys[e.ID]
 		if private == "" {
 			continue
 		}
+		// A name is held to what entity_create writes ("display"), less the
+		// format characters a name kept before they were refused may hold,
+		// which are taken out rather than refusing the restore.
+		e.Name = display_strip(e.Name)
+		account.Entities[i].Name = e.Name
 		// Derive the identity from the key rather than believing the bundle. Only
 		// the primary is covered by the manifest signature, and the signing key is
 		// itself in the bundle, so a user editing their own user.json could
@@ -1088,7 +1095,7 @@ func restore_entities(uid string, account export_account, keys map[string]string
 // entity_create sets - none for the person, the person for every other.
 func restore_entity_invalid(e export_entity, primary string) string {
 	switch {
-	case !valid(e.Name, "name"):
+	case !valid(e.Name, "display"):
 		return "invalid name"
 	case !valid(e.Class, "constant"):
 		return "invalid class"
@@ -2254,12 +2261,151 @@ func restore_metadata_limit(name string) int64 {
 	return restore_metadata_maximum
 }
 
+// restore_directory_maximum bounds a bundle's zip central directory, which
+// zip.OpenReader holds whole in memory: room for restore_entries_maximum
+// entries with names of over 600 bytes.
+const restore_directory_maximum = 64 << 20
+
+// restore_directory_scan reads a zip's central directory as archive/zip's
+// reader will (Reader.init: the end record, the zip64 one it points to, then
+// header after header from the directory's start until one is not a header),
+// keeping nothing, and refuses it past restore_entries_maximum entries or
+// restore_directory_maximum bytes. zip.OpenReader builds a File for every
+// record before it returns, so a count tested after it bounds nothing: the
+// 2 GiB a bundle may be holds some 45 million empty 46-byte records, about
+// 10 GB of heap. A directory that is not where its end record says (an
+// archive behind a prefix, which the reader would go looking for) is
+// refused, as no export writes one.
+func restore_directory_scan(path string) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	size := info.Size()
+	malformed := fmt.Errorf("bundle is not a zip archive")
+
+	// The end record: the last signature in the final kilobyte, else in the
+	// final 65 KiB, whose comment fits (archive/zip findSignatureInBlock).
+	end := int64(-1)
+	var block []byte
+	for _, length := range []int64{1024, 65 * 1024} {
+		length = min(length, size)
+		block = make([]byte, length)
+		if _, err := file.ReadAt(block, size-length); err != nil && err != io.EOF {
+			return err
+		}
+		found := -1
+		for i := len(block) - 22; i >= 0; i-- {
+			if binary.LittleEndian.Uint32(block[i:]) == 0x06054b50 {
+				if i+22+int(binary.LittleEndian.Uint16(block[i+20:])) <= len(block) {
+					found = i
+				}
+				break
+			}
+		}
+		if found >= 0 {
+			end = size - length + int64(found)
+			block = block[found:]
+			break
+		}
+		if length == size {
+			break
+		}
+	}
+	if end < 0 {
+		return malformed
+	}
+	records := uint64(binary.LittleEndian.Uint16(block[10:]))
+	length := uint64(binary.LittleEndian.Uint32(block[12:]))
+	offset := uint64(binary.LittleEndian.Uint32(block[16:]))
+
+	// The zip64 end record, where the locator before the end record names
+	// one (archive/zip findDirectory64End and readDirectory64End).
+	if records == 0xffff || length == 0xffff || offset == 0xffffffff {
+		if locator := end - 20; locator >= 0 {
+			buffer := make([]byte, 20)
+			if _, err := file.ReadAt(buffer, locator); err != nil {
+				return err
+			}
+			position := binary.LittleEndian.Uint64(buffer[8:])
+			if binary.LittleEndian.Uint32(buffer) == 0x07064b50 && binary.LittleEndian.Uint32(buffer[4:]) == 0 && binary.LittleEndian.Uint32(buffer[16:]) == 1 {
+				if position > 1<<63-1 {
+					return malformed
+				}
+				buffer = make([]byte, 56)
+				if _, err := file.ReadAt(buffer, int64(position)); err != nil {
+					return err
+				}
+				if binary.LittleEndian.Uint32(buffer) != 0x06064b50 {
+					return malformed
+				}
+				end = int64(position)
+				records = binary.LittleEndian.Uint64(buffer[32:])
+				length = binary.LittleEndian.Uint64(buffer[40:])
+				offset = binary.LittleEndian.Uint64(buffer[48:])
+			}
+		}
+	}
+	// The reader makes room for the count the end record declares before it
+	// reads a record.
+	if records > restore_entries_maximum {
+		return fmt.Errorf("bundle has too many entries in its zip directory (limit %d)", restore_entries_maximum)
+	}
+	if length > restore_directory_maximum {
+		return fmt.Errorf("bundle's zip directory exceeds %d bytes", restore_directory_maximum)
+	}
+	if offset > 1<<63-1 || int64(offset) >= size || end-int64(length)-int64(offset) != 0 {
+		return malformed
+	}
+
+	// Each header as the reader takes it: 46 bytes, then a name, an extra
+	// field and a comment of the lengths it gives. The reader goes on past the
+	// declared size and count, to the first that is not a header.
+	reader := bufio.NewReader(io.NewSectionReader(file, int64(offset), size-int64(offset)))
+	header := make([]byte, 46)
+	count, total := 0, int64(0)
+	for {
+		if _, err := io.ReadFull(reader, header); err != nil {
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				return nil
+			}
+			return err
+		}
+		if binary.LittleEndian.Uint32(header) != 0x02014b50 {
+			return nil
+		}
+		rest := int64(binary.LittleEndian.Uint16(header[28:])) + int64(binary.LittleEndian.Uint16(header[30:])) + int64(binary.LittleEndian.Uint16(header[32:]))
+		if copied, err := io.CopyN(io.Discard, reader, rest); copied < rest {
+			if err == nil || err == io.EOF {
+				return nil
+			}
+			return err
+		}
+		count++
+		total += 46 + rest
+		if count > restore_entries_maximum {
+			return fmt.Errorf("bundle has too many entries in its zip directory (limit %d)", restore_entries_maximum)
+		}
+		if total > restore_directory_maximum {
+			return fmt.Errorf("bundle's zip directory exceeds %d bytes", restore_directory_maximum)
+		}
+	}
+}
+
 // restore_unzip extracts zip_path into dest and returns the bundle root
 // (the single top-level directory inside the archive). Guards against path
 // traversal in entry names and against decompression-bomb exhaustion (total
 // decompressed bytes capped at maximum_bytes, entry count at restore_entries_maximum,
 // each metadata file at restore_metadata_limit).
 func restore_unzip(zip_path, dest string, maximum_bytes int64) (string, error) {
+	if err := restore_directory_scan(zip_path); err != nil {
+		return "", err
+	}
 	r, err := zip.OpenReader(zip_path)
 	if err != nil {
 		return "", err

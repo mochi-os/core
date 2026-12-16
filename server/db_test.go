@@ -1726,11 +1726,12 @@ func TestExistsReportsAFailedRead(t *testing.T) {
 	}
 }
 
-// TestDatabaseParametersRefuseATupleBesideOthers. A peer's array arrives as a
-// tuple; spread where an app passed it as one value, it shifts every later
-// parameter into the next column, and an empty tuple elsewhere keeps the
-// count the driver checks, so the write lands in another row's columns.
-func TestDatabaseParametersRefuseATupleBesideOthers(t *testing.T) {
+// TestDatabaseParametersRefuseASequenceBesideOthers. A peer's array arrives as
+// a tuple, and one an app decoded itself as a list; spread where an app passed
+// it as one value, it shifts every later parameter into the next column, and
+// an empty one elsewhere keeps the count the driver checks, so the write lands
+// in another row's columns.
+func TestDatabaseParametersRefuseASequenceBesideOthers(t *testing.T) {
 	both := sl.Tuple{sl.String("a"), sl.String("b")}
 	if _, err := db_parameters(sl.Tuple{sl.String("crm"), both, sl.Tuple{}, sl.String("name")}); err == nil {
 		t.Error("THE POINT: a tuple beside other parameters was spread into them")
@@ -1739,8 +1740,17 @@ func TestDatabaseParametersRefuseATupleBesideOthers(t *testing.T) {
 		t.Error("THE POINT: an empty tuple beside another parameter was taken as no parameters")
 	}
 
-	// A list or tuple alone is the parameter list, and a list the caller
-	// built is spread in place beside other values, as before.
+	// A list is refused beside other values as a tuple is: an app's own
+	// json.decode answers a JSON array as a list, which spread there shifts
+	// the parameters after it exactly as a peer's tuple did.
+	if _, err := db_parameters(sl.Tuple{sl.String("crm"), sl.NewList([]sl.Value{sl.String("x"), sl.String("y")}), sl.NewList(nil), sl.MakeInt(3)}); err == nil {
+		t.Error("THE POINT: a list beside other parameters was spread into them")
+	}
+	if _, err := db_parameters(sl.Tuple{sl.NewList(nil), sl.String("crm")}); err == nil {
+		t.Error("THE POINT: an empty list beside another parameter was taken as no parameters")
+	}
+
+	// A list or tuple alone is the parameter list.
 	alone, err := db_parameters(sl.Tuple{both})
 	if err != nil || len(alone) != 2 || alone[0] != "a" || alone[1] != "b" {
 		t.Errorf("control: a tuple alone gave %v, %v; want [a b]", alone, err)
@@ -1748,10 +1758,6 @@ func TestDatabaseParametersRefuseATupleBesideOthers(t *testing.T) {
 	listed, err := db_parameters(sl.Tuple{sl.NewList([]sl.Value{sl.String("a"), sl.MakeInt(1)})})
 	if err != nil || len(listed) != 2 {
 		t.Errorf("control: a list alone gave %v, %v; want two parameters", listed, err)
-	}
-	spread, err := db_parameters(sl.Tuple{sl.String("crm"), sl.NewList([]sl.Value{sl.String("x"), sl.String("y")}), sl.MakeInt(3)})
-	if err != nil || len(spread) != 4 || spread[0] != "crm" || spread[1] != "x" || spread[2] != "y" {
-		t.Errorf("control: a list beside other values gave %v, %v; want [crm x y 3]", spread, err)
 	}
 	scalars, err := db_parameters(sl.Tuple{sl.String("crm"), sl.MakeInt(2), sl.None})
 	if err != nil || len(scalars) != 3 {

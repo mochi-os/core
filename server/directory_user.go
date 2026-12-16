@@ -103,13 +103,16 @@ func directory_user_confirm(user *User, entity string, peer string) {
 	if db == nil {
 		return
 	}
+	// Background writes: this and directory_user_forget run only from queue
+	// resolution, on the Sender's and the queue's goroutines, where a failed
+	// write must cost the route's update, not the process.
 	now_ts := now()
-	db.exec("update directory set seen=? where entity=? and peer=? and seen <= ?",
+	db.exec_bg("directory confirm", "update directory set seen=? where entity=? and peer=? and seen <= ?",
 		now_ts, entity, peer, now_ts-directory_user_refresh)
 	// Outside the seen throttle deliberately: a relationship whose only delivery
 	// fell inside the refresh window would never be marked, and the cap would then
 	// evict exactly the quiet counterpart it must protect.
-	db.exec("update directory set confirmed=? where entity=? and peer=? and confirmed=0",
+	db.exec_bg("directory confirm", "update directory set confirmed=? where entity=? and peer=? and confirmed=0",
 		now_ts, entity, peer)
 }
 
@@ -126,7 +129,7 @@ func directory_user_forget(user *User, entity string, peer string) {
 	if db == nil {
 		return
 	}
-	db.exec("delete from directory where entity=? and peer=?", entity, peer)
+	db.exec_bg("directory forget", "delete from directory where entity=? and peer=?", entity, peer)
 }
 
 // directory_user_peers returns the peers `user` has learned for `entity`,

@@ -55,14 +55,8 @@ func TestUnrecognisedErrorsStayTransient(t *testing.T) {
 // collapse to one outbound resync request. Repeats the call 50 times
 // from a tight loop; only the first should return true.
 func TestBroadcastResyncThrottleBurstDedup(t *testing.T) {
-	broadcast_resync_lock.Lock()
-	broadcast_resync_inflight = map[string]int64{}
-	broadcast_resync_lock.Unlock()
-	defer func() {
-		broadcast_resync_lock.Lock()
-		broadcast_resync_inflight = map[string]int64{}
-		broadcast_resync_lock.Unlock()
-	}()
+	broadcast_bounds_reset()
+	defer broadcast_bounds_reset()
 
 	got := 0
 	for i := 0; i < 50; i++ {
@@ -78,14 +72,8 @@ func TestBroadcastResyncThrottleBurstDedup(t *testing.T) {
 // TestBroadcastResyncClearUnlocksImmediately - clearing the in-flight flag lets
 // the next request fire without waiting out any time window.
 func TestBroadcastResyncClearUnlocksImmediately(t *testing.T) {
-	broadcast_resync_lock.Lock()
-	broadcast_resync_inflight = map[string]int64{}
-	broadcast_resync_lock.Unlock()
-	defer func() {
-		broadcast_resync_lock.Lock()
-		broadcast_resync_inflight = map[string]int64{}
-		broadcast_resync_lock.Unlock()
-	}()
+	broadcast_bounds_reset()
+	defer broadcast_bounds_reset()
 
 	if !broadcast_resync_throttle("u1", "feeds", "p1", "e1", "k1") {
 		t.Fatal("first call must pass")
@@ -103,14 +91,8 @@ func TestBroadcastResyncClearUnlocksImmediately(t *testing.T) {
 // bursts on one stream don't block requests on another, a second sender of
 // the same key on the same peer included.
 func TestBroadcastResyncThrottleIndependentTags(t *testing.T) {
-	broadcast_resync_lock.Lock()
-	broadcast_resync_inflight = map[string]int64{}
-	broadcast_resync_lock.Unlock()
-	defer func() {
-		broadcast_resync_lock.Lock()
-		broadcast_resync_inflight = map[string]int64{}
-		broadcast_resync_lock.Unlock()
-	}()
+	broadcast_bounds_reset()
+	defer broadcast_bounds_reset()
 
 	if !broadcast_resync_throttle("u1", "feeds", "p1", "e1", "k1") {
 		t.Error("u1/p1/e1/k1 first call must pass")

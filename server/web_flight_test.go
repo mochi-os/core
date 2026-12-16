@@ -27,14 +27,20 @@ import (
 
 // flight_request runs one request from an address through the in-flight
 // middleware, and reports its status and the address's count while the
-// handler ran.
-func flight_request(t *testing.T, address string, upgrade bool) (int, int) {
+// handler ran. upgrade sends an Upgrade header; accepted has the handler take
+// the connection over as a websocket handler does (rate_limit_flight_leave,
+// twice, as a handler and its deferred path might), before the count is read.
+func flight_request(t *testing.T, address string, upgrade, accepted bool) (int, int) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	during := -1
 	engine := gin.New()
 	engine.Use(rate_limit_flight_middleware)
 	engine.GET("/", func(c *gin.Context) {
+		if accepted {
+			rate_limit_flight_leave(c)
+			rate_limit_flight_leave(c)
+		}
 		rate_limit_flight.lock.Lock()
 		during = rate_limit_flight.count[address]
 		rate_limit_flight.lock.Unlock()
@@ -48,6 +54,13 @@ func flight_request(t *testing.T, address string, upgrade bool) (int, int) {
 	recorder := httptest.NewRecorder()
 	engine.ServeHTTP(recorder, request)
 	return recorder.Code, during
+}
+
+// flight_held is the count of requests in flight from address.
+func flight_held(address string) int {
+	rate_limit_flight.lock.Lock()
+	defer rate_limit_flight.lock.Unlock()
+	return rate_limit_flight.count[address]
 }
 
 // An address with its maximum in flight is refused another request, counted
@@ -66,30 +79,65 @@ func TestFlightBoundsRequestsInFlight(t *testing.T) {
 			t.Fatalf("request %d of %d refused below the maximum", i+1, rate_limit_flight_maximum)
 		}
 	}
-	if code, _ := flight_request(t, address, false); code != http.StatusTooManyRequests {
+	if code, _ := flight_request(t, address, false, false); code != http.StatusTooManyRequests {
 		t.Errorf("THE POINT: a request from an address with %d in flight got %d, want 429", rate_limit_flight_maximum, code)
 	}
-	// A websocket is held for its connection's life by design, and is bounded
-	// per user, so it is not refused or counted.
-	if code, during := flight_request(t, address, true); code != http.StatusOK || during != rate_limit_flight_maximum {
-		t.Errorf("an upgrade at the maximum got %d, counted %d in flight; want it through, uncounted", code, during)
+	// An Upgrade header exempts nothing by itself: any request may carry one,
+	// and nothing upgrades a POST with a trickling body.
+	if code, _ := flight_request(t, address, true, false); code != http.StatusTooManyRequests {
+		t.Errorf("THE POINT: a request with an Upgrade header from an address with %d in flight got %d, want 429", rate_limit_flight_maximum, code)
 	}
 
 	rate_limit_flight_release(address)
-	code, during := flight_request(t, address, false)
+	code, during := flight_request(t, address, false, false)
 	if code != http.StatusOK || during != rate_limit_flight_maximum {
 		t.Errorf("with a place free a request got %d and counted %d during its handler, want 200 and %d", code, during, rate_limit_flight_maximum)
 	}
-	rate_limit_flight.lock.Lock()
-	after := rate_limit_flight.count[address]
-	rate_limit_flight.lock.Unlock()
-	if after != rate_limit_flight_maximum-1 {
+	if after := flight_held(address); after != rate_limit_flight_maximum-1 {
 		t.Errorf("THE POINT: after the request returned the address holds %d in flight, want %d: a finished request was not released", after, rate_limit_flight_maximum-1)
+	}
+	// An upgrade not taken over is counted to its end like any other.
+	if code, during := flight_request(t, address, true, false); code != http.StatusOK || during != rate_limit_flight_maximum || flight_held(address) != rate_limit_flight_maximum-1 {
+		t.Errorf("an upgrade nothing took over got %d and counted %d during its handler, %d after; want 200, %d and %d", code, during, flight_held(address), rate_limit_flight_maximum, rate_limit_flight_maximum-1)
+	}
+	// A websocket is held for its connection's life by design, and is bounded
+	// per user: once accepted it gives its place back, once only.
+	if code, during := flight_request(t, address, true, true); code != http.StatusOK || during != rate_limit_flight_maximum-1 || flight_held(address) != rate_limit_flight_maximum-1 {
+		t.Errorf("an accepted websocket got %d and counted %d once accepted, %d after; want 200, %d and %d", code, during, flight_held(address), rate_limit_flight_maximum-1, rate_limit_flight_maximum-1)
 	}
 
 	// Another address is not affected.
-	if code, _ := flight_request(t, "192.0.2.8", false); code != http.StatusOK {
+	if code, _ := flight_request(t, "192.0.2.8", false, false); code != http.StatusOK {
 		t.Errorf("another address got %d, want 200", code)
+	}
+}
+
+// Every handler that accepts a websocket on a request the in-flight count
+// covers gives its place back once accepted: the connection is held for its
+// life by design. The 443 bridge (fallback_middleware) runs ahead of the
+// count, so it holds none.
+func TestFlightWebsocketsLeaveOnceAccepted(t *testing.T) {
+	for _, site := range []struct{ file, function, accept string }{
+		{"websockets.go", "func websocket_connection(", "ws, err := websocket.Accept(c.Writer, c.Request, accept)\n\tif err != nil {\n\t\treturn\n\t}\n\trate_limit_flight_leave(c)"},
+		{"mastodon_streaming.go", "func mastodon_streaming(", "ws, err := websocket.Accept(c.Writer, c.Request, accept)\n\t\tif err != nil {\n\t\t\treturn\n\t\t}\n\t\trate_limit_flight_leave(c)"},
+		{"atproto.go", "func atproto_subscribe(", "ws, err := websocket.Accept(c.Writer, c.Request, &websocket.AcceptOptions{InsecureSkipVerify: true})\n\tif err != nil {\n\t\treturn\n\t}\n\trate_limit_flight_leave(c)"},
+		{"transports.go", "func xmpp_websocket_serve(", "conn, err := websocket.Accept(c.Writer, c.Request, &websocket.AcceptOptions{Subprotocols: []string{\"xmpp\"}, InsecureSkipVerify: true})\n\tif err != nil {\n\t\treturn\n\t}\n\trate_limit_flight_leave(c)"},
+	} {
+		source, err := os.ReadFile(site.file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body := static_function_source(t, string(source), site.function); !strings.Contains(body, site.accept) {
+			t.Errorf("THE POINT: %s in %s does not give its in-flight place back once the websocket is accepted", site.function, site.file)
+		}
+	}
+	source, err := os.ReadFile("web.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	setup := string(source)
+	if bridge, flight := strings.Index(setup, "r.Use(fallback_middleware)"), strings.Index(setup, "r.Use(rate_limit_flight_middleware)"); bridge < 0 || flight < bridge {
+		t.Errorf("the 443 bridge does not run ahead of the in-flight count: bridge@%d flight@%d", bridge, flight)
 	}
 }
 
@@ -143,6 +191,97 @@ func TestRequestBodyDeadline(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the upload was never read to its end")
+	}
+}
+
+// A multipart body an anonymous caller sends to a public action is held to
+// the general ceiling, and so to its deadline: one that keeps arriving a byte
+// at a time is refused once the deadline passes, the action not run, where it
+// was left the idle bound alone. And the body is read before the app's
+// databases are opened, so a body still arriving holds no handle.
+func TestActionMultipartKeepsTheDeadline(t *testing.T) {
+	load_core_labels()
+	idle, deadline := web_body_idle, web_body_deadline
+	web_body_idle, web_body_deadline = 5*time.Second, 600*time.Millisecond
+	t.Cleanup(func() { web_body_idle, web_body_deadline = idle, deadline })
+	app := request_app(t, "def action_write(a):\n    return {\"ran\": True}\n", map[string]AppAction{
+		"-/write": {Function: "action_write", Public: true},
+	})
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	engine.Use(web_body_limit)
+	engine.POST("/requesttest/-/write", func(c *gin.Context) {
+		web_action(c, app, "-/write", nil, routing_class)
+	})
+	server := httptest.NewServer(engine)
+	t.Cleanup(server.Close)
+
+	connection, err := net.Dial("tcp", strings.TrimPrefix(server.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { connection.Close() })
+	const length = 60
+	fmt.Fprintf(connection, "POST /requesttest/-/write HTTP/1.1\r\nHost: test\r\nAccept: application/json\r\nContent-Type: multipart/form-data; boundary=x\r\nContent-Length: %d\r\n\r\n", length)
+	go func() {
+		for i := 0; i < length; i++ {
+			if _, err := connection.Write([]byte("a")); err != nil {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}()
+	connection.SetReadDeadline(time.Now().Add(2500 * time.Millisecond))
+	answer, _ := io.ReadAll(io.LimitReader(connection, 4096))
+	if !strings.HasPrefix(string(answer), "HTTP/1.1 400") || strings.Contains(string(answer), "ran") {
+		t.Errorf("THE POINT: an anonymous multipart body that took 3 s against a 600 ms deadline was answered %.120q within 2.5 s, want 400 with the action not run", answer)
+	}
+
+	source, err := os.ReadFile("web.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := static_function_source(t, string(source), "func web_action(")
+	parsed := strings.Index(body, "c.Request.ParseMultipartForm(web_multipart_memory)")
+	opened := strings.Index(body, "user.db = db_app(user, a)")
+	if parsed < 0 || opened < parsed {
+		t.Errorf("THE POINT: web_action opens the app's databases before the multipart body has arrived: parsed@%d opened@%d", parsed, opened)
+	}
+	if !strings.Contains(body, "body := web_body_uncapped(c)\n\t\tif maximum > web_body_maximum+web_multipart_framing {\n\t\t\tbody = web_body_original(c)\n\t\t}") {
+		t.Error("web_action does not lift the deadline only for a body its quota gives more room")
+	}
+}
+
+// A file the shell saves for a page is fetched by a link marked _download=1,
+// and that request is refused a redirect its action answers, which the top
+// window would follow with the user's cookie; the marker is taken out of the
+// query the action reads. Without the marker the redirect stands, and a
+// marked request the action answers with the file is served.
+func TestActionShellDownloadIsRefusedARedirect(t *testing.T) {
+	load_core_labels()
+	app := request_app(t, "def action_save(a):\n    if a.input(\"to\"):\n        a.redirect(\"/other/-/read?x=1\")\n        return\n    return {\"marker\": a.input(\"_download\")}\n", map[string]AppAction{
+		"-/save": {Function: "action_save", Public: true, Read: true},
+	})
+	gin.SetMode(gin.TestMode)
+	get := func(query string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("GET", "/requesttest/-/save?"+query, nil)
+		web_action(c, app, "-/save", nil, routing_class)
+		c.Writer.WriteHeaderNow()
+		return w
+	}
+	if w := get("to=1"); w.Code != http.StatusFound || w.Header().Get("Location") == "" {
+		t.Fatalf("CONTROL: an unmarked request was answered %d, Location %q, want the redirect", w.Code, w.Header().Get("Location"))
+	}
+	for _, query := range []string{"to=1&_download=1", "_download=1&to=1"} {
+		w := get(query)
+		if w.Code != http.StatusForbidden || w.Header().Get("Location") != "" || strings.Contains(w.Body.String(), "/other/") {
+			t.Errorf("THE POINT: a shell download (%s) answered with a redirect was sent %d, Location %q, body %q; want 403 with neither", query, w.Code, w.Header().Get("Location"), w.Body.String())
+		}
+	}
+	if w := get("_download=1"); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"marker":`) || strings.Contains(w.Body.String(), `"1"`) {
+		t.Errorf("a shell download answered with its file was sent %d %q, want 200 with the marker gone from the query", w.Code, w.Body.String())
 	}
 }
 

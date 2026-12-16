@@ -107,6 +107,7 @@ func rules_rules(user string) map[string][]rules_rule {
 	}
 	changed := map[string]rules_rule{}
 	own := map[string][]rules_rule{}
+	spent := 0
 	for _, row := range rows {
 		kind, id, body := row_string(row, "kind"), row_string(row, "id"), row_string(row, "body")
 		// A rule kept larger than a rule may be, before rules were bounded,
@@ -121,6 +122,13 @@ func rules_rules(user string) map[string][]rules_rule {
 			changed[kind+"\x00"+id] = rule
 			continue
 		}
+		// So is one of the user's own taking their patterns past the
+		// budget, kept before the budget was set.
+		cost := rules_cost(rule.Pattern, rule.Conditions)
+		if spent+cost > rules_budget {
+			continue
+		}
+		spent += cost
 		own[kind] = append(own[kind], rule)
 	}
 	out := map[string][]rules_rule{}
@@ -177,16 +185,54 @@ func rules_flatten(prefix string, value any, out map[string]any) {
 	}
 }
 
-// Bounds on a user's push rules: a pattern's bytes, a rule's conditions, a
-// rule's bytes as kept (its actions, conditions and pattern), and the rules
-// of their own. Each event in each room the user is in is weighed against
-// every one, and a pattern is matched in time its length times the value's.
+// Bounds on a user's push rules: a pattern's bytes and wildcards, a rule's
+// conditions, a rule's bytes as kept (its actions, conditions and pattern),
+// the rules of their own, and the bytes of pattern their own rules hold
+// together. Each event in each room the user is in is weighed against every
+// one, and a pattern is matched in time its length times the value's, so a
+// pattern searched for in a value, or one with wildcards, is matched against
+// the value's first rules_window bytes: together the bounds cap one event's
+// weighing whatever the rules.
 const (
 	rules_pattern_maximum    = 256
+	rules_wildcards_maximum  = 16
 	rules_conditions_maximum = 16
 	rules_body_maximum       = 16 << 10
 	rules_maximum            = 500
+	rules_budget             = 4 << 10
+	rules_window             = 4 << 10
 )
+
+// rules_cost is the bytes of pattern a rule holds: its own and its
+// conditions', which rules_budget bounds across a user's own rules.
+func rules_cost(pattern string, conditions []map[string]any) int {
+	cost := len(pattern)
+	for _, condition := range conditions {
+		text, _ := condition["pattern"].(string)
+		cost += len(text)
+	}
+	return cost
+}
+
+// rules_matchable says whether a pattern is within the bounds a pattern is
+// matched in: a pattern kept before rules were bounded may be past them, and
+// matches nothing.
+func rules_matchable(pattern string) bool {
+	return len(pattern) <= rules_pattern_maximum && strings.Count(pattern, "*")+strings.Count(pattern, "?") <= rules_wildcards_maximum
+}
+
+// rules_windowed is the part of a value a pattern is matched against: its
+// first rules_window bytes, cut where a character begins.
+func rules_windowed(value string) string {
+	if len(value) <= rules_window {
+		return value
+	}
+	end := rules_window
+	for end > 0 && !utf8.RuneStart(value[end]) {
+		end--
+	}
+	return value[:end]
+}
 
 // rules_expressions are the expressions patterns with wildcards are matched
 // by, each compiled once, by its text.
@@ -213,24 +259,25 @@ func rules_plain(pattern string) bool {
 }
 
 // rules_glob matches a glob pattern to a value, case-insensitively and
-// whole. A pattern longer than a rule may hold, kept before rules were
-// bounded, matches nothing.
+// whole; one with wildcards to the value's window. A pattern past the bounds,
+// kept before rules were bounded, matches nothing.
 func rules_glob(pattern string, value string) bool {
-	if len(pattern) > rules_pattern_maximum {
+	if !rules_matchable(pattern) {
 		return false
 	}
 	if rules_plain(pattern) {
 		return strings.EqualFold(pattern, value)
 	}
 	expression := rules_expression("(?is)^" + strings.NewReplacer(`\*`, ".*", `\?`, ".").Replace(regexp.QuoteMeta(pattern)) + "$")
-	return expression != nil && expression.MatchString(value)
+	return expression != nil && expression.MatchString(rules_windowed(value))
 }
 
-// rules_word says whether a value holds a pattern as a word.
+// rules_word says whether a value's window holds a pattern as a word.
 func rules_word(pattern string, value string) bool {
-	if len(pattern) > rules_pattern_maximum {
+	if !rules_matchable(pattern) {
 		return false
 	}
+	value = rules_windowed(value)
 	if rules_plain(pattern) {
 		return rules_literal(pattern, value)
 	}
@@ -358,7 +405,7 @@ func (rc *rules_context) condition(condition map[string]any) bool {
 	case "contains_display_name":
 		// The name is text, not a pattern, as the specification has it.
 		body, ok := rc.fields["content.body"].(string)
-		return ok && rc.name != "" && len(rc.name) <= rules_pattern_maximum && rules_literal(rc.name, body)
+		return ok && rc.name != "" && len(rc.name) <= rules_pattern_maximum && rules_literal(rc.name, rules_windowed(body))
 	case "room_member_count":
 		is, _ := condition["is"].(string)
 		return rules_count(is, rc.members)
@@ -714,7 +761,7 @@ func rules_route(c *gin.Context, s *clients_session, parts []string) {
 			clients_error(c, http.StatusBadRequest, "M_INVALID_PARAM", "The rule is not complete")
 			return
 		}
-		if refusal := rules_bounded(s.h.address, kind, id, body.Pattern, body.Conditions, body.Actions, rules[kind]); refusal != "" {
+		if refusal := rules_bounded(s.h.address, kind, id, body.Pattern, body.Conditions, body.Actions, rules); refusal != "" {
 			clients_error(c, http.StatusBadRequest, "M_INVALID_PARAM", refusal)
 			return
 		}
@@ -738,29 +785,45 @@ func rules_route(c *gin.Context, s *clients_session, parts []string) {
 
 // rules_bounded is why a rule of the user's may not be kept as asked, or ""
 // where it may: a pattern, its own or a condition's, longer than
-// rules_pattern_maximum, more conditions than rules_conditions_maximum, a
-// rule past rules_body_maximum as kept, or a rule past the rules_maximum of
-// the user's own.
-func rules_bounded(user string, kind string, id string, pattern string, conditions []map[string]any, actions []any, held []rules_rule) string {
-	if len(pattern) > rules_pattern_maximum {
-		return "The pattern is too long"
+// rules_pattern_maximum or with more wildcards than rules_wildcards_maximum,
+// more conditions than rules_conditions_maximum, a rule past
+// rules_body_maximum as kept, a rule taking the patterns of the user's own
+// past rules_budget, or a rule past the rules_maximum of the user's own.
+// rules are the user's rules as read, by kind.
+func rules_bounded(user string, kind string, id string, pattern string, conditions []map[string]any, actions []any, rules map[string][]rules_rule) string {
+	if !rules_matchable(pattern) {
+		return "The pattern is too long or has too many wildcards"
 	}
 	if len(conditions) > rules_conditions_maximum {
 		return "The rule has too many conditions"
 	}
 	for _, condition := range conditions {
-		if text, _ := condition["pattern"].(string); len(text) > rules_pattern_maximum {
-			return "A condition's pattern is too long"
+		if text, _ := condition["pattern"].(string); !rules_matchable(text) {
+			return "A condition's pattern is too long or has too many wildcards"
 		}
 	}
 	if refusal := rules_sized(map[string]any{"actions": actions, "conditions": conditions, "pattern": pattern}); refusal != "" {
 		return refusal
 	}
-	// One that replaces a rule of the user's adds none.
-	for _, rule := range held {
-		if rule.ID == id && !rule.Default {
-			return ""
+	cost, replaces := rules_cost(pattern, conditions), false
+	for held, list := range rules {
+		for _, rule := range list {
+			if rule.Default {
+				continue
+			}
+			if held == kind && rule.ID == id {
+				replaces = true
+				continue
+			}
+			cost += rules_cost(rule.Pattern, rule.Conditions)
 		}
+	}
+	if cost > rules_budget {
+		return "The push rules' patterns are too long together"
+	}
+	// One that replaces a rule of the user's adds none.
+	if replaces {
+		return ""
 	}
 	db := clients_database(user)
 	if db == nil {
@@ -990,7 +1053,8 @@ func pushers_send(user *User, address string, event gomatrixserverlib.PDU, state
 				notification["user_is_target"] = *key == address
 			}
 		}
-		go pushers_post(user, gateway, address, row_string(row, "app"), row_string(row, "key"), map[string]any{"notification": notification})
+		app, key := row_string(row, "app"), row_string(row, "key")
+		go guard("Matrix push", nil, func() { pushers_post(user, gateway, address, app, key, map[string]any{"notification": notification}) })
 	}
 }
 

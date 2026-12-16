@@ -1107,7 +1107,7 @@ func api_account_resolve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 	if resolve_allowed(user, identifier) != nil {
 		return sl.None, nil
 	}
-	r, err := author_resolve(resolve_hosted(ctx, user), identifier)
+	r, err := author_resolve(ctx, identifier)
 	if err != nil {
 		return sl.None, nil
 	}
@@ -1139,7 +1139,7 @@ func api_account_known(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	}
 	r, found := resolve_known(identifier)
 	if !found {
-		resolve_later(resolve_hosted(ctx, user), identifier)
+		resolve_later(ctx, identifier)
 	}
 	if r == nil {
 		return sl.None, nil
@@ -1148,22 +1148,30 @@ func api_account_known(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 }
 
 // resolve_caller is the user a thread's lookup is made for and the context it
-// is made in: the caller's own. A public action a visitor reaches with no
-// user of their own, such as a feed's follow and reply controls, looks up
-// under the owner's policy: the owner's blocks, nothing of the visitor, and
-// the budget for requests to the host that strangers cause, apart from the
-// one the server's deliveries and its users draw on, the visitor's address
-// spending its own share of it.
+// is made in: the caller's own, signed as their hosted fediverse account
+// (resolve_hosted). A public action a visitor reaches with no user of their
+// own, such as a feed's follow and reply controls, looks up under the owner's
+// policy: the owner's blocks, nothing of the visitor, and the budget for
+// requests to the host that strangers cause, apart from the one the server's
+// deliveries and its users draw on, the visitor's address spending its own
+// share of it. Such a lookup is signed as no person here, since the visitor
+// names the server asked and would learn whose account signed: as the
+// server's own account on the domain the request came by, where it came by
+// one of the server's, and otherwise not at all.
 func resolve_caller(t *sl.Thread) (*User, context.Context) {
 	user := principal_caller(t)
 	ctx := thread_context(t)
-	if user == nil {
-		user, _ = principal_storage(t)
-		address := ""
-		if action, ok := t.Local("action").(*Action); ok && action.web != nil {
-			address = rate_limit_client_ip(action.web)
-		}
-		ctx = network_stranger(ctx, address)
+	if user != nil {
+		return user, resolve_hosted(ctx, user)
+	}
+	user, _ = principal_storage(t)
+	address, host := "", ""
+	if action, ok := t.Local("action").(*Action); ok && action.web != nil {
+		address, host = rate_limit_client_ip(action.web), activitypub_host(action.web)
+	}
+	ctx = network_stranger(ctx, address)
+	if domain_ours(host) {
+		ctx = activitypub_server_signing(ctx, host)
 	}
 	return user, ctx
 }

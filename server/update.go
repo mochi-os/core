@@ -123,7 +123,7 @@ func update_fetch(url string, maximum int64) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("build request: %v", err)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := vendor_client(0).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("fetch %s: %v", url, err)
 	}
@@ -238,10 +238,12 @@ func update_manager() {
 	}
 	info("Server update: following the %s track", update_track())
 
+	// Each check is guarded, so a panic in one costs that check and not the
+	// server.
 	time.Sleep(update_initial_lag)
-	update_check()
+	guard("update check", nil, update_check)
 	for range time.Tick(update_interval) {
-		update_check()
+		guard("update check", nil, update_check)
 	}
 }
 
@@ -377,12 +379,18 @@ func update_install_start(version string) error {
 	setting_set("update_pending", version)
 	go func() {
 		defer update_install_lock.Unlock()
-		if err := update_install_run(version); err != nil {
-			warn("Server update: install %s failed: %v", version, err)
-			setting_set("update_pending", "")
-		}
+		guard("update install", func() { setting_set("update_pending", "") }, func() { update_install_attempt(version) })
 	}()
 	return nil
+}
+
+// update_install_attempt runs the install of version, and on a failure takes
+// the pending mark off, so no "Installing" indicator outlives it.
+func update_install_attempt(version string) {
+	if err := update_install_run(version); err != nil {
+		warn("Server update: install %s failed: %v", version, err)
+		setting_set("update_pending", "")
+	}
 }
 
 // update_install_run downloads the new MSI and hands it to a detached msiexec,
@@ -514,7 +522,7 @@ func update_install_download(url, dest string, release update_release) error {
 	if err != nil {
 		return err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := vendor_client(0).Do(req)
 	if err != nil {
 		return err
 	}

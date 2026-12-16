@@ -73,6 +73,12 @@ const (
 	messages_claims_maximum = 64               // unbacked claim frames per stream
 	messages_proves_maximum = 64               // unbacked prove frames per stream
 	messages_ready_timeout  = 30 * time.Second // until the first message, cleared after
+	// Entities one stream may hold claims for. A claim is returned once, by the
+	// first message from its entity a handler takes, so the claims budget alone
+	// lets a peer whose minted entities each send one message grow the record
+	// for the life of the stream. Past it the stream is reset, and a sender
+	// speaking for more entities than this opens another.
+	messages_claimed_maximum = 10000
 
 	// Undecodable messages answered per stream (Receiver.refuse) before it is
 	// reset. Each costs a second, lenient pass over its body; a sender whose

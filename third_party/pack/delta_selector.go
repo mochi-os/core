@@ -5,8 +5,9 @@
 // Changed for Mochi: objects sort by type, path name hash and size, as git
 // sorts them, an object stored whole is searched for a delta base only when
 // Search says so, one whose stored base is not packed only when Related
-// allows, a cycle of reused deltas is broken, and a search worker's panic is
-// returned as the search's error.
+// allows, a cycle of reused deltas is broken, a search worker's panic is
+// returned as the search's error, and the reading and the search end when Stop
+// asks.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -43,6 +44,14 @@ type deltaSelector struct {
 	missing map[plumbing.Hash]int
 	// The largest object searched or offered as a base; 0 for no limit.
 	maximum int64
+	// Changed for Mochi: Encoder.Stop.
+	stop func() bool
+}
+
+// Changed for Mochi: stopped reports whether Encoder.Stop asks the encoding to
+// end.
+func (dw *deltaSelector) stopped() bool {
+	return dw.stop != nil && dw.stop()
 }
 
 // Changed for Mochi: large reports whether an object is over the search's
@@ -128,6 +137,9 @@ func (dw *deltaSelector) objectsToPack(
 ) ([]*ObjectToPack, error) {
 	var objectsToPack []*ObjectToPack
 	for _, h := range hashes {
+		if dw.stopped() {
+			return nil, ErrStopped
+		}
 		var o plumbing.EncodedObject
 		var err error
 		if packWindow == 0 {
@@ -310,6 +322,9 @@ func (dw *deltaSelector) walk(
 ) error {
 	indexMap := make(map[plumbing.Hash]*deltaIndex)
 	for i := 0; i < len(objectsToPack); i++ {
+		if dw.stopped() {
+			return ErrStopped
+		}
 		// Clean up the index map and reconstructed delta objects for anything
 		// outside our pack window, to save memory.
 		if i > int(packWindow) {

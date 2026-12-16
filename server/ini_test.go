@@ -40,6 +40,21 @@ func ini_absent(t *testing.T, path, what string) {
 	}
 }
 
+// ini_swept fails t when the directory holding path, mochi.conf, holds a file
+// at a name ini_create writes its copy under (ini_temporary).
+func ini_swept(t *testing.T, path, what string) {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if ini_temporary(path, entry.Name()) {
+			t.Errorf("%s: %s was left behind", what, entry.Name())
+		}
+	}
+}
+
 func TestIniCreateCopiesTheDefaultWhenThereIsNoConfiguration(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "mochi.conf")
 	if err := os.WriteFile(path+".default", []byte("[web]\nport = 80\n"), 0o644); err != nil {
@@ -52,7 +67,7 @@ func TestIniCreateCopiesTheDefaultWhenThereIsNoConfiguration(t *testing.T) {
 	if err != nil || string(got) != "[web]\nport = 80\n" {
 		t.Errorf("first start: configuration is %q (%v), want the default", got, err)
 	}
-	ini_absent(t, path+".temporary", "first start")
+	ini_swept(t, path, "first start")
 }
 
 // A configuration copied in or restored keeps its old dates, so Windows
@@ -96,7 +111,7 @@ func TestIniCreateLeavesNothingWithoutADefault(t *testing.T) {
 		t.Fatalf("no default: %v", err)
 	}
 	ini_absent(t, path, "no default")
-	ini_absent(t, path+".temporary", "no default")
+	ini_swept(t, path, "no default")
 }
 
 // Any local account may create mochi.conf.default before the installer writes
@@ -121,7 +136,7 @@ func TestIniCreateChecksTheDefaultBeforeCopyingIt(t *testing.T) {
 		t.Errorf("checked %q, want the default once", checked)
 	}
 	ini_absent(t, path, "a refused default")
-	ini_absent(t, path+".temporary", "a refused default")
+	ini_swept(t, path, "a refused default")
 
 	// The check runs before the read: what it saw is what is copied.
 	check = func(name string) error {
@@ -151,7 +166,7 @@ func TestIniCreateReadsNoDefaultTheCheckFoundMissing(t *testing.T) {
 	if got, err := os.ReadFile(path); !os.IsNotExist(err) {
 		t.Errorf("a default the check found missing was copied: %q (%v)", got, err)
 	}
-	ini_absent(t, path+".temporary", "a missing default")
+	ini_swept(t, path, "a missing default")
 }
 
 // The way to the configuration's directory is judged before anything in it
@@ -204,6 +219,9 @@ func TestIniCreateRemovesAStrayTemporaryFile(t *testing.T) {
 	if err := os.WriteFile(path+".temporary", []byte("[web]\nport"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(path+".temporary-ABCDEFGHIJKLMNOP", []byte("[web]\nport"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(path+".temporary.old", []byte("other"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +231,7 @@ func TestIniCreateRemovesAStrayTemporaryFile(t *testing.T) {
 	if got, err := os.ReadFile(path); err != nil || string(got) != "default" {
 		t.Errorf("after an interrupted start: configuration is %q (%v), want the default", got, err)
 	}
-	ini_absent(t, path+".temporary", "after an interrupted start")
+	ini_swept(t, path, "after an interrupted start")
 	if _, err := os.Lstat(path + ".temporary.old"); err != nil {
 		t.Errorf("a file of another name was removed: %v", err)
 	}
@@ -231,24 +249,34 @@ func TestIniCreateRemovesAStrayTemporaryFile(t *testing.T) {
 	if got, err := os.ReadFile(path); err != nil || string(got) != "default" {
 		t.Errorf("after a start interrupted after the link: configuration is %q (%v), want the one made", got, err)
 	}
-	ini_absent(t, path+".temporary", "after a start interrupted after the link")
+	ini_swept(t, path, "after a start interrupted after the link")
 }
 
-// Any local account may make an entry under the temporary name that cannot be
-// removed: beside a configuration it stops nothing, and without one nothing
-// is created past it.
-func TestIniCreateStopsOnlyWithoutAConfigurationForAStrayItCannotRemove(t *testing.T) {
+// Any local account may make an entry at a name the server could be known to
+// write, such as a directory with something in it, which cannot be removed:
+// the copy is written under a random name of its own, created exclusively,
+// so such an entry stops no first start, and is passed over where it is.
+func TestIniCreateIsNotStoppedByAStrayItCannotRemove(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "mochi.conf")
 	if err := os.WriteFile(path+".default", []byte("default"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(path+".temporary", "planted"), 0o755); err != nil {
-		t.Fatal(err)
+	for _, stray := range []string{path + ".temporary", path + ".temporary-0123456789abcdef"} {
+		if err := os.MkdirAll(filepath.Join(stray, "planted"), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := ini_create(path, ini_open, ini_trusting); err == nil {
-		t.Errorf("no configuration and a stray that cannot be removed: no error")
+	if err := ini_create(path, ini_open, ini_trusting); err != nil {
+		t.Fatalf("THE POINT: no configuration and a stray that cannot be removed: %v", err)
 	}
-	ini_absent(t, path, "a stray that cannot be removed")
+	if got, err := os.ReadFile(path); err != nil || string(got) != "default" {
+		t.Errorf("THE POINT: no configuration and a stray that cannot be removed: configuration is %q (%v), want the default", got, err)
+	}
+	for _, stray := range []string{path + ".temporary", path + ".temporary-0123456789abcdef"} {
+		if _, err := os.Stat(filepath.Join(stray, "planted")); err != nil {
+			t.Errorf("a stray directory was touched: %v", err)
+		}
+	}
 	if err := os.WriteFile(path, []byte("operator"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -257,6 +285,33 @@ func TestIniCreateStopsOnlyWithoutAConfigurationForAStrayItCannotRemove(t *testi
 	}
 	if got, err := os.ReadFile(path); err != nil || string(got) != "operator" {
 		t.Errorf("a configuration and a stray that cannot be removed: configuration is %q (%v), want the operator's", got, err)
+	}
+}
+
+// The names ini_create writes its copy under, which the next start sweeps,
+// are its own: the fixed name of earlier versions, or that with sixteen
+// letters and digits, whatever their case; never another name beside it.
+func TestIniTemporaryNamesOnlyItsOwn(t *testing.T) {
+	path := filepath.Join("C:", "ProgramData", "Mochi", "mochi.conf")
+	for name, want := range map[string]bool{
+		"mochi.conf.temporary":                   true,
+		"MOCHI.CONF.TEMPORARY":                   true,
+		"mochi.conf.temporary-0123456789abcdef":  true,
+		"mochi.conf.temporary-ABCDEFGHIJKLMNOP":  true,
+		"mochi.conf.temporary-0123456789abcde":   false,
+		"mochi.conf.temporary-0123456789abcdef0": false,
+		"mochi.conf.temporary-0123456789abcde!":  false,
+		"mochi.conf.temporary.old":               false,
+		"mochi.conf":                             false,
+		"mochi.conf.default":                     false,
+		"other.conf.temporary":                   false,
+	} {
+		if got := ini_temporary(path, name); got != want {
+			t.Errorf("ini_temporary(%q) = %v, want %v", name, got, want)
+		}
+	}
+	if name := filepath.Base(path + ".temporary-" + random_alphanumeric(16)); !ini_temporary(path, name) {
+		t.Errorf("ini_temporary does not name what ini_create writes, %q", name)
 	}
 }
 
@@ -275,10 +330,20 @@ func TestIniCreateSyncsTheCopyBeforeLinkingIt(t *testing.T) {
 		t.Errorf("ini_write does not create its file exclusively and sync it:\n%s", body)
 	}
 	body = static_function_source(t, string(source), "func ini_create(")
+	named := strings.Index(body, "temporary := path + \".temporary-\" + random_alphanumeric(16)")
 	write := strings.Index(body, "if err := ini_write(temporary, source); err != nil {")
 	place := strings.Index(body, "err = ini_place(temporary, path)")
-	if write < 0 || place < write || strings.Contains(body, "os.Rename(") || strings.Contains(body, "os.Link(") {
-		t.Errorf("ini_create does not put the synced copy in place without replacing a file there: write@%d place@%d", write, place)
+	if named < 0 || write < named || place < write || strings.Contains(body, "os.Rename(") || strings.Contains(body, "os.Link(") {
+		t.Errorf("ini_create does not put the synced copy, at a random name, in place without replacing a file there: named@%d write@%d place@%d", named, write, place)
+	}
+	// Strays are swept, and a pending move beside the configuration refuses
+	// the start, before a configuration is made from the default; nothing
+	// fails the start for a stray it cannot remove.
+	swept := strings.Index(body, "ini_strays(path)")
+	pending := strings.Index(body, "if err := ini_pending(path); err != nil {\n\t\treturn err\n\t}")
+	checked := strings.Index(body, "err := check(path + \".default\")")
+	if swept < 0 || pending < swept || checked < pending || strings.Contains(body, "return stray") {
+		t.Errorf("ini_create does not sweep, then refuse a pending move, before it reads the default: swept@%d pending@%d checked@%d", swept, pending, checked)
 	}
 	source, err = os.ReadFile("ini_windows.go")
 	if err != nil {
@@ -292,6 +357,25 @@ func TestIniCreateSyncsTheCopyBeforeLinkingIt(t *testing.T) {
 	link := strings.Index(body, "if err := os.Link(temporary, path); err != nil {")
 	if link < 0 || strings.Index(body, "return os.Remove(temporary)") < link {
 		t.Errorf("ini_place off Windows does not link the copy into place, then remove the temporary name:\n%s", body)
+	}
+	// On Windows a stray is removed only when it is a regular file of one
+	// name the server's accounts own, judged and deleted through one handle
+	// opened relative to the walked directory; and a move an earlier start
+	// made beside mochi.conf but did not name refuses the start, named as
+	// ini_judged names it, before a default configuration is made over it.
+	source, err = os.ReadFile("directories_secure_windows.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body = static_function_source(t, string(source), "func ini_strays(")
+	opened := strings.Index(body, "stray, err := directories_relative(handle, entry.name, directories_reading|windows.DELETE, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE)")
+	judged := strings.Index(body, "object, err := directories_examine(stray, trust)\n\t\tif err == nil && object.persistent && !object.reparse() && object.attributes&(ini_directory|ini_device) == 0 && object.links == 1 && directories_trusted(object.owner, trust.owners) {\n\t\t\tdirectories_remove(stray)\n\t\t}")
+	if !strings.Contains(body, "_, folder, handle, _, err := ini_walk(path, trust)") || opened < 0 || judged < opened || strings.Contains(body, "os.Remove(") {
+		t.Errorf("ini_strays on Windows removes what is not the server's own regular file, or by name: opened@%d judged@%d\n%s", opened, judged, body)
+	}
+	body = static_function_source(t, string(source), "func ini_pending(")
+	if !strings.Contains(body, "directories_recall(handle, folder, filepath.Base(absolute), trust)\n\treturn directories_announced(nil, trust)") {
+		t.Errorf("THE POINT: ini_pending does not name a pending move beside mochi.conf:\n%s", body)
 	}
 }
 
@@ -315,7 +399,7 @@ func TestIniCreateKeepsAConfigurationMadeMeanwhile(t *testing.T) {
 	if got, err := os.ReadFile(path); err != nil || string(got) != "meanwhile" {
 		t.Errorf("a configuration made meanwhile is %q (%v), want it kept", got, err)
 	}
-	ini_absent(t, path+".temporary", "a configuration made meanwhile")
+	ini_swept(t, path, "a configuration made meanwhile")
 }
 
 // The installer's path is recognised however the operator spells it with -f:
@@ -495,6 +579,23 @@ func TestIniRefusal(t *testing.T) {
 	unlisted.null = true
 	var alien *directories_alien
 	var exposed *ini_exposed
+	// On a volume that keeps no access control lists no owner is read, and a
+	// copy made there would be judged the same at the next start: the file
+	// is refused where it is, naming the volume, never moved out
+	// (directories_alien) nor copied back (ini_exposed), which ini_judged
+	// alone acts on.
+	for _, c := range []struct {
+		name    string
+		owner   string
+		replace bool
+	}{{"mochi.conf", "", true}, {"a certificate", "", false}, {"a file SYSTEM owns", "S-1-5-18", false}} {
+		listless := directories_fixture(archive, c.owner)
+		listless.persistent = false
+		err := ini_refusal(path, listless, folder, above, accounts, accounts, c.replace)
+		if err == nil || errors.As(err, &alien) || errors.As(err, &exposed) || !strings.Contains(err.Error(), path+" is on a volume that keeps no access control lists") {
+			t.Errorf("THE POINT: %s on a volume without access control lists: err = %v, want it refused in place naming the volume", c.name, err)
+		}
+	}
 	if err := ini_refusal(path, unlisted, folder, above, accounts, accounts, true); err == nil || errors.As(err, &alien) || !errors.As(err, &exposed) || err.Error() != path+" has no access control list, so every account has full control of it"+keeping {
 		t.Errorf("a NULL DACL on the server's own: err = %v, want it moved out and copied back", err)
 	}
@@ -556,12 +657,16 @@ func TestIniSameOpensForItsNameAlone(t *testing.T) {
 			t.Errorf("ini_final does not hold %q:\n%s", wanted, body)
 		}
 	}
-	// The file's final name when it is there; its directory's, with the
-	// file's own name, only when it is missing.
+	if !strings.Contains(body, "windows.SECURITY_IDENTIFICATION|flags, 0)") {
+		t.Errorf("ini_final does not open with the flags it is given:\n%s", body)
+	}
+	// The file's final name when it is there, a link at its name opened as
+	// itself, so the name is never where another account's link leads; its
+	// directory's, with the file's own name, only when it is missing.
 	same := static_function_source(t, string(source), "func ini_same(")
-	file := strings.Index(same, "final, err := ini_final(path)\n\tif err == nil {\n\t\treturn strings.EqualFold(final, expected)\n\t}")
+	file := strings.Index(same, "final, err := ini_final(path, windows.FILE_FLAG_OPEN_REPARSE_POINT)\n\tif err == nil {\n\t\treturn strings.EqualFold(final, expected)\n\t}")
 	missing := strings.Index(same, "if !errors.Is(err, fs.ErrNotExist) {\n\t\treturn false\n\t}")
-	folder := strings.Index(same, "folder, err := ini_final(filepath.Dir(path))")
+	folder := strings.Index(same, "folder, err := ini_final(filepath.Dir(path), 0)")
 	joined := strings.Index(same, "return strings.EqualFold(strings.TrimSuffix(folder, `\\`)+`\\`+filepath.Base(path), expected)")
 	if file < 0 || missing < file || folder < missing || joined < folder {
 		t.Errorf("ini_same does not compare the file's final name, or its directory's while it is missing: file@%d missing@%d folder@%d joined@%d\n%s", file, missing, folder, joined, same)

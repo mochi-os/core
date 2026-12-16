@@ -398,7 +398,9 @@ func TestBroadcastOffersNoSequenceAllocator(t *testing.T) {
 
 // TestBroadcastGapDetailNamesTheSender: the broadcast/gap an app hears names
 // the stream's sender. Under one key, as a chat's, each member sends a stream
-// of its own, and only the sender's entity says whose span was lost.
+// of its own, and only the sender's entity says whose span was lost. The
+// event's entity is the sender too, never the key (#70): any entity may open a
+// stream under any key, and apps resync e.entity's container on a gap.
 func TestBroadcastGapDetailNamesTheSender(t *testing.T) {
 	create_test_apps_db(t)
 	capture := log_captured(t)
@@ -406,7 +408,7 @@ func TestBroadcastGapDetailNamesTheSender(t *testing.T) {
 	have := &AppVersion{Version: "1.0", Errors: map[string]AppError{error_code_broadcast_gap: {Function: "error_broadcast_gap"}}}
 	have.Architecture.Engine = "starlark"
 	path := filepath.Join(t.TempDir(), "gap.star")
-	if err := os.WriteFile(path, []byte("def error_broadcast_gap(e):\n    fail('gap from ' + e.detail['entity'] + ' on ' + e.detail['key'])\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte("def error_broadcast_gap(e):\n    fail('gap from ' + e.detail['entity'] + ' on ' + e.detail['key'] + ' for ' + e.entity)\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	have.Execute = []string{path}
@@ -424,12 +426,12 @@ func TestBroadcastGapDetailNamesTheSender(t *testing.T) {
 	broadcast_gap_dispatch(user, a, "peer", "member-b", "chat-3", 4, 9)
 	found := false
 	for _, line := range capture.lines {
-		if strings.Contains(line, "gap from member-b on chat-3") {
+		if strings.Contains(line, "gap from member-b on chat-3 for member-b") {
 			found = true
 		}
 	}
 	if !found {
-		t.Errorf("THE POINT: the gap the app heard did not name the stream's sender: %v", capture.lines)
+		t.Errorf("THE POINT: the gap the app heard did not name the stream's sender as its entity and in its detail: %v", capture.lines)
 	}
 }
 

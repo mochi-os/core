@@ -34,29 +34,27 @@ import (
 // the missing file.
 //
 // The configuration appears whole or not at all: the default's bytes are
-// written and synced to path + ".temporary", created exclusively, which is
-// then put at path without replacing a file there, however late it appeared
-// (ini_place): moved on Windows, linked and removed elsewhere. A crash leaves
-// at most that file, which the next start removes, never a partial
-// configuration that would load as one the operator never wrote.
+// written and synced to a temporary name of its own (ini_temporary), random
+// and created exclusively, which is then put at path without replacing a file
+// there, however late it appeared (ini_place): moved on Windows, linked and
+// removed elsewhere. A crash leaves at most that file, which the next start
+// removes (ini_strays), never a partial configuration that would load as one
+// the operator never wrote. Whatever another account makes beside path, at a
+// name it could know, stops nothing.
 func ini_create(path string, folder, check func(string) error) error {
 	if err := folder(path); err != nil {
 		return err
 	}
 	// Removed whether or not the configuration was made: a crash between the
-	// link and the removal leaves it as the configuration's second name. Any
-	// local account may make one there that cannot be removed, such as a
-	// directory with something in it, which stops nothing once the
-	// configuration exists.
-	temporary := path + ".temporary"
-	stray := os.Remove(temporary)
+	// link and the removal leaves one as the configuration's second name.
+	ini_strays(path)
 	if _, err := os.Lstat(path); err == nil {
 		return nil
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if stray != nil && !errors.Is(stray, fs.ErrNotExist) {
-		return stray
+	if err := ini_pending(path); err != nil {
+		return err
 	}
 	err := check(path + ".default")
 	var source []byte
@@ -69,8 +67,12 @@ func ini_create(path string, folder, check func(string) error) error {
 	if err != nil {
 		return err
 	}
+	temporary := path + ".temporary-" + random_alphanumeric(16)
 	if err := ini_write(temporary, source); err != nil {
-		os.Remove(temporary)
+		// What is at the name already is not this start's to remove.
+		if !errors.Is(err, fs.ErrExist) {
+			os.Remove(temporary)
+		}
 		return err
 	}
 	err = ini_place(temporary, path)
@@ -85,6 +87,21 @@ func ini_create(path string, folder, check func(string) error) error {
 		return err
 	}
 	return removed
+}
+
+// ini_temporary reports whether name, an entry of the directory path is in,
+// is a name ini_create writes its copy under: path's last name with
+// .temporary-, then sixteen letters and digits, or with .temporary alone, as
+// starts before those were random wrote it. Windows names files without
+// regard to case.
+func ini_temporary(path, name string) bool {
+	stem := strings.ToLower(filepath.Base(path)) + ".temporary"
+	name = strings.ToLower(name)
+	if name == stem {
+		return true
+	}
+	rest, found := strings.CutPrefix(name, stem+"-")
+	return found && len(rest) == 16 && strings.Trim(rest, "0123456789abcdefghijklmnopqrstuvwxyz") == ""
 }
 
 // ini_write writes source to path, a file it creates, and syncs it to disk.
@@ -162,6 +179,10 @@ func ini_refusal(path string, object directories_object, parent string, above di
 		return directories_stranger(path, "is a reparse point (a junction or link)", made, false)
 	case object.attributes&(ini_directory|ini_device) != 0:
 		return directories_stranger(path, "is not a regular file", made, false)
+	case !object.persistent:
+		// No owner or DACL is kept to judge it by, nor would one be kept for
+		// a copy made there, which the next start would move out again.
+		return fmt.Errorf("%s is on a volume that keeps no access control lists (such as FAT32 or exFAT), so every account may read and change it, and the server leaves it where it is; keep it on a volume that keeps them (NTFS), and point what names it there, then start Mochi", path)
 	case object.links > 1 && !trusted:
 		return directories_stranger(path, "has other names (hard links)", made, false)
 	case !trusted:

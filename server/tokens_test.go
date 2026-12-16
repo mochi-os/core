@@ -735,3 +735,27 @@ func TestTokensUseUnread(t *testing.T) {
 		}
 	}
 }
+
+// TestTokenDeleteRefusedWrite: a delete the database refuses answers false
+// and leaves the token, without panicking, as the hourly sweep calls it on a
+// goroutine of its own; once the write goes through it answers true.
+func TestTokenDeleteRefusedWrite(t *testing.T) {
+	db := create_token_test_db(t)
+	hash := token_hash(token_generate())
+	db.exec("insert into tokens (hash, user, name, created) values (?, 1, 'Refused', '')", hash)
+	db.exec("create trigger refuse before delete on tokens begin select raise(fail, 'refused'); end")
+	deleted := func() (answer bool, failure any) {
+		defer func() { failure = recover() }()
+		return token_delete(hash), nil
+	}
+	if answer, failure := deleted(); failure != nil || answer {
+		t.Fatalf("THE POINT: a refused delete answered %v, panic %v", answer, failure)
+	}
+	if exists, _ := db.exists("select 1 from tokens where hash=?", hash); !exists {
+		t.Error("the token went although its delete was refused")
+	}
+	db.exec("drop trigger refuse")
+	if answer, failure := deleted(); failure != nil || !answer {
+		t.Errorf("CONTROL: a delete that goes through answered %v, panic %v", answer, failure)
+	}
+}

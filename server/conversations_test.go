@@ -1239,6 +1239,48 @@ func TestXMPPLinkedLeaveOneToOne(t *testing.T) {
 	}
 }
 
+// TestXMPPLinkedOrderFreedOnPanic: a panic while a leave holds the session's
+// order, recovered by the guard its caller runs under, leaves the order free:
+// the session's next leave does not wait for ever.
+func TestXMPPLinkedOrderFreedOnPanic(t *testing.T) {
+	alice := create_linked_test_env(t)
+	room := "club@rooms.example.org"
+	fake := create_xmpp_fake(t, "secret")
+	fake.answer = func(text string) []string {
+		if strings.HasPrefix(text, "<iq") {
+			return []string{`<iq xmlns="jabber:client" type="result" id="` + xml_attribute(text, "id") + `"/>`}
+		}
+		return nil
+	}
+	sent := xmpp_leave_sent
+	t.Cleanup(func() { xmpp_leave_sent = sent })
+	panicked := false
+	xmpp_leave_sent = func(r string) {
+		if r == room && !panicked {
+			panicked = true
+			panic("a send failed")
+		}
+	}
+	_, c := xmpp_departure_test_link(t, alice)
+	guard("test leave", nil, func() { c.room_leave(context.Background(), room) })
+	if !panicked {
+		t.Fatal("CONTROL: the leave did not panic")
+	}
+	left := make(chan struct{})
+	go func() {
+		c.room_leave(context.Background(), room)
+		close(left)
+	}()
+	select {
+	case <-left:
+	case <-time.After(10 * time.Second):
+		// Free the leave waiting, so the session can end.
+		c.order.Unlock()
+		<-left
+		t.Error("THE POINT: a panic while a leave held the session's order left it held")
+	}
+}
+
 // TestXMPPLinkedLeaveWordNotJoined: a leave of a room whose join waits for the
 // room's answer forgets the room before its unavailable goes, so the room's
 // word on the leave - the account's own presence, gone - is not taken for

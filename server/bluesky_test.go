@@ -634,6 +634,59 @@ func TestBlueskyCachesBounded(t *testing.T) {
 	if len(bluesky_servers) > resolve_cache_maximum || bluesky_servers[fake.server.URL] == nil {
 		t.Errorf("THE POINT: the authorization servers grew past their bound to %d", len(bluesky_servers))
 	}
+
+	// An authorization server's document past its time goes at the next one
+	// kept, however few are held.
+	bluesky_lock.Lock()
+	bluesky_servers = map[string]*bluesky_server{"https://aged.example": {expires: past}}
+	bluesky_lock.Unlock()
+	if _, err := bluesky_authorization(context.Background(), alice, fake.server.URL); err != nil {
+		t.Fatal(err)
+	}
+	bluesky_lock.Lock()
+	_, aged := bluesky_servers["https://aged.example"]
+	bluesky_lock.Unlock()
+	if aged {
+		t.Error("THE POINT: an authorization server's document past its time was kept below the bound")
+	}
+
+	// A document whose issuer or endpoints are longer than an address need
+	// be is refused, and not kept.
+	padding := "/" + strings.Repeat("x", bluesky_endpoint_maximum)
+	var padded *httptest.Server
+	issuer, endpoint := "", ""
+	padded = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/.well-known/oauth-protected-resource":
+			w.Write([]byte(json_encode(map[string]any{"resource": padded.URL, "authorization_servers": []string{padded.URL + issuer}})))
+		default:
+			w.Write([]byte(json_encode(map[string]any{"issuer": padded.URL + issuer, "pushed_authorization_request_endpoint": padded.URL + "/par", "authorization_endpoint": padded.URL + "/authorize", "token_endpoint": padded.URL + endpoint, "revocation_endpoint": padded.URL + "/revoke"})))
+		}
+	}))
+	t.Cleanup(padded.Close)
+	for _, c := range []struct {
+		name     string
+		issuer   string
+		endpoint string
+		kept     bool
+	}{
+		{"an ordinary document", "", "/token", true},
+		{"an issuer past the bound", padding, "/token", false},
+		{"an endpoint past the bound", "", padding, false},
+	} {
+		bluesky_lock.Lock()
+		bluesky_servers = map[string]*bluesky_server{}
+		bluesky_lock.Unlock()
+		issuer, endpoint = c.issuer, c.endpoint
+		_, err := bluesky_authorization(context.Background(), alice, padded.URL)
+		bluesky_lock.Lock()
+		held := len(bluesky_servers)
+		bluesky_lock.Unlock()
+		if (err == nil) != c.kept || (held == 1) != c.kept {
+			t.Errorf("THE POINT: %s: %v, %d kept", c.name, err, held)
+		}
+	}
 }
 
 // TestBlueskyNonceBoundedInLengthAndTime: a nonce of any length a server's

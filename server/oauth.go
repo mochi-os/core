@@ -74,6 +74,7 @@ type oauth_state struct {
 	Email     string       `json:"email,omitempty"`     // address the email-login flow is verifying
 	Binding   string       `json:"binding,omitempty"`   // browser cookie a web login ceremony must present at the callback
 	Session   string       `json:"session,omitempty"`   // the session a step-up began in, the only one its proof accrues to
+	Join      bool         `json:"join,omitempty"`      // a web login the page began asking to join the browser's pending network identity
 	Return    oauth_return `json:"return"`
 	// A grant ceremony asks the provider for the scopes a capability needs
 	// beside the identity, and lands the refresh token on the connected
@@ -144,7 +145,7 @@ var api_user_oauth = sls.FromStringDict(sl.String("mochi.user.oauth"), sl.String
 var (
 	oidc_providers    = map[string]*oidc.Provider{}
 	oidc_providers_mu sync.Mutex
-	oauth_http_client = &http.Client{Timeout: 15 * time.Second}
+	oauth_http_client = vendor_client(15 * time.Second)
 )
 
 // oauth_providers returns the registry of all providers we know about. Call
@@ -391,6 +392,7 @@ func web_oauth_begin(c *gin.Context) {
 		Token     string `json:"token"`     // step-up re-authentication proof (link only)
 		Server    string `json:"server"`    // the account's server (a Mastodon sign-in)
 		Handle    string `json:"handle"`    // the account's handle (a Bluesky sign-in)
+		Join      bool   `json:"join"`      // the browser's pending network identity joins this login
 	}
 	// An empty body is a legitimate "web login, no options" request, so io.EOF
 	// is not an error here; anything else is a malformed body that would
@@ -421,6 +423,11 @@ func web_oauth_begin(c *gin.Context) {
 	// error: the field is an opt-in to the native flow, not a required one.
 	if body.Mode != "mobile" {
 		body.Mode = ""
+	}
+	// Kept in a web login's ceremony (oauth_ceremony_prepare) for the login
+	// its callback makes (network_login_apply).
+	if body.Join {
+		c.Set("network_login_join", true)
 	}
 
 	// Mobile flow validation: the scheme must be the Mochi app's "mochi",
@@ -530,6 +537,7 @@ func oauth_ceremony_prepare(c *gin.Context, name, user_id, target, mode, scheme,
 		Challenge: challenge,
 		Email:     email,
 		Binding:   binding,
+		Join:      binding != "" && c != nil && c.GetBool("network_login_join"),
 		Return:    oauth_return{Nonce: returned},
 		State:     state,
 	}
@@ -686,6 +694,11 @@ func web_oauth_callback(c *gin.Context) {
 	st, link_user, ok := oauth_callback_ceremony(c, name, state)
 	if !ok {
 		return
+	}
+	// A web login the page began asking to join the browser's pending network
+	// identity joins it (network_login_apply).
+	if st.Join && st.Binding != "" {
+		c.Set("network_login_join", true)
 	}
 
 	// A network link completes in its protocol, bound to the user's session
@@ -1227,18 +1240,20 @@ func oauth_login_complete(c *gin.Context, user *User, target string) {
 	_, remaining := partial_continue(c, user, "oauth")
 	if len(remaining) > 0 {
 		// If email is one of them, send the code now, as the other
-		// non-email first factors (TOTP, passkey) do.
-		for _, method := range remaining {
-			if method == "email" {
-				code_send(user.Username, c)
-				break
-			}
+		// non-email first factors (TOTP, passkey) do, and tell the /codes
+		// page why when none was sent.
+		query := url.Values{}
+		if reason := auth_code_further(c, user, remaining); reason != "" {
+			query.Set("code", reason)
 		}
 		// Carry the requested destination through the MFA hop so the
 		// /codes page can honour it after the last factor completes.
-		codes := "/login/codes"
 		if local := redirect_local(target); local != "" && local != "/" {
-			codes += "?redirect=" + url.QueryEscape(local)
+			query.Set("redirect", local)
+		}
+		codes := "/login/codes"
+		if len(query) > 0 {
+			codes += "?" + query.Encode()
 		}
 		c.Redirect(http.StatusFound, codes)
 		return
@@ -2157,19 +2172,10 @@ func oauth_mobile_login_complete(c *gin.Context, st *oauth_state, user *User) {
 
 	remaining := auth_remaining_oauth(user)
 	if len(remaining) > 0 {
-		for _, method := range remaining {
-			if method == "email" {
-				code_send(user.Username, c)
-				break
-			}
-		}
+		reason := auth_code_further(c, user, remaining)
 		partial := random_alphanumeric(32)
 		partial_create(db_open("db/sessions.db"), partial, user.UID, "oauth", strings.Join(remaining, ","), now()+300)
-		oauth_mobile_confirm(c, st, user, map[string]any{
-			"mfa":       true,
-			"partial":   partial,
-			"remaining": remaining,
-		})
+		oauth_mobile_confirm(c, st, user, map[string]any(auth_further(partial, remaining, reason)))
 		return
 	}
 
@@ -2306,7 +2312,9 @@ func web_oauth_exchange(c *gin.Context) {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
-	if !network_login_carry(c, body.Network, body.Proof) {
+	// A native app's exchange carries its own identity by token; no browser
+	// cookie names one here.
+	if !network_login_carry(c, body.Network, body.Proof, false) {
 		return
 	}
 

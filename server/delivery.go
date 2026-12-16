@@ -163,20 +163,21 @@ func delivery_resolve(db *DB, d *delivery, user *User) (string, delivery_outcome
 		return "", delivery_failed_attempt(db, d, err.Error())
 	case r.Inbox == "":
 		debug("Delivery to %s dropped: no inbox", d.Address)
-		db.exec("delete from deliveries where id=?", d.ID)
+		db.exec_bg("delivery", "delete from deliveries where id=?", d.ID)
 		return "", delivery_dropped
 	}
-	db.exec("update deliveries set inbox=? where id=?", r.Inbox, d.ID)
+	db.exec_bg("delivery", "update deliveries set inbox=? where id=?", r.Inbox, d.ID)
 	return r.Inbox, delivery_success
 }
 
 // delivery_manager starts a worker for each host with rows due, woken by an
-// enqueue or every delivery_poll, and drops what is too old once an hour.
+// enqueue or every delivery_poll, and drops what is too old once an hour. Each
+// pass runs under guard, so a fault costs that pass, not the process.
 func delivery_manager() {
-	delivery_park_all()
+	guard("delivery park", nil, delivery_park_all)
 	go func() {
 		for {
-			delivery_start()
+			guard("delivery start", nil, delivery_start)
 			select {
 			case <-time.After(delivery_poll):
 			case <-delivery_wake_ch:
@@ -184,7 +185,7 @@ func delivery_manager() {
 		}
 	}()
 	for range time.Tick(time.Hour) {
-		delivery_cleanup()
+		guard("delivery cleanup", nil, delivery_cleanup)
 	}
 }
 
@@ -275,10 +276,13 @@ func delivery_worker_start(host string) bool {
 
 // delivery_worker sends a host's due rows until none is left. When the queue
 // cannot be claimed from it ends at once, and the manager's poll tries again.
+// Each pass runs under guard: one that panics ends the worker as a failed
+// claim does, and the rows it held are handed back by delivery_claim_timeout.
 func delivery_worker(host string, wake chan struct{}) {
 	defer delivery_live.Add(-1)
 	for {
-		tried := delivery_host(host)
+		tried := -1
+		guard("delivery to "+host, nil, func() { tried = delivery_host(host) })
 		if tried > 0 {
 			continue
 		}
@@ -465,14 +469,14 @@ func delivery_attempt(d *delivery) delivery_outcome {
 				// delivery_failed_attempt) passes it over while the user is
 				// suspended and gives it its whole span once they are active.
 				debug("Delivery to %s put off: the user of account %s is suspended with a restore owed", d.Inbox, d.Account)
-				db.exec("update deliveries set next=?, created=?, claimed=0 where id=?", now()+3600, now(), d.ID)
+				db.exec_bg("delivery", "update deliveries set next=?, created=?, claimed=0 where id=?", now()+3600, now(), d.ID)
 				return delivery_deferred
 			}
 		}
 	}
 	if private == "" {
 		debug("Delivery to %s dropped: account %s gone", d.Inbox, d.Account)
-		db.exec("delete from deliveries where id=?", d.ID)
+		db.exec_bg("delivery", "delete from deliveries where id=?", d.ID)
 		return delivery_dropped
 	}
 
@@ -488,7 +492,7 @@ func delivery_attempt(d *delivery) delivery_outcome {
 	request, err := http.NewRequestWithContext(context.Background(), "POST", d.Inbox, bytes.NewReader(body))
 	if err != nil {
 		debug("Delivery to %s dropped: %v", d.Inbox, err)
-		db.exec("delete from deliveries where id=?", d.ID)
+		db.exec_bg("delivery", "delete from deliveries where id=?", d.ID)
 		return delivery_dropped
 	}
 	request.Header.Set("Content-Type", "application/activity+json")
@@ -509,7 +513,7 @@ func delivery_attempt(d *delivery) delivery_outcome {
 		return delivery_deferred
 	case errors.As(err, &refusal):
 		debug("Delivery to %s dropped: %v", d.Inbox, err)
-		db.exec("delete from deliveries where id=?", d.ID)
+		db.exec_bg("delivery", "delete from deliveries where id=?", d.ID)
 		return delivery_dropped
 	case err != nil:
 		debug("Delivery to %s failed (attempt %d): %v", d.Inbox, d.Attempts+1, err)
@@ -522,7 +526,7 @@ func delivery_attempt(d *delivery) delivery_outcome {
 
 	switch {
 	case status >= 200 && status < 300:
-		db.exec("delete from deliveries where id=?", d.ID)
+		db.exec_bg("delivery", "delete from deliveries where id=?", d.ID)
 		delivery_host_alive(d.Host)
 		delivery_sent.Add(1)
 		return delivery_success
@@ -531,7 +535,7 @@ func delivery_attempt(d *delivery) delivery_outcome {
 	case status >= 400:
 		// The inbox refused this body; it will not take it later either. The
 		// host answered, so it is alive.
-		db.exec("delete from deliveries where id=?", d.ID)
+		db.exec_bg("delivery", "delete from deliveries where id=?", d.ID)
 		delivery_host_alive(d.Host)
 		delivery_failed.Add(1)
 		return delivery_dropped
@@ -547,23 +551,23 @@ func delivery_failed_attempt(db *DB, d *delivery, reason string) delivery_outcom
 	attempts := d.Attempts + 1
 	if attempts >= delivery_attempts_maximum || now()-d.Created > delivery_age_maximum {
 		info("Delivery to %s given up after %d attempts: %s", d.Inbox, attempts, reason)
-		db.exec("delete from deliveries where id=?", d.ID)
+		db.exec_bg("delivery", "delete from deliveries where id=?", d.ID)
 		return delivery_abandoned
 	}
 	// A step up the ladder for each attempt already made: the first failure
 	// waits its first step.
-	db.exec("update deliveries set attempts=?, next=?, claimed=0 where id=?", attempts, queue_next_retry(d.Attempts), d.ID)
+	db.exec_bg("delivery", "update deliveries set attempts=?, next=?, claimed=0 where id=?", attempts, queue_next_retry(d.Attempts), d.ID)
 	return delivery_failure
 }
 
 // delivery_defer puts a row back for a later time without counting an attempt.
 func delivery_defer(db *DB, id string, next int64) {
-	db.exec("update deliveries set next=?, claimed=0 where id=?", next, id)
+	db.exec_bg("delivery", "update deliveries set next=?, claimed=0 where id=?", next, id)
 }
 
 // delivery_release puts a claimed row back untouched.
 func delivery_release(id string) {
-	db_open("db/networks.db").exec("update deliveries set claimed=0 where id=?", id)
+	db_open("db/networks.db").exec_bg("delivery", "update deliveries set claimed=0 where id=?", id)
 }
 
 // delivery_held is when a row queued now for a host is due: at once, or at
@@ -580,7 +584,7 @@ func delivery_held(db *DB, host string) int64 {
 func delivery_park(host string) {
 	db := db_open("db/networks.db")
 	if until := delivery_held(db, host); until > now() {
-		db.exec("update deliveries set next=? where host=? and next<?", until, host, until)
+		db.exec_bg("delivery", "update deliveries set next=? where host=? and next<?", until, host, until)
 	}
 }
 
@@ -588,7 +592,7 @@ func delivery_park(host string) {
 // start, for rows queued before rows were parked, and hourly, for a row queued
 // while its host was being found dead.
 func delivery_park_all() {
-	db_open("db/networks.db").exec("update deliveries set next=h.next from hosts h where h.host=deliveries.host and h.next>? and deliveries.next<h.next", now())
+	db_open("db/networks.db").exec_bg("delivery", "update deliveries set next=h.next from hosts h where h.host=deliveries.host and h.next>? and deliveries.next<h.next", now())
 }
 
 // delivery_cleanup drops rows past delivery_age_maximum, however they got
@@ -597,15 +601,15 @@ func delivery_park_all() {
 // (delivery_attempt).
 func delivery_cleanup() {
 	db := db_open("db/networks.db")
-	db.exec("delete from deliveries where created<?", now()-delivery_age_maximum)
-	db.exec("delete from hosts where success<? and failure<?", now()-30*86400, now()-30*86400)
+	db.exec_bg("delivery cleanup", "delete from deliveries where created<?", now()-delivery_age_maximum)
+	db.exec_bg("delivery cleanup", "delete from hosts where success<? and failure<?", now()-30*86400, now()-30*86400)
 	delivery_park_all()
 	activitypub_cleanup()
 }
 
 // delivery_host_alive records that a host answered, ending any dead spell.
 func delivery_host_alive(host string) {
-	db_open("db/networks.db").exec("insert into hosts (host, success) values (?, ?) on conflict(host) do update set failures=0, success=excluded.success, next=0, error=''", host, now())
+	db_open("db/networks.db").exec_bg("delivery", "insert into hosts (host, success) values (?, ?) on conflict(host) do update set failures=0, success=excluded.success, next=0, error=''", host, now())
 }
 
 // delivery_host_failure counts a failure against a host. From
@@ -625,7 +629,7 @@ func delivery_host_failure(host string, reason string) {
 		}
 		next = now() + wait
 	}
-	db.exec("insert into hosts (host, failures, failure, next, error) values (?, ?, ?, ?, ?) on conflict(host) do update set failures=excluded.failures, failure=excluded.failure, next=excluded.next, error=excluded.error", host, failures, now(), next, reason)
+	db.exec_bg("delivery", "insert into hosts (host, failures, failure, next, error) values (?, ?, ?, ?, ?) on conflict(host) do update set failures=excluded.failures, failure=excluded.failure, next=excluded.next, error=excluded.error", host, failures, now(), next, reason)
 }
 
 // delivery_host_dead says whether a host is waiting for probes.

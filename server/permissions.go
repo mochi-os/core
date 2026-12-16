@@ -615,6 +615,9 @@ func app_user_setup(u *User, app_id string) {
 
 	db := db_user(u, "user")
 	defer db.close()
+	if db == nil {
+		return
+	}
 
 	defaults := apps_default_get(app_id)
 	expected := permissions_digest(defaults)

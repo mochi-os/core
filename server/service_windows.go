@@ -13,6 +13,7 @@
 package main
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -126,7 +127,9 @@ func windows_service_redirect_logs() {
 // Application event log, where the service's operator can read it. No-op when
 // running interactively, where the console shows it. The mochi-server source
 // is not registered, so Event Viewer puts a note that it has no description
-// ahead of the message.
+// ahead of the message. One past what an event carries is written as
+// numbered events (main_event_parts), and a part that cannot be written is
+// followed by a short event saying so, with why.
 func windows_service_event(message string) {
 	is_service, err := svc.IsWindowsService()
 	if err != nil || !is_service {
@@ -137,5 +140,10 @@ func windows_service_event(message string) {
 		return
 	}
 	defer events.Close()
-	events.Error(1, message)
+	parts := main_event_parts(message, main_event_limit)
+	for index, part := range parts {
+		if err := events.Error(1, part); err != nil {
+			events.Error(2, fmt.Sprintf("part %d of %d of the failure that stopped the service could not be written to the event log (%v); the server's log file, once it has one, holds it", index+1, len(parts), err))
+		}
+	}
 }

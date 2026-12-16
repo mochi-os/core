@@ -719,18 +719,27 @@ func plc_owed(ctx context.Context, did string, owed map[string]any, rotation str
 		return true
 	}
 	user := &User{UID: uid}
-	forget := func() {
+	// forget removes the key kept for the tombstone, and says whether the
+	// tombstone is done with: a user deleted has no key to remove, and one
+	// whose database refuses the write is tried again later.
+	forget := func() bool {
 		db := db_user(user, "user")
+		if db == nil || db.absent {
+			return true
+		}
 		defer db.close()
-		db.exec("delete from keys where account=? and kind=?", did, key_rotation)
+		if err := db.exec_e("delete from keys where account=? and kind=?", did, key_rotation); err != nil {
+			warn("Bluesky identity %s: the key kept for its owed tombstone not removed: %v", did, err)
+			return false
+		}
+		return true
 	}
 	account, _ := owed["account"].(string)
 	if held, err := networks_database().exists("select 1 from identities where did=? and (user!=? or account!=?)", did, uid, account); err != nil {
 		return false
 	} else if held {
 		info("Bluesky identity %s: owed tombstone dropped, another account here holds the identity", did)
-		forget()
-		return true
+		return forget()
 	}
 	private, _ := owed["private"].(string)
 	if private == "" {
@@ -752,8 +761,7 @@ func plc_owed(ctx context.Context, did string, owed map[string]any, rotation str
 			return false
 		}
 		info("Bluesky identity %s: owed tombstone dropped, the identity is not to be read: %v", did, err)
-		forget()
-		return true
+		return forget()
 	}
 	named := endpoint != "" && plc_holds(last, rotation, endpoint)
 	// The list plc_owe keeps, as the operation's JSON reads back.
@@ -761,14 +769,12 @@ func plc_owed(ctx context.Context, did string, owed map[string]any, rotation str
 	ours := previous != "" && slices.Contains(after, any(previous)) && slices.Contains(object_strings(last["rotationKeys"]), rotation)
 	if !named && !ours {
 		info("Bluesky identity %s: owed tombstone dropped, the identity is held elsewhere", did)
-		forget()
-		return true
+		return forget()
 	}
 	op := map[string]any{"type": "plc_tombstone", "prev": previous}
 	if err := plc_sign(op, private); err != nil {
 		warn("Bluesky identity %s: owed tombstone not signed: %v", did, err)
-		forget()
-		return true
+		return forget()
 	}
 	status, body, sent := plc_send(ctx, did, op)
 	if plc_transient(status, sent) {
@@ -777,8 +783,7 @@ func plc_owed(ctx context.Context, did string, owed map[string]any, rotation str
 	if status < 200 || status > 299 {
 		info("Bluesky identity %s: owed tombstone refused: %v", did, linked_failure(status, body))
 	}
-	forget()
-	return true
+	return forget()
 }
 
 // plc_others refuses to keep an operation for an identity that another
@@ -884,7 +889,11 @@ func plc_backoff(attempts int64) int64 {
 // it, refuses it, or no longer has the identity, and otherwise waits longer.
 // A signing key whose naming the directory may have taken is settled the same
 // way (atproto_key_resend), and an owed tombstone signed once the identity can
-// be read (plc_owed). Run by atproto_manager.
+// be read (plc_owed). Run by atproto_manager. Each row is put off before it
+// is handled, and handled under a guard of its own, so one whose handling
+// fails or panics (a user's database that refuses a write) backs off as one
+// not done yet does, rather than staying first and holding back every other
+// user's operations.
 func plc_resend(ctx context.Context) {
 	db := networks_database()
 	rows, _ := db.rows("select did, operation, rotation, endpoint, attempts from operations where next<=? order by next limit 100", now())
@@ -896,33 +905,37 @@ func plc_resend(ctx context.Context) {
 		// operation kept for the identity meanwhile - a tombstone as its
 		// account goes - takes its place and stays.
 		did, text := row_string(row, "did"), row_string(row, "operation")
+		attempts := row_int(row, "attempts") + 1
+		if err := db.exec_e("update operations set attempts=?, next=? where did=? and operation=?", attempts, now()+plc_backoff(attempts), did, text); err != nil {
+			warn("Bluesky identity %s: kept operation not put off, the pass ends: %v", did, err)
+			return
+		}
 		var op map[string]any
 		if json.Unmarshal([]byte(text), &op) != nil {
-			db.exec("delete from operations where did=? and operation=?", did, text)
+			db.exec_bg("identity resend", "delete from operations where did=? and operation=?", did, text)
 			continue
 		}
-		var done bool
-		switch {
-		case op["type"] == "plc_restore":
-			// A restored account's move kept by an earlier version, which
-			// tried it again here: moves are the user's to make now
-			// (restore_carry), and the account it names stays inactive
-			// until they do.
-			info("Bluesky identity %s: a restored account's move kept from before is dropped; the account waits for its user to move it", did)
-			done = true
-		case op["type"] == "plc_key":
-			done = atproto_key_resend(ctx, op)
-		case plc_owing(op):
-			done = plc_owed(ctx, did, op, row_string(row, "rotation"), row_string(row, "endpoint"))
-		default:
-			done = plc_deliver(ctx, did, plc_signed(op), row_string(row, "rotation"), row_string(row, "endpoint"))
-		}
+		done := false
+		guard("Bluesky identity resend of "+did, nil, func() {
+			switch {
+			case op["type"] == "plc_restore":
+				// A restored account's move kept by an earlier version,
+				// which tried it again here: moves are the user's to make
+				// now (restore_carry), and the account it names stays
+				// inactive until they do.
+				info("Bluesky identity %s: a restored account's move kept from before is dropped; the account waits for its user to move it", did)
+				done = true
+			case op["type"] == "plc_key":
+				done = atproto_key_resend(ctx, op)
+			case plc_owing(op):
+				done = plc_owed(ctx, did, op, row_string(row, "rotation"), row_string(row, "endpoint"))
+			default:
+				done = plc_deliver(ctx, did, plc_signed(op), row_string(row, "rotation"), row_string(row, "endpoint"))
+			}
+		})
 		if done {
-			db.exec("delete from operations where did=? and operation=?", did, text)
-			continue
+			db.exec_bg("identity resend", "delete from operations where did=? and operation=?", did, text)
 		}
-		attempts := row_int(row, "attempts") + 1
-		db.exec("update operations set attempts=?, next=? where did=? and operation=?", attempts, now()+plc_backoff(attempts), did, text)
 	}
 }
 

@@ -109,6 +109,7 @@ func setup_sessions_test_schema() *DB {
 	sessions.exec("create table partial (id text primary key, user text not null, completed text not null default '', remaining text not null, expires integer not null)")
 	sessions.exec("create table reauthentication (id text primary key, user text not null, session text not null default '', methods text not null default '', expires integer not null)")
 	sessions.exec("create table failures (user text primary key, count integer not null default 0, updated integer not null)")
+	sessions.exec("create table lockouts (user text primary key, count integer not null default 0, trips integer not null default 0, expires integer not null default 0, updated integer not null)")
 	return sessions
 }
 

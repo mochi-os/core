@@ -1683,13 +1683,23 @@ func (b *dav_backend) QueryCalendarObjects(ctx context.Context, p string, query 
 	}
 	budget := ical_budget_query
 	out := []caldav.CalendarObject{}
+	// A client that has gone is asked for nothing more: no object past the
+	// one being read is read or its rules walked, nor another page fetched,
+	// and the walk under way stops as it spends its steps.
 	visit := func(o *dav_object) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		cal, err := b.read_calendar(collection, o)
 		if err != nil {
 			return true, nil
 		}
 		co := caldav.CalendarObject{Path: b.object_path(collection, o.name), ModTime: o.updated, ETag: o.etag, Data: cal}
-		if !dav_query_matches(query, &co, &budget, loc) {
+		matched := dav_query_matches(ctx, query, &co, &budget, loc)
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if !matched {
 			return true, nil
 		}
 		if b.data {
@@ -1725,12 +1735,12 @@ func (b *dav_backend) QueryCalendarObjects(ctx context.Context, p string, query 
 // time-range tests from budget, floating times and dates read in loc. They
 // read a copy whose unknown zone names are resolved, since a time in a zone
 // that cannot be loaded cannot be read.
-func dav_query_matches(query *caldav.CalendarQuery, co *caldav.CalendarObject, budget *int, loc *time.Location) bool {
+func dav_query_matches(ctx context.Context, query *caldav.CalendarQuery, co *caldav.CalendarObject, budget *int, loc *time.Location) bool {
 	allowance := min(ical_budget_object, *budget)
 	given := allowance
 	resolved := *co
 	resolved.Data = ical_resolve(co.Data)
-	tests := ical_query_for(resolved.Data, &allowance, loc)
+	tests := ical_query_for(ctx, resolved.Data, &allowance, loc)
 	ranged := func(start, end time.Time, comp *ical.Component, prop *ical.Prop) bool {
 		return tests.matches(comp, prop, start, end)
 	}

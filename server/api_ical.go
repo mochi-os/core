@@ -8,6 +8,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -1455,15 +1456,32 @@ func ical_groups(children []*ical.Component, name string) []*ical_group {
 // the occurrences they name; one whose range is THISANDFUTURE replaces each
 // later occurrence too, moved as it moved its own, until another override
 // takes over. Floating times are read in loc. A series the recurrence library
-// fails on is left out, and the rest still listed.
-func ical_instances(cal *ical.Calendar, from, until time.Time, loc *time.Location, alarms bool) []any {
+// fails on is left out, and the rest still listed. Once ctx is done the
+// listing stops where it is, its answer unfinished, for a caller that has
+// gone.
+func ical_instances(ctx context.Context, cal *ical.Calendar, from, until time.Time, loc *time.Location, alarms bool) []any {
 	steps := ical_budget_instances
-	return ical_listing(cal, from, until, loc, alarms, &steps)
+	return ical_listing(ctx, cal, from, until, loc, alarms, &steps)
+}
+
+// ical_cancelled reports whether done, a context's Done channel or nil for
+// one never cancelled, is closed. The walks that spend a budget's steps ask
+// it as they spend them, so a listing or query whose caller has gone stops
+// rather than running to the end of its budget.
+func ical_cancelled(done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
 }
 
 // ical_listing is ical_instances spending the steps given rather than a
-// budget of its own, leaving what it does not spend.
-func ical_listing(cal *ical.Calendar, from, until time.Time, loc *time.Location, alarms bool, steps *int) []any {
+// budget of its own, leaving what it does not spend; all of them once ctx is
+// done.
+func ical_listing(ctx context.Context, cal *ical.Calendar, from, until time.Time, loc *time.Location, alarms bool, steps *int) []any {
+	done := ctx.Done()
 	cal = ical_resolve(cal)
 	groups := ical_groups(cal.Children, ical.CompEvent)
 
@@ -1567,6 +1585,10 @@ func ical_listing(cal *ical.Calendar, from, until time.Time, loc *time.Location,
 		before = before.Add(ical_sum(late, ical_margin))
 		next := set.Bounded(steps)
 		for *steps > 0 && len(out) < ical_instances_maximum {
+			if ical_cancelled(done) {
+				*steps = 0
+				break
+			}
 			*steps--
 			occurrence, ok := next()
 			if !ok || occurrence.After(before) {
@@ -1602,6 +1624,10 @@ func ical_listing(cal *ical.Calendar, from, until time.Time, loc *time.Location,
 		}
 	}
 	for _, g := range groups {
+		if ical_cancelled(done) {
+			*steps = 0
+			break
+		}
 		func() {
 			listed := len(out)
 			defer func() {
@@ -1655,7 +1681,10 @@ func (b ical_bounds) reach(t time.Time) bool { return b.until.IsZero() || !b.unt
 type ical_query struct {
 	parents map[*ical.Component]*ical.Component
 	steps   *int
-	loc     *time.Location
+	// done closes when the query's caller has gone, and the steps left are
+	// then all taken.
+	done <-chan struct{}
+	loc  *time.Location
 	// Each component's series, a parent's components of one name grouped at
 	// the first test of one of them, each component's periods, and the
 	// alarms of each the listing reads.
@@ -1690,11 +1719,12 @@ type ical_series struct {
 }
 
 // ical_query_for prepares the tests of a calendar object, floating times and
-// dates read in loc.
-func ical_query_for(cal *ical.Calendar, steps *int, loc *time.Location) *ical_query {
+// dates read in loc, for a caller that goes when ctx is done.
+func ical_query_for(ctx context.Context, cal *ical.Calendar, steps *int, loc *time.Location) *ical_query {
 	q := &ical_query{
 		parents: map[*ical.Component]*ical.Component{},
 		steps:   steps,
+		done:    ctx.Done(),
 		loc:     loc,
 		series:  map[*ical.Component]*ical_series{},
 		grouped: map[ical_siblings]bool{},
@@ -1715,9 +1745,9 @@ func ical_query_for(cal *ical.Calendar, steps *int, loc *time.Location) *ical_qu
 }
 
 // spend takes count steps from the allowance, reporting whether there were
-// so many left; when there were not, none are.
+// so many left; when there were not, none are, nor once the caller has gone.
 func (q *ical_query) spend(count int) bool {
-	if *q.steps < count {
+	if *q.steps < count || ical_cancelled(q.done) {
 		*q.steps = 0
 		return false
 	}
@@ -2198,6 +2228,10 @@ func (q *ical_query) walk(s *ical_series, step func(time.Time) (bool, bool)) boo
 	}
 	next := s.set.Bounded(q.steps)
 	for *q.steps > 0 {
+		if ical_cancelled(q.done) {
+			*q.steps = 0
+			break
+		}
 		*q.steps--
 		occurrence, ok := next()
 		if !ok {
@@ -2517,7 +2551,9 @@ func api_ical_instances(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	if finish > 0 {
 		until = time.Unix(finish, 0)
 	}
-	return sl_encode(ical_instances(cal, from, until, loc, alarms)), nil
+	// The call's context, done when the call times out: a builtin is not
+	// interrupted by the thread's cancellation, so the listing asks it.
+	return sl_encode(ical_instances(starlark_context(t), cal, from, until, loc, alarms)), nil
 }
 
 // mochi.ical.summary(text) -> dict | None: What an app keeps beside the text

@@ -653,9 +653,10 @@ remote = root@yuzu.mochi-os.org:/srv/packages
 shared = $(if $(publish),apt,apt/pool/main rpm/Packages windows macos world$(if $(filter production,$(track)), apt/pool/development apt/dists/development))
 
 # The upload sends the tree whole and prunes with --delete-after, the apt
-# reindex scans all of apt/pool/main and the rpm reindex re-signs every rpm in
-# rpm/Packages, so whatever else the shared trees hold goes out with core's
-# packages. Before either runs, every file there that this release does not
+# reindex scans all of apt/pool/main and the rpm reindex signs every rpm in
+# rpm/Packages the release key has not signed yet (rpmsign --addsign leaves one
+# it already signed byte for byte as it was), so whatever else the shared trees
+# hold goes out with core's packages. Before either runs, every file there that this release does not
 # write must match the server: a world release, or a core release on another
 # track, that stopped after writing its packages and index here would otherwise
 # be published by this one, signed, and a tree missing world's files would

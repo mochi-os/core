@@ -148,6 +148,7 @@ func xmpp_websocket_serve(c *gin.Context) {
 	if err != nil {
 		return
 	}
+	rate_limit_flight_leave(c)
 	admission.closing(func() { conn.CloseNow() })
 	if conn.Subprotocol() != "xmpp" {
 		conn.Close(websocket.StatusPolicyViolation, "the xmpp subprotocol is required")

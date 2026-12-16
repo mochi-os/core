@@ -75,6 +75,9 @@ type encryption_matrix struct {
 	// one-time keys. So what else saves the account holds it too
 	// (backup_version_set).
 	lock sync.Mutex
+	// replaying is set, under lock, while a backlog is handed to the machine
+	// (missed, process).
+	replaying bool
 	// versioning holds the version of the account's key backup the machine
 	// keeps in a field of its own, unguarded: a restore and a recovery set
 	// it on an app's action while the backup of new room keys reads it on
@@ -584,9 +587,39 @@ func (d *encryption_matrix) missed(ctx context.Context, since string) {
 		}
 	}
 	if len(events) > 0 || len(changed) > 0 {
-		d.sync(ctx, []byte(json_encode(map[string]any{"to_device": map[string]any{"events": events}, "device_lists": map[string]any{"changed": changed}})), since)
+		var resp mautrix.RespSync
+		if json.Unmarshal([]byte(json_encode(map[string]any{"to_device": map[string]any{"events": events}, "device_lists": map[string]any{"changed": changed}})), &resp) == nil {
+			func() {
+				d.lock.Lock()
+				defer d.lock.Unlock()
+				d.replaying = true
+				defer func() { d.replaying = false }()
+				d.syncer.ProcessResponse(ctx, &resp, since)
+			}()
+		}
 	}
 	db.exec_bg("encryption backlog", "delete from backlog where account=? and rowid<=?", d.account, row_int(rows[len(rows)-1], "rowid"))
+}
+
+// process is the machine's reading of a sync the syncer hands on. A backlog
+// handed over (missed) carries no count of the device's one-time keys, which
+// the machine would read as none left and publish fifty more for, dropping,
+// after a few, the private halves of keys still published: so it is read
+// without one, and the next sync tells the count. The caller holds the lock.
+func (d *encryption_matrix) process(ctx context.Context, resp *mautrix.RespSync, since string) bool {
+	if !d.replaying {
+		return d.machine.ProcessSyncResponse(ctx, resp, since)
+	}
+	d.machine.HandleDeviceLists(ctx, &resp.DeviceLists, since)
+	for _, evt := range resp.ToDevice.Events {
+		evt.Type.Class = event.ToDeviceEventType
+		if evt.Content.ParseRaw(evt.Type) != nil {
+			continue
+		}
+		d.machine.HandleToDeviceEvent(ctx, evt)
+	}
+	d.machine.MarkOlmHashSavePoint(ctx)
+	return true
 }
 
 // encryption_held is a device already open, or the failure of its opening
@@ -691,7 +724,7 @@ func encryption_open(ctx context.Context, user *User, account string) (*encrypti
 	client.Crypto = &encryption_crypto{d: d}
 	d.syncer = mautrix.NewDefaultSyncer()
 	d.syncer.ParseEventContent = true
-	d.syncer.OnSync(d.machine.ProcessSyncResponse)
+	d.syncer.OnSync(d.process)
 	client.Syncer = d.syncer
 	d.helper = verificationhelper.NewVerificationHelper(client, d.machine, nil, d, false, false, true)
 	if err := d.helper.Init(ctx); err != nil {

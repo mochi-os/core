@@ -444,10 +444,10 @@ type bluesky_server struct {
 // The authorization servers' documents by issuer, kept an hour, and the DPoP
 // nonce each host last demanded, kept bluesky_nonce_time: both are filled from
 // addresses a handle's owner chooses, and a sign-in needs no account here, so
-// each is bounded by count as the resolve cache is. When one is full the
-// entries past their time go (the nonces' go on every insert), and if that
-// frees nothing the whole map does, which costs a fetch or a demanded nonce
-// again and nothing else.
+// each is bounded by count as the resolve cache is, and each entry in size
+// (bluesky_endpoint, bluesky_nonce_maximum). The entries past their time go
+// on every insert, and if the map is still full the whole map does, which
+// costs a fetch or a demanded nonce again and nothing else.
 const bluesky_nonce_time = 10 * time.Minute
 
 // bluesky_nonce_maximum bounds a DPoP nonce kept: servers send tens of
@@ -479,6 +479,9 @@ func bluesky_authorization(ctx context.Context, user *User, pds string) (*bluesk
 		return nil, fmt.Errorf("%s names no authorization server", pds)
 	}
 	issuer := strings.TrimSuffix(resource.Servers[0], "/")
+	if !bluesky_endpoint(issuer) {
+		return nil, fmt.Errorf("%s names no usable authorization server", pds)
+	}
 	bluesky_lock.Lock()
 	cached := bluesky_servers[issuer]
 	bluesky_lock.Unlock()
@@ -490,25 +493,42 @@ func bluesky_authorization(ctx context.Context, user *User, pds string) (*bluesk
 		return nil, err
 	}
 	var server bluesky_server
-	if status != 200 || json.Unmarshal(body, &server) != nil || strings.TrimSuffix(server.Issuer, "/") != issuer || server.Push == "" || server.Consent == "" || server.Token == "" {
+	if status != 200 || json.Unmarshal(body, &server) != nil || strings.TrimSuffix(server.Issuer, "/") != issuer || !bluesky_endpoint(server.Push) || !bluesky_endpoint(server.Consent) || !bluesky_endpoint(server.Token) || (server.Revoke != "" && !bluesky_endpoint(server.Revoke)) {
 		return nil, fmt.Errorf("%s has no usable authorization server document", issuer)
 	}
 	server.Issuer = issuer
 	server.expires = time.Now().Add(time.Hour)
 	bluesky_lock.Lock()
+	now := time.Now()
+	for key, held := range bluesky_servers {
+		if !now.Before(held.expires) {
+			delete(bluesky_servers, key)
+		}
+	}
 	if _, held := bluesky_servers[issuer]; !held && len(bluesky_servers) >= resolve_cache_maximum {
-		for key, held := range bluesky_servers {
-			if !time.Now().Before(held.expires) {
-				delete(bluesky_servers, key)
-			}
-		}
-		if len(bluesky_servers) >= resolve_cache_maximum {
-			bluesky_servers = map[string]*bluesky_server{}
-		}
+		bluesky_servers = map[string]*bluesky_server{}
 	}
 	bluesky_servers[issuer] = &server
 	bluesky_lock.Unlock()
 	return &server, nil
+}
+
+// bluesky_endpoint_maximum bounds an address an authorization server's
+// document names, which is kept with it for an hour.
+const bluesky_endpoint_maximum = 2048
+
+// bluesky_endpoint says whether an address an authorization server's
+// documents name may be kept: an https URL (or http where private addresses
+// are allowed, as in development) of at most bluesky_endpoint_maximum bytes.
+func bluesky_endpoint(address string) bool {
+	if address == "" || len(address) > bluesky_endpoint_maximum {
+		return false
+	}
+	u, err := url.Parse(address)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return u.Scheme == "https" || (url_allow_private && u.Scheme == "http")
 }
 
 // bluesky_nonce_set keeps the nonce a server demanded for its DPoP proofs.

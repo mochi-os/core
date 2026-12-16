@@ -217,6 +217,23 @@ func TestDomainDelete(t *testing.T) {
 	if d != nil {
 		t.Error("domain should be deleted")
 	}
+
+	// Its delegations go with it: the same name registered again has no
+	// delegate the deleted one had.
+	domain_register("example.org")
+	if _, err := delegation_create("example.org", "", "u-delegate"); err != nil {
+		t.Fatal(err)
+	}
+	if !delegation_check("example.org", "/anything", "u-delegate") {
+		t.Fatal("CONTROL: the delegation does not hold before the delete")
+	}
+	if err := domain_delete("example.org"); err != nil {
+		t.Fatal(err)
+	}
+	domain_register("example.org")
+	if delegation_check("example.org", "/anything", "u-delegate") {
+		t.Error("THE POINT: a delegate of a deleted domain manages the name registered again")
+	}
 }
 
 // TestDomainDeleteBySpelling: mochi.domain.delete deleted by the caller's

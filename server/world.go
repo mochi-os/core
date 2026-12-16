@@ -89,13 +89,20 @@ func world_create(db *DB) {
 	db.exec("create index if not exists worlds_seen on worlds( seen )")
 }
 
-// world_manager ages out listings whose world has stopped refreshing.
+// world_manager ages out listings whose world has stopped refreshing. Each
+// pass is guarded, so a panic in one costs that pass and not the server.
 func world_manager() {
 	for range time.Tick(5 * time.Minute) {
-		db := db_open("db/world.db")
-		db.exec("delete from worlds where seen < ?", now()-world_seen_expiry)
-		world_recent_prune()
+		guard("world sweep", nil, world_sweep)
 	}
+}
+
+// world_sweep deletes the listings whose world has stopped refreshing, and
+// their debounce entries.
+func world_sweep() {
+	db := db_open("db/world.db")
+	db.exec_bg("world sweep", "delete from worlds where seen < ?", now()-world_seen_expiry)
+	world_recent_prune()
 }
 
 // world_recent_prune drops debounce entries for worlds that have stopped

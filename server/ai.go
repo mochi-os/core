@@ -225,7 +225,7 @@ func ai_call_claude(api_key, model, prompt string, tokens int) ai_result {
 	req.Header.Set("anthropic-version", "2023-06-01")
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 60 * time.Second}
+	client := vendor_client(60 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return ai_result{status: 500, text: ""}
@@ -317,7 +317,7 @@ func ai_call_openai(api_key, model, prompt string, tokens int) ai_result {
 	req.Header.Set("Authorization", "Bearer "+api_key)
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 60 * time.Second}
+	client := vendor_client(60 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return ai_result{status: 500, text: ""}

@@ -176,7 +176,49 @@ func git_basic(t *testing.T, app *App, token string) *User {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest("GET", "/bearertest/repository/info/refs", nil)
 	c.Request.SetBasicAuth("none", token)
-	return git_authenticate(c, app)
+	return git_authenticate(c, app, nil)
+}
+
+// TestGitTokenBoundToItsRepository is #464's core half: the clone token a
+// repository's page mints was valid for every repository its user may reach,
+// so the one pasted into one project's CI cloned and pushed all the others. A
+// token minted for one repository opens that one, by id or fingerprint, and
+// no other; one bound to no entity still opens every repository.
+func TestGitTokenBoundToItsRepository(t *testing.T) {
+	app, _, _, _ := web_bearer_two_users(t)
+	user := &User{UID: "bearer-user"}
+	repository := &Entity{ID: "repository-one", Fingerprint: fingerprint("repository-one")}
+	other := &Entity{ID: "repository-two", Fingerprint: fingerprint("repository-two")}
+	authenticate := func(token string, e *Entity) *User {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("GET", "/repositories/repository/git/info/refs", nil)
+		c.Request.SetBasicAuth("none", token)
+		return git_authenticate(c, app, e)
+	}
+
+	bound := token_create(user.UID, app.id, "clone", []string{"git"}, now()+3600, ":repository/git/*path", repository.ID)
+	if authenticate(bound, repository) == nil {
+		t.Fatal("CONTROL: a token was refused for the repository it was minted for")
+	}
+	if authenticate(bound, &Entity{ID: "other-spelling", Fingerprint: repository.ID}) == nil {
+		t.Error("a token was refused for its repository named by the other identifier")
+	}
+	if authenticate(bound, other) != nil {
+		t.Error("THE POINT: a token minted for one repository opened another")
+	}
+	if authenticate(bound, nil) != nil {
+		t.Error("a token minted for one repository opened a request naming none")
+	}
+
+	unbound := token_create(user.UID, app.id, "clone", []string{"git"}, 0, ":repository/git/*path", "")
+	if authenticate(unbound, other) == nil {
+		t.Error("a token bound to no repository no longer opens every repository")
+	}
+
+	expired := token_create(user.UID, app.id, "clone", []string{"git"}, now()-1, ":repository/git/*path", repository.ID)
+	if authenticate(expired, repository) != nil {
+		t.Error("an expired clone token still opened its repository")
+	}
 }
 
 // The asset token is honoured only where a caller reads its purpose: every

@@ -1267,7 +1267,7 @@ func TestDavCalendarQuerySkipsRunawayRecurrences(t *testing.T) {
 		t.Fatalf("CONTROL: the stored runaway rule does not decode: %v", err)
 	}
 	budget := ical_budget_query
-	listed := dav_query_matches(query, &caldav.CalendarObject{Path: "runaway.ics", Data: cal}, &budget, time.UTC)
+	listed := dav_query_matches(context.Background(), query, &caldav.CalendarObject{Path: "runaway.ics", Data: cal}, &budget, time.UTC)
 	if spent := ical_budget_query - budget; !listed || spent > ical_budget_object {
 		t.Errorf("THE POINT: the runaway rule spent %d steps, listed %v; want it listed within an object's share of %d", spent, listed, ical_budget_object)
 	}
@@ -1647,7 +1647,7 @@ func TestDavCalendarQuerySpendsOneBudget(t *testing.T) {
 		End:   time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC),
 	}}}}
 	budget := ical_budget_query
-	if !dav_query_matches(query, co, &budget, time.UTC) {
+	if !dav_query_matches(context.Background(), query, co, &budget, time.UTC) {
 		t.Fatal("a weekly event from 1970 did not match a week it falls in")
 	}
 	spent := ical_budget_query - budget
@@ -1655,8 +1655,44 @@ func TestDavCalendarQuerySpendsOneBudget(t *testing.T) {
 		t.Fatalf("the walk spent %d steps", spent)
 	}
 	budget = spent / 2
-	if !dav_query_matches(query, co, &budget, time.UTC) || budget != 0 {
+	if !dav_query_matches(context.Background(), query, co, &budget, time.UTC) || budget != 0 {
 		t.Errorf("THE POINT: with half the steps it needs left the object was left out, or left %d", budget)
+	}
+}
+
+// A calendar-query whose client has gone asks the app for no page past the
+// one in hand and walks no object of it: a collection of three pages, its
+// client gone while the second is read, answers the client's going after
+// two pages, where it read all three and answered every object.
+func TestDavCalendarQueryStopsForAClientThatHasGone(t *testing.T) {
+	fake := new_dav_fake_app("main")
+	for i := 0; i < 2*dav_page+50; i++ {
+		name := fmt.Sprintf("e%03d", i)
+		fake.objects["main"][name] = map[string]any{"name": name, "etag": "e", "updated": int64(1), "ics": dav_test_event}
+	}
+	collection := "/people/caldav/fp1/calendars/main/"
+	body := `<?xml version="1.0"?><C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:getetag/></D:prop><C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT"/></C:comp-filter></C:filter></C:calendar-query>`
+	b, _ := dav_test_backend(t, "caldav", fake, "REPORT", collection, body)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	inner := b.call
+	pages := 0
+	b.call = func(function string, args Map) (any, error) {
+		if _, named := args["names"]; function == "dav/objects" && named {
+			pages++
+			if pages == 2 {
+				cancel()
+			}
+		}
+		return inner(function, args)
+	}
+	query := &caldav.CalendarQuery{CompFilter: caldav.CompFilter{Name: ical.CompCalendar, Comps: []caldav.CompFilter{{Name: ical.CompEvent}}}}
+	found, err := b.QueryCalendarObjects(ctx, collection, query)
+	if !errors.Is(err, context.Canceled) || len(found) != 0 {
+		t.Errorf("THE POINT: the query for a client that has gone answered %d objects and %v, want context.Canceled", len(found), err)
+	}
+	if pages != 2 {
+		t.Errorf("THE POINT: the query read %d pages for a client gone during the second, want 2", pages)
 	}
 }
 

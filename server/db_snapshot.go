@@ -103,22 +103,25 @@ func database_schema_plain(path string) error {
 // a boolean, a current-time keyword, a number, a string or a blob.
 var database_default_literal = regexp.MustCompile(`(?i)^(null|true|false|current_time|current_date|current_timestamp|[+-]?(\d+(\.\d*)?|\.\d+)(e[+-]?\d+)?|0x[0-9a-f]+|'([^']|'')*'|x'[0-9a-f]*')$`)
 
-// database_check_clause, database_call and database_where find a CHECK
-// constraint, a function call and a WHERE in schema text that
-// database_sql_bare has emptied of quoted text and comments.
+// database_check_clause and database_where find a CHECK constraint and a
+// WHERE in schema text that database_sql_bare has emptied of quoted text and
+// comments.
 var (
 	database_check_clause = regexp.MustCompile(`(?i)\bcheck\s*\(`)
-	database_call         = regexp.MustCompile(`(?i)\b([a-z_][a-z0-9_]*)\s*\(`)
 	database_where        = regexp.MustCompile(`(?i)\bwhere\b`)
 )
 
 // database_schema_computes refuses a table or index that computes on core's
 // reads and writes: a generated column, a default that is not a literal, an
-// expression index, or a function call in a CHECK constraint or a partial
-// index's condition. Built-in functions alone can make one read or write
-// allocate a gigabyte (zeroblob). The schemas core and the apps lay use none
-// of these; the only CHECK they lay is a bare comparison (feeds' and forums'
-// single-row settings, `check ( id = 1 )`), which computes nothing.
+// expression index, or a CHECK constraint or partial index's condition that
+// is not a plain comparison (database_condition_plain). Built-in functions
+// alone can make one read or write allocate a gigabyte (zeroblob), and
+// operators alone (a tree of ||, a LIKE against a long pattern) cost as much,
+// so what is known to compute nothing is accepted rather than what computes
+// looked for. The schemas core and the apps lay hold only such conditions
+// (feeds' and forums' single-row settings, `check ( id = 1 )`, and partial
+// indexes such as `where owner=1`, or one comparing a name with the empty
+// string).
 func database_schema_computes(database *sql.DB) error {
 	rows, err := database.Query("select m.name, x.name, x.hidden, coalesce(x.dflt_value, '') from sqlite_master m join pragma_table_xinfo(m.name) x where m.type='table'")
 	if err != nil {
@@ -169,34 +172,251 @@ func database_schema_computes(database *sql.DB) error {
 		if err := rows.Scan(&kind, &name, &text); err != nil {
 			return err
 		}
+		// The clauses are found in the bare text, which keeps every offset,
+		// and judged in the text itself, quoted names included.
 		bare := database_sql_bare(text)
 		if kind == "table" {
 			for _, clause := range database_check_clause.FindAllStringIndex(bare, -1) {
-				if database_sql_calls(database_sql_bracketed(bare, clause[1]-1)) {
-					return fmt.Errorf("the schema holds a function in a check constraint on %s", name)
+				inside := database_sql_bracketed(bare, clause[1]-1)
+				if !database_condition_plain(text[clause[1] : clause[1]+len(inside)]) {
+					return fmt.Errorf("the schema holds a check constraint on %s that is not a plain comparison", name)
 				}
 			}
 			continue
 		}
 		where := database_where.FindStringIndex(bare)
-		if where != nil && database_sql_calls(bare[where[1]:]) {
-			return fmt.Errorf("the schema holds a function in the condition of index %s", name)
+		if where != nil && !database_condition_plain(text[where[1]:]) {
+			return fmt.Errorf("the schema holds index %s whose condition is not a plain comparison", name)
 		}
 	}
 	return rows.Err()
 }
 
-// database_sql_calls reports whether bare SQL text calls a function. The
-// keywords that may stand before a bracket in a condition are not calls.
-func database_sql_calls(bare string) bool {
-	for _, call := range database_call.FindAllStringSubmatch(bare, -1) {
-		switch strings.ToLower(call[1]) {
-		case "in", "and", "or", "not", "is":
+// database_condition_maximum bounds a CHECK constraint or partial index
+// condition from outside the server; those core and the apps lay are a few
+// dozen bytes.
+const database_condition_maximum = 1000
+
+// database_number matches a numeric literal at the start of SQL text.
+var database_number = regexp.MustCompile(`(?i)^(0x[0-9a-f]+|(\d+(\.\d*)?|\.\d+)(e[+-]?\d+)?)`)
+
+// database_token is one token of a condition: its kind ("name", "literal",
+// "keyword", "operator", "sign", or the bracket or comma itself) and text.
+type database_token struct {
+	kind string
+	text string
+}
+
+// database_condition_plain reports whether SQL condition text computes
+// nothing: comparisons of a column, bare or quoted, with a literal (=, ==,
+// !=, <>, <, <=, >, >=, is [not], [not] in a bracketed list of literals),
+// joined by and, or and not and grouped by brackets, within
+// database_condition_maximum. Anything else is refused, a function called by
+// any name and every other operator among it.
+func database_condition_plain(text string) bool {
+	if len(text) > database_condition_maximum {
+		return false
+	}
+	tokens, ok := database_condition_tokens(text)
+	if !ok {
+		return false
+	}
+	parser := &database_condition{tokens: tokens}
+	return parser.disjunction() && parser.at == len(tokens)
+}
+
+// database_condition_tokens splits condition text into tokens, setting
+// whitespace and comments aside. A character no plain comparison holds
+// answers false.
+func database_condition_tokens(text string) ([]database_token, bool) {
+	var tokens []database_token
+	quoted := func(start int, end byte) int {
+		for j := start + 1; j < len(text); j++ {
+			if text[j] == end {
+				if end != ']' && j+1 < len(text) && text[j+1] == end {
+					j++
+					continue
+				}
+				return j + 1
+			}
+		}
+		return -1
+	}
+	word := func(c byte) bool {
+		return c == '_' || c == '$' || c >= 0x80 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+	}
+	for i := 0; i < len(text); {
+		c := text[i]
+		switch {
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v':
+			i++
+		case strings.HasPrefix(text[i:], "--"):
+			for i < len(text) && text[i] != '\n' {
+				i++
+			}
+		case strings.HasPrefix(text[i:], "/*"):
+			end := strings.Index(text[i+2:], "*/")
+			if end < 0 {
+				return nil, false
+			}
+			i += end + 4
+		case c == '\'' || ((c == 'x' || c == 'X') && i+1 < len(text) && text[i+1] == '\''):
+			start := i
+			if c != '\'' {
+				i++
+			}
+			end := quoted(i, '\'')
+			if end < 0 {
+				return nil, false
+			}
+			tokens = append(tokens, database_token{"literal", text[start:end]})
+			i = end
+		case c == '"' || c == '`' || c == '[':
+			closing := c
+			if c == '[' {
+				closing = ']'
+			}
+			end := quoted(i, closing)
+			if end < 0 {
+				return nil, false
+			}
+			tokens = append(tokens, database_token{"name", text[i:end]})
+			i = end
+		case (c >= '0' && c <= '9') || (c == '.' && i+1 < len(text) && text[i+1] >= '0' && text[i+1] <= '9'):
+			number := database_number.FindString(text[i:])
+			if number == "" || (i+len(number) < len(text) && word(text[i+len(number)])) {
+				return nil, false
+			}
+			tokens = append(tokens, database_token{"literal", number})
+			i += len(number)
+		case word(c):
+			end := i
+			for end < len(text) && word(text[end]) {
+				end++
+			}
+			switch lower := strings.ToLower(text[i:end]); lower {
+			case "and", "or", "not", "in", "is":
+				tokens = append(tokens, database_token{"keyword", lower})
+			case "null", "true", "false":
+				tokens = append(tokens, database_token{"literal", lower})
+			default:
+				tokens = append(tokens, database_token{"name", text[i:end]})
+			}
+			i = end
 		default:
-			return true
+			found := false
+			for _, symbol := range []string{"==", "!=", "<>", "<=", ">=", "=", "<", ">", "(", ")", ",", "-", "+"} {
+				if strings.HasPrefix(text[i:], symbol) {
+					kind := symbol
+					switch symbol {
+					case "-", "+":
+						kind = "sign"
+					case "(", ")", ",":
+					default:
+						kind = "operator"
+					}
+					tokens = append(tokens, database_token{kind, symbol})
+					i += len(symbol)
+					found = true
+					break
+				}
+			}
+			if !found {
+				return nil, false
+			}
 		}
 	}
+	return tokens, true
+}
+
+// database_condition parses a condition's tokens by the grammar
+// database_condition_plain accepts.
+type database_condition struct {
+	tokens []database_token
+	at     int
+}
+
+// take consumes the next token if it is of kind and, when text is not empty,
+// reads text.
+func (p *database_condition) take(kind, text string) bool {
+	if p.at < len(p.tokens) && p.tokens[p.at].kind == kind && (text == "" || p.tokens[p.at].text == text) {
+		p.at++
+		return true
+	}
 	return false
+}
+
+// disjunction is conjunctions joined by or.
+func (p *database_condition) disjunction() bool {
+	if !p.conjunction() {
+		return false
+	}
+	for p.take("keyword", "or") {
+		if !p.conjunction() {
+			return false
+		}
+	}
+	return true
+}
+
+// conjunction is negations joined by and.
+func (p *database_condition) conjunction() bool {
+	if !p.negation() {
+		return false
+	}
+	for p.take("keyword", "and") {
+		if !p.negation() {
+			return false
+		}
+	}
+	return true
+}
+
+// negation is a comparison or a bracketed disjunction, after any number of
+// nots.
+func (p *database_condition) negation() bool {
+	for p.take("keyword", "not") {
+	}
+	if p.take("(", "") {
+		return p.disjunction() && p.take(")", "")
+	}
+	return p.comparison()
+}
+
+// comparison is a column compared with a literal, tested with is [not]
+// against one, or found [not] in a bracketed list of them.
+func (p *database_condition) comparison() bool {
+	if !p.take("name", "") {
+		return false
+	}
+	if p.take("operator", "") {
+		return p.literal()
+	}
+	if p.take("keyword", "is") {
+		p.take("keyword", "not")
+		return p.literal()
+	}
+	p.take("keyword", "not")
+	if !p.take("keyword", "in") || !p.take("(", "") {
+		return false
+	}
+	for {
+		if !p.literal() {
+			return false
+		}
+		if p.take(")", "") {
+			return true
+		}
+		if !p.take(",", "") {
+			return false
+		}
+	}
+}
+
+// literal is a literal, a number after one sign included.
+func (p *database_condition) literal() bool {
+	p.take("sign", "")
+	return p.take("literal", "")
 }
 
 // database_sql_bracketed returns the text inside the bracket that opens at

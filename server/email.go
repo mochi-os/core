@@ -278,6 +278,48 @@ func email_send_multipart(to string, subject string, text string, html string) e
 	return email_deliver(to, subject, email_body_multipart(text, html))
 }
 
+// email_notice tells an account's owner something that happened to their
+// sign-in, in their language, once per event. Like the closure notice it
+// carries no link or button: a notice asking its reader to act through a link
+// is a phishing template, so it tells them what happened and nothing to click.
+func email_notice(user *User, to string, event string, subject_key string, body_key string, args map[string]any) {
+	if user == nil || to == "" || email_already_delivered(user, to, event) {
+		return
+	}
+	language := user_language(user)
+	subject := resolve_core_label(language, subject_key, nil)
+	body := resolve_core_label(language, body_key, args)
+	markup := `<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+</head>
+<body style="margin: 0; padding: 0; background-color: #f4f4f5; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="min-height: 100vh;">
+    <tr>
+      <td align="center" style="padding: 40px 20px;">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width: 440px; background-color: #ffffff; border-radius: 12px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);">
+          <tr>
+            <td style="padding: 40px; text-align: center;">
+              <h1 style="margin: 0 0 16px 0; font-size: 24px; font-weight: 600; color: #18181b;">` + html.EscapeString(subject) + `</h1>
+              <p style="margin: 0; font-size: 15px; color: #52525b; line-height: 1.5;">` + html.EscapeString(body) + `</p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`
+	// Recorded only once sent, so a notice the mail server refused is not
+	// taken for one delivered.
+	if err := email_send_multipart(to, subject, body+"\n", markup); err != nil {
+		return
+	}
+	email_mark_delivered(user, to, event)
+}
+
 func email_valid(address string) bool {
 	_, err := mail.ParseAddress(address)
 	if err != nil {

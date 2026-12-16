@@ -7,6 +7,9 @@
 package main
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	sl "go.starlark.net/starlark"
 	rd "runtime/debug"
@@ -14,6 +17,7 @@ import (
 	"sync"
 
 	"github.com/fxamacker/cbor/v2"
+	multiaddr "github.com/multiformats/go-multiaddr"
 )
 
 type Event struct {
@@ -39,6 +43,61 @@ type Event struct {
 	// (stream_dispatch), the only way an internal stream protocol is served
 	// (event_stream).
 	opened bool
+	// network is the address class of the connection the event arrived on
+	// (event_network), "" when it is not known: a broadcast, a self-loop, a
+	// buffered event replayed. relayed is set when that connection came
+	// through a relay, whose own address the class then names.
+	network string
+	relayed bool
+}
+
+// event_network_secret is the key event_network classes addresses under,
+// read once from networks.db (networks_key); nil until it could be.
+var (
+	event_network_secret      []byte
+	event_network_secret_lock sync.Mutex
+)
+
+// event_network is the address class of a connection's remote address, as
+// e.header("network") gives it to a handler: an HMAC under a key of this
+// server's own of the IPv4 address or IPv6 /64 the connection came from
+// (rate_limit_prefix), so an app can count requests by network without
+// learning addresses, and identities a host mints share its class. relayed
+// says the connection came through a relay: the address is then the relay's.
+// The class is "" for an address with no IP in it, or before the key can be
+// read.
+func event_network(address multiaddr.Multiaddr) (string, bool) {
+	if address == nil {
+		return "", false
+	}
+	_, err := address.ValueForProtocol(multiaddr.P_CIRCUIT)
+	relayed := err == nil
+	ip := ""
+	for _, protocol := range []int{multiaddr.P_IP4, multiaddr.P_IP6} {
+		if value, err := address.ValueForProtocol(protocol); err == nil {
+			ip = value
+			break
+		}
+	}
+	if ip == "" {
+		return "", relayed
+	}
+	event_network_secret_lock.Lock()
+	if event_network_secret == nil {
+		guard("event network key", nil, func() {
+			if key := networks_key("events-network", key_p256); key != "" {
+				event_network_secret = []byte(key)
+			}
+		})
+	}
+	secret := event_network_secret
+	event_network_secret_lock.Unlock()
+	if secret == nil {
+		return "", relayed
+	}
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(rate_limit_prefix(ip)))
+	return hex.EncodeToString(mac.Sum(nil)[:16]), relayed
 }
 
 var (
@@ -437,11 +496,17 @@ func (e *Event) route() error {
 			after, start := broadcast_resync_point(bdb, e.peer, e.from, bkey, last, bseq)
 			debug("Broadcast gap seq=%d > last+1=%d for (peer=%s, entity=%s, key=%s); buffering + requesting resync", bseq, last+1, e.peer, e.from, bkey)
 			broadcast_stall_note(e.user.UID, a.id, e.peer, e.from, bkey, last, bseq)
-			go broadcast_request_resync(e.user, a, e.to, e.from, bkey, e.peer, after, start)
 			stored := broadcast_pending_insert(bdb, e.peer, bkey, bseq,
 				e.from, e.to, e.service, e.event, e.message, e.sender_app,
 				strings.Join(e.sender_services, ","),
 				cbor_encode(e.content))
+			// A stream with no position asks where it starts only once it holds
+			// an event: one the buffer refused has nothing for the answer to
+			// release, and asking for it let a sender fill the resync maps with
+			// streams it invents.
+			if stored || !start {
+				go broadcast_request_resync(e.user, a, e.to, e.from, bkey, e.peer, after, start)
+			}
 			if !stored {
 				// Buffer full: NACK with pending-full so the sender keeps the row and
 				// retries with backoff. ACKing would lose the event outright - the sender
@@ -719,7 +784,10 @@ func (e *Event) sl_dump(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 
 // e.header(name) -> string: Get an event header (from, to, service, event,
 // app, services, peer). "local" -> bool: true iff the event originated
-// in-process on this host (see the case below).
+// in-process on this host (see the case below). "network" -> string: an
+// opaque key for the address class of the connection the event arrived on
+// (event_network), "" when not known. "relayed" -> string: "1" when that
+// connection came through a relay, whose address "network" then names, else "".
 func (e *Event) sl_header(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if len(args) != 1 {
 		return sl_error(fn, "syntax: <header: string>")
@@ -750,6 +818,13 @@ func (e *Event) sl_header(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 		// equal our net_id, so handlers may grant a local caller access a remote peer
 		// must not have - the publisher's own app-update loopback.
 		return sl.Bool(net_id != "" && e.peer == net_id), nil
+	case "network":
+		return sl.String(e.network), nil
+	case "relayed":
+		if e.relayed {
+			return sl.String("1"), nil
+		}
+		return sl.String(""), nil
 	default:
 		return sl_error(fn, "invalid header %q", header)
 	}

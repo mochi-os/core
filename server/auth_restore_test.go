@@ -11,6 +11,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -682,6 +683,75 @@ func TestRestoreUnzipBoundsItsEntries(t *testing.T) {
 	if _, err := restore_unzip(path, t.TempDir(), 1<<20); err == nil || !strings.Contains(err.Error(), "too many entries") {
 		t.Errorf("THE POINT: a bundle of %d entries was unpacked: %v", entries, err)
 	}
+
+	// The count is taken before zip.OpenReader, which holds a File for every
+	// record it reads, and of the records themselves: the reader reads on
+	// past the count the end record declares, so a bundle declaring 65,536
+	// fewer (the same count to the reader's 16-bit check) is refused too.
+	archive, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	position := binary.LittleEndian.Uint64(archive[len(archive)-22-20+8:])
+	if binary.LittleEndian.Uint32(archive[position:]) != 0x06064b50 {
+		t.Fatal("the archive holds no zip64 end record")
+	}
+	binary.LittleEndian.PutUint64(archive[position+24:], entries-65536)
+	binary.LittleEndian.PutUint64(archive[position+32:], entries-65536)
+	understated := filepath.Join(t.TempDir(), "understated.zip")
+	if err := os.WriteFile(understated, archive, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, archive := range map[string]string{"declared": path, "understated": understated} {
+		if _, err := restore_unzip(archive, t.TempDir(), 1<<20); err == nil || !strings.Contains(err.Error(), "zip directory") {
+			t.Errorf("THE POINT: the %s bundle of %d entries was not refused before the reader: %v", name, entries, err)
+		}
+	}
+
+	// The directory's bytes are bounded too: a few records with long fields
+	// cost the reader as much as many short ones.
+	long := filepath.Join(t.TempDir(), "long.zip")
+	file, err = os.Create(long)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer = zip.NewWriter(file)
+	comment := strings.Repeat("c", 65000)
+	for i := 0; i <= restore_directory_maximum/65000; i++ {
+		if _, err := writer.CreateHeader(&zip.FileHeader{Name: "top/same/", Comment: comment}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	file.Close()
+	if _, err := restore_unzip(long, t.TempDir(), 1<<20); err == nil || !strings.Contains(err.Error(), "zip directory exceeds") {
+		t.Errorf("THE POINT: a zip directory past %d bytes was read: %v", restore_directory_maximum, err)
+	}
+
+	// CONTROL: a bundle as the export writes it, zip64 included, passes.
+	small := filepath.Join(t.TempDir(), "small.zip")
+	file, err = os.Create(small)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer = zip.NewWriter(file)
+	for i := 0; i < 70_000; i++ {
+		if _, err := writer.CreateHeader(&zip.FileHeader{Name: "top/same/"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	file.Close()
+	if err := restore_directory_scan(small); err != nil {
+		t.Errorf("CONTROL: a zip64 bundle of 70,000 entries was refused: %v", err)
+	}
+	if _, err := restore_unzip(small, t.TempDir(), 1<<20); err != nil {
+		t.Errorf("CONTROL: a zip64 bundle of 70,000 entries was not unpacked: %v", err)
+	}
 }
 
 // TestRestoreBoundsItsMetadataFiles. A bundle's metadata files are read whole,
@@ -938,9 +1008,13 @@ func TestRestoreScheduleGoesThroughScheduleCreate(t *testing.T) {
 		{App: "chat", Due: 557, Event: "backwards", Data: "{}", Interval: -5, Created: 1},
 		{App: "ghost", Due: 558, Event: "haunt", Data: "{}", Created: 1},
 		{App: "chat", Due: 559, Event: "heavy", Data: `{"blob":"` + strings.Repeat("x", schedule_data_maximum) + `"}`, Created: 1},
+		{App: "chat", Due: 560, Event: "long" + strings.Repeat("e", 100), Data: "{}", Created: 1},
 	})
 
 	restore_schedule("u-schedule", bundle)
+	if found, _ := schedule_db().exists("select 1 from schedule where user='u-schedule' and length(event)>100"); found {
+		t.Error("THE POINT: the restore scheduled an event whose name is no function's")
+	}
 
 	stored := map[string]int64{}
 	rows, _ := schedule_db().rows("select event, interval from schedule where user='u-schedule'")
@@ -1078,6 +1152,20 @@ func TestRestoreIntegrityGuardRefusesSchemaObjects(t *testing.T) {
 		{"a function in a check behind a comment", "chat/db/chat.db", []string{"create table c (a check /* ( */ (length(a) > 0))"}, true},
 		{"an expression index", "chat/db/chat.db", append(plain, "create index t_lower on t(lower(a))"), true},
 		{"a function in a partial index", "chat/db/chat.db", append(plain, "create index t_some on t(a) where length(a) > 0"), true},
+		// A function called by a quoted name, which a search of the text
+		// emptied of quoted names did not see.
+		{"a double-quoted function in a check", "chat/db/chat.db", []string{`create table c (a check ("length"("hex"("zeroblob"(4))) > 0))`}, true},
+		{"a bracketed function in a check", "chat/db/chat.db", []string{"create table c (a check ([zeroblob](4) is not null))"}, true},
+		{"a backquoted function in a check", "chat/db/chat.db", []string{"create table c (a check (`hex`(a) != ''))"}, true},
+		{"a double-quoted function in a partial index", "chat/db/chat.db", append(plain, `create index t_some on t(a) where "length"(a) > 0`), true},
+		{"a bracketed function in a partial index", "chat/db/chat.db", append(plain, "create index t_some on t(a) where a is [zeroblob](4)"), true},
+		// Operators that compute as much as a function.
+		{"concatenation in a check", "chat/db/chat.db", []string{"create table c (a check (((a||a)||(a||a)) is not null))"}, true},
+		{"a like in a check", "chat/db/chat.db", []string{"create table c (a check (a not like '%a%a%a%'))"}, true},
+		{"a glob in a partial index", "chat/db/chat.db", append(plain, "create index t_some on t(a) where a glob '*a*a*'"), true},
+		{"arithmetic in a check", "chat/db/chat.db", []string{"create table c (a check (a * a > 0))"}, true},
+		{"an expression in a check's list", "chat/db/chat.db", []string{"create table c (a check (a in (1, 2) or a in (1, a || a)))"}, true},
+		{"a condition past its bound", "chat/db/chat.db", []string{"create table c (a check (a in (" + strings.Repeat("1, ", 400) + "1)))"}, true},
 		// What core and the apps lay: literal defaults, a partial index on a
 		// comparison, feeds' and forums' single-row check, and calls inside
 		// quoted text, which are not the statement's own.
@@ -1087,6 +1175,11 @@ func TestRestoreIntegrityGuardRefusesSchemaObjects(t *testing.T) {
 		}, false},
 		{"feeds' settings table", "feeds/db/feeds.db", []string{
 			"create table if not exists settings ( id integer primary key check ( id = 1 ), sort text not null default '', upkeep integer not null default 0 )",
+		}, false},
+		{"core's queue index and other plain conditions", "chat/db/chat.db", []string{
+			"create table q (id integer, type text, status text, attempts integer, \"key\" text, deleted integer, a, check (a is not null or (a == -1.5 and not a <> x'00')), constraint named check ([key] in ('a', 'b')))",
+			"create index q_direct on q(id) where type='direct' and status in ('pending', 'sending') and attempts<7",
+			"create index q_key on q(\"key\") where \"key\"!='' /* live */ and deleted=0",
 		}, false},
 	}
 	if virtual != "" {
@@ -1246,6 +1339,7 @@ func TestRestoreEntitiesHoldsFieldsToEntityCreate(t *testing.T) {
 	}{
 		{"a name with markup", func(e *export_entity) { e.Name = "<b>News</b>" }},
 		{"a name of 1001 characters", func(e *export_entity) { e.Name = strings.Repeat("n", 1001) }},
+		{"a name of format characters alone", func(e *export_entity) { e.Name = string([]rune{0x202e, 0x2066}) }},
 		{"a class that is not a constant", func(e *export_entity) { e.Class = "feed list" }},
 		{"a privacy that is neither", func(e *export_entity) { e.Privacy = "hidden" }},
 		{"data with a control character", func(e *export_entity) { e.Data = "a\x01b" }},
@@ -1272,6 +1366,21 @@ func TestRestoreEntitiesHoldsFieldsToEntityCreate(t *testing.T) {
 	}
 	if n := users.integer("select count(*) from entities where user='u-entity-good'"); n != 2 {
 		t.Errorf("CONTROL: %d entities restored, want 2", n)
+	}
+
+	// A name holding format characters (a bidirectional override, a soft
+	// hyphen) is restored without them, as entity_create would write it;
+	// the joiners stay.
+	users.exec("insert into users (uid, username) values ('u-entity-format', 'format@example.com')")
+	bundled := account()
+	override, hyphen, joiner := string(rune(0x202e)), string(rune(0x00ad)), string(rune(0x200d))
+	bundled.Entities[1].Name = "Ne" + override + "ws" + hyphen + " " + joiner + "feed"
+	if !restore_entities("u-entity-format", bundled, keys) {
+		t.Fatal("THE POINT: a bundle whose name holds format characters was refused")
+	}
+	row, _ := users.row("select name from entities where id=?", feed)
+	if name := row_string(row, "name"); name != "News "+joiner+"feed" || !valid(name, "display") {
+		t.Errorf("THE POINT: the restored name is %q, want the format characters taken out", name)
 	}
 }
 

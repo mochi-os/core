@@ -1227,7 +1227,7 @@ func api_url_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 
 	// Rate limit by app ID
 	app, _ := t.Local("app").(*App)
-	if !url_admit(t) {
+	if url_admit(t) != nil {
 		return sl_encode(map[string]any{"status": 429, "headers": map[string]string{}, "body": ""}), nil
 	}
 
@@ -1423,7 +1423,7 @@ func api_url_preview(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	}
 
 	app, _ := t.Local("app").(*App)
-	if !url_admit(t) {
+	if url_admit(t) != nil {
 		return sl.String(""), nil
 	}
 
@@ -1476,7 +1476,7 @@ func api_url_card(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple
 		return nil, err
 	}
 	app, _ := t.Local("app").(*App)
-	if !url_admit(t) {
+	if url_admit(t) != nil {
 		return sl.None, nil
 	}
 	if rawurl == "" {

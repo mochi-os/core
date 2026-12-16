@@ -1395,6 +1395,12 @@ func xrpc_activation(c *gin.Context, active bool) {
 			warn("Repository %s not announced on activation: %v", s.id, err)
 		}
 		atproto_crawl_later(domain)
+		// Its feed generator records naming the service at another of this
+		// server's domains, as one imported may, are renamed now it is active
+		// (atproto_generators_repair renamed those active then).
+		if r := repository_get(s.user, s.id); r != nil {
+			atproto_generators_renaming(ctx, r, atproto_generators_formers(), atproto_generator_did(domain))
+		}
 	} else {
 		stream_append(s.did, domain, "#account", map[string]any{"did": s.did, "active": false, "status": "deactivated"})
 	}

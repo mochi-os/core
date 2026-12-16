@@ -2789,20 +2789,35 @@ func TestSigninRefreshAccountsAbsent(t *testing.T) {
 	if err != nil || password == nil {
 		t.Fatalf("CONTROL: a password sign-in: %v", err)
 	}
+	kept := func(refresh string) bool {
+		found, _ := db_open("db/users.db").exists("select 1 from tokens where refresh=? and kind=?", token_hash(refresh), token_signin)
+		return found
+	}
+	if !kept(phone["refresh_token"].(string)) || !kept(password.refresh) {
+		t.Fatal("CONTROL: a sign-in's row was missing before the accounts table went")
+	}
 	own := db_user(alice, "user")
 	defer own.close()
 	own.exec("alter table accounts rename to accounts_gone")
 	defer own.exec("alter table accounts_gone rename to accounts")
 
-	if w, answer := signin_call("POST", "/oauth/token", "grant_type=refresh_token&refresh_token="+phone["refresh_token"].(string)+"&client_id="+element, nil); w.Code == 503 {
-		t.Errorf("THE POINT: a client's refresh of a sign-in to an account its user's missing accounts table cannot hold answered %d %v, asked to come back", w.Code, answer)
+	if w, answer := signin_call("POST", "/oauth/token", "grant_type=refresh_token&refresh_token="+phone["refresh_token"].(string)+"&client_id="+element, nil); w.Code != 400 || answer["error"] != "invalid_grant" {
+		t.Errorf("THE POINT: a client's refresh of a sign-in to an account its user's missing accounts table cannot hold answered %d %v, want 400 invalid_grant", w.Code, answer)
+	}
+	if kept(phone["refresh_token"].(string)) {
+		t.Error("THE POINT: a client's sign-in to an account its user's missing accounts table cannot hold was kept after its refresh")
 	}
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest("POST", "http://example.com/_matrix/client/v3/refresh", strings.NewReader(json_encode(map[string]any{"refresh_token": password.refresh})))
 	clients_refresh(c)
-	if w.Code == 503 {
-		t.Errorf("THE POINT: a password sign-in's refresh of an account its user's missing accounts table cannot hold answered %d %s, asked to come back", w.Code, w.Body.String())
+	var reply map[string]any
+	json.Unmarshal(w.Body.Bytes(), &reply)
+	if w.Code != 401 || reply["errcode"] != "M_UNKNOWN_TOKEN" {
+		t.Errorf("THE POINT: a password sign-in's refresh of an account its user's missing accounts table cannot hold answered %d %s, want 401 M_UNKNOWN_TOKEN", w.Code, w.Body.String())
+	}
+	if kept(password.refresh) {
+		t.Error("THE POINT: a password sign-in to an account its user's missing accounts table cannot hold was kept after its refresh")
 	}
 	if w, answer := signin_call("POST", "/oauth/revoke", "token="+tablet["access_token"].(string)+"&client_id="+element, nil); w.Code != 200 {
 		t.Errorf("THE POINT: a revocation of a sign-in to an account its user's missing accounts table cannot hold answered %d %v", w.Code, answer)

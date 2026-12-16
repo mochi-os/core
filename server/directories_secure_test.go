@@ -497,7 +497,7 @@ func TestDirectoriesComponentRefusesAWayAnotherAccountCanMove(t *testing.T) {
 		{"a file on the way to mochi.conf", mochi, "", directories_fixture(0x20, directories_test_system), program, trusted, []string{"replace it with a directory"}},
 		// One on the way another account made is replaced, never taken: it
 		// is made again elevated, and what the server keeps moved back in.
-		{"another account's directory", mochi, "data", directory(other), program, trusted, []string{mochi + " is owned by " + other + ", not by SYSTEM, TrustedInstaller, the Administrators group, this server's account", "; rename it aside from an elevated command prompt and make it again, then move back into it the directories the server keeps there, which keep their own permissions, and copy back only files you recognise, then start Mochi again"}},
+		{"another account's directory", mochi, "data", directory(other), program, trusted, []string{mochi + " is owned by " + other + ", not by SYSTEM, TrustedInstaller, the Administrators group, this server's account", "; rename it aside from an elevated command prompt and make it again, then move back into it the directories the server keeps there, which keep their own permissions, and write into it anew only the files you recognise, with what they should hold, never copying them from the directory renamed aside, which the account that owns it can still change, then start Mochi again"}},
 		{"no owner", mochi, "data", directory(""), program, trusted, []string{"owned by no account"}},
 		{"Users may delete it", mochi, "data", directory(directories_test_system, directories_allowing(directories_test_users, 0x00010000, 0x13)), program, trusted, []string{mochi + " lets S-1-5-32-545 delete it (DELETE)"}},
 		{"Everyone may change its DACL", mochi, "data", directory(directories_test_system, directories_allowing(directories_test_everyone, 0x00040000, 0)), program, trusted, []string{"change its permissions (WRITE_DAC)"}},
@@ -1968,11 +1968,13 @@ func TestDirectoriesBarredSaysWhatToDo(t *testing.T) {
 	// only that directory, the server's own name, run through cmd /c so a
 	// PowerShell prompt runs cmd's rmdir, which removes a link as itself.
 	deleting := `cmd /c rmdir /s /q "` + holding + `\aaaaaaaaaaaaaaaa", then cmd /c rmdir /s /q "` + holding + `\bbbbbbbbbbbbbbbb"`
-	want := `the server moved out what is not its own: moved C:\ProgramData\Mochi\data\db\planted into ` + holding + `\aaaaaaaaaaaaaaaa, made by HOST\mallory (S-1-5-21-1-2-3-1001), since it is owned by HOST\mallory (S-1-5-21-1-2-3-1001), ` + directories_owners + `; moved C:\ProgramData\Mochi\data\db\linked into ` + holding + `\bbbbbbbbbbbbbbbb, made by an account the server cannot read, since it is a reparse point (a junction or link); delete each with: ` + deleting + `; or if you put one there yourself, copy it back from an elevated command prompt, which makes Administrators its owner; then start Mochi`
+	want := `the server moved out what is not its own: moved C:\ProgramData\Mochi\data\db\planted into ` + holding + `\aaaaaaaaaaaaaaaa, made by HOST\mallory (S-1-5-21-1-2-3-1001), since it is owned by HOST\mallory (S-1-5-21-1-2-3-1001), ` + directories_owners + `; moved C:\ProgramData\Mochi\data\db\linked into ` + holding + `\bbbbbbbbbbbbbbbb, made by an account the server cannot read, since it is a reparse point (a junction or link); delete each with: ` + deleting + `; or if you put one there yourself, write it anew from an elevated command prompt, which makes Administrators its owner, with what it should hold, never copying what was moved, which the account that made it can still change; then start Mochi`
 	if err := directories_reported(moves, nil); err.Error() != want {
 		t.Errorf("the report of what was moved out is %q, want %q", err, want)
 	}
-	if err := directories_reported(moves[:1], nil); !strings.HasSuffix(err.Error(), `; delete it with: cmd /c rmdir /s /q "`+holding+`\aaaaaaaaaaaaaaaa"; or if you put it there yourself, copy it back from an elevated command prompt, which makes Administrators its owner; then start Mochi`) {
+	// What was moved keeps its owner and every handle open to it, so it is
+	// never what is copied back: a file is written anew.
+	if err := directories_reported(moves[:1], nil); !strings.HasSuffix(err.Error(), `; delete it with: cmd /c rmdir /s /q "`+holding+`\aaaaaaaaaaaaaaaa"; or if you put it there yourself, write it anew from an elevated command prompt, which makes Administrators its owner, with what it should hold, never copying what was moved, which the account that made it can still change; then start Mochi`) || strings.Contains(err.Error(), "copy it back") {
 		t.Errorf("the report of one move is %q", err)
 	}
 	if err := directories_reported(moves[1:], nil); !strings.HasSuffix(err.Error(), `; delete it with: cmd /c rmdir /s /q "`+holding+`\bbbbbbbbbbbbbbbb"; then start Mochi`) {
@@ -1989,7 +1991,7 @@ func TestDirectoriesBarredSaysWhatToDo(t *testing.T) {
 	// what it holds is checked before anything is deleted, since it may be
 	// the operator's own, mochi.conf itself, never deleted alone.
 	earlier := directories_movement{path: `$(x)`, place: holding + `\eeeeeeeeeeeeeeee`, made: `HOST\mallory (S-1-5-21-1-2-3-1001)`, earlier: true, unrecorded: true}
-	if err := directories_reported([]directories_movement{earlier}, nil); err.Error() != `the server moved out what is not its own: an earlier start moved $(x) into `+holding+`\eeeeeeeeeeeeeeee, made by HOST\mallory (S-1-5-21-1-2-3-1001), and stopped before it said so; check what was moved before you delete anything, since no record says where it was moved from or why, and it may be a file or directory of yours, such as mochi.conf, which you then copy back from an elevated command prompt; otherwise delete it with: cmd /c rmdir /s /q "`+holding+`\eeeeeeeeeeeeeeee"; then start Mochi` {
+	if err := directories_reported([]directories_movement{earlier}, nil); err.Error() != `the server moved out what is not its own: an earlier start moved $(x) into `+holding+`\eeeeeeeeeeeeeeee, made by HOST\mallory (S-1-5-21-1-2-3-1001), and stopped before it said so; check what was moved before you delete anything, since no record says where it was moved from or why, and it may be a file or directory of yours, such as mochi.conf, which you then write anew from an elevated command prompt with what it should hold, never copying what was moved, which the account that made it can still change; otherwise delete it with: cmd /c rmdir /s /q "`+holding+`\eeeeeeeeeeeeeeee"; then start Mochi` {
 		t.Errorf("THE POINT: the report of a move an earlier start made with no record is %q", err)
 	}
 	// With the record its place holds, the move is named as the start that
@@ -2034,7 +2036,7 @@ func TestDirectoriesBarredSaysWhatToDo(t *testing.T) {
 		t.Errorf("the report of a certificate moved out with no data directory to copy it into is %q", err)
 	}
 	served.copy, served.checked = `C:\ProgramData\Mochi\data\example.org.pem`, ""
-	if err := directories_reported([]directories_movement{served}, nil); strings.Contains(err.Error(), `copy "`) || strings.Contains(err.Error(), `\example.org.pem"`) || !strings.HasSuffix(err.Error(), "; or if you put it there yourself, copy it from an elevated command prompt into a directory only SYSTEM, Administrators and the server's accounts can read, check what that copy holds, never what was moved, which the account that made it may still change, and point certificate in the [example.org] section of D:\\domains.conf at that copy; then start Mochi") {
+	if err := directories_reported([]directories_movement{served}, nil); strings.Contains(err.Error(), `copy "`) || strings.Contains(err.Error(), `\example.org.pem"`) || !strings.HasSuffix(err.Error(), "; or if you put it there yourself, copy the file it should be from an elevated command prompt into a directory only SYSTEM, Administrators and the server's accounts can read, and point certificate in the [example.org] section of D:\\domains.conf at that copy, never copying what was moved, which the account that made it can still change; then start Mochi") {
 		t.Errorf("THE POINT: the report of a certificate moved out with no copy of its own names what was moved: %q", err)
 	}
 	served.copy = ""
@@ -2054,12 +2056,23 @@ func TestDirectoriesBarredSaysWhatToDo(t *testing.T) {
 		t.Errorf("the report of the server's own mochi.conf moved out from a path no command can name is %q", err)
 	}
 	// With no such copy, what was moved is no file to copy back, or could not
-	// be copied: no copy is named, and never the delete alone, which would
+	// be copied: no copy is named, what was moved is never what is copied
+	// back, the file is written anew, and never the delete alone, which would
 	// have the operator delete their configuration.
 	own.copy, own.checked = `C:\ProgramData\Mochi\mochi.conf`, ""
-	if err := directories_reported([]directories_movement{own}, nil); strings.Contains(err.Error(), `copy "`) || strings.Contains(err.Error(), "rmdir") || !strings.HasSuffix(err.Error(), `; what was at C:\ProgramData\Mochi\mochi.conf is in `+own.place+`: check it, then copy it back from an elevated cmd prompt if it is a file of yours, or write C:\ProgramData\Mochi\mochi.conf anew from an elevated cmd prompt with what it should hold; then start Mochi`) {
-		t.Errorf("the report of the server's own mochi.conf moved out with no copy is %q", err)
+	if err := directories_reported([]directories_movement{own}, nil); strings.Contains(err.Error(), `copy "`) || strings.Contains(err.Error(), "rmdir") || strings.Contains(err.Error(), "copy it back") || !strings.HasSuffix(err.Error(), `; what was at C:\ProgramData\Mochi\mochi.conf is in `+own.place+`; write C:\ProgramData\Mochi\mochi.conf anew from an elevated cmd prompt with what it should hold, never copying what was moved, which the account that made it can still change; then start Mochi`) {
+		t.Errorf("THE POINT: the report of the server's own mochi.conf moved out with no copy is %q", err)
 	}
+	// One another process held open for writing, so no copy was made of it,
+	// says so.
+	own.held = true
+	if err := directories_reported([]directories_movement{own}, nil); !strings.HasSuffix(err.Error(), `; what was at C:\ProgramData\Mochi\mochi.conf is in `+own.place+`; another process held it open for writing, so no copy of it could be made: write C:\ProgramData\Mochi\mochi.conf anew from an elevated cmd prompt with what it should hold, never copying what was moved, which the account that made it can still change; then start Mochi`) {
+		t.Errorf("THE POINT: the report of mochi.conf held open for writing as it was copied is %q", err)
+	}
+	if moved, _, ok := directories_noted(directories_noting(own, "mochi.conf"), own.place); !ok || !moved.held {
+		t.Errorf("the place's record of a move held open lost that it was: %+v", moved)
+	}
+	own.held = false
 	// mochi.conf another account owns is deleted, or put back only if the
 	// operator put it there, from the copy the server made of it, never
 	// from what was moved.
@@ -2077,26 +2090,73 @@ func TestDirectoriesBarredSaysWhatToDo(t *testing.T) {
 	if !strings.Contains(several, `delete each with: cmd /c rmdir /s /q "`+earlier.place+`"`) || !strings.Contains(several, `; for C:\ProgramData\Mochi\mochi.conf, check "`+checked+`", then from an elevated cmd prompt: copy "`+checked+`" "C:\ProgramData\Mochi\mochi.conf"`) || !strings.HasSuffix(several, `; for D:\certificates\example.org.pem, if you put it there yourself, check what it holds, then copy it into the data directory from an elevated command prompt with: copy "`+served.checked+`" "C:\ProgramData\Mochi\data\example.org.pem", and point certificate in the [example.org] section of D:\domains.conf at that copy; then start Mochi`) || strings.Contains(several, "if you put one there yourself") {
 		t.Errorf("the report of several moves, each with a way back of its own, is %q", several)
 	}
-	// A directory is never copied back whole, only the files in it, into one
-	// made again elevated: a directory copied back takes what its new parent
-	// passes down, and may carry a junction another account put in it. The
-	// data or cache directory itself is made again by the next start, which
-	// is stopped before its files are copied back. A file is copied back as
-	// it is.
+	// A directory is never copied back, nor the files in it: it is made again
+	// elevated and only the files the operator recognises written anew in it,
+	// since a directory copied back takes what its new parent passes down,
+	// and may carry a junction another account put in it, and what was moved
+	// can still be changed by that account. The data or cache directory
+	// itself is made again by the next start, which is stopped before files
+	// are written into it.
 	inner := directories_movement{path: `C:\ProgramData\Mochi\data\db`, reason: "is owned by HOST\\mallory (S-1-5-21-1-2-3-1001), " + directories_owners, made: `HOST\mallory (S-1-5-21-1-2-3-1001)`, place: holding + `\cccccccccccccccc`, restore: true, directory: true}
-	if err := directories_reported([]directories_movement{inner}, nil); !strings.HasSuffix(err.Error(), "; or if it is yours, make it again from an elevated command prompt and copy back into it only the files you recognise, never the directory itself; then start Mochi") {
-		t.Errorf("the report of a directory moved out of the data directory is %q", err)
+	if err := directories_reported([]directories_movement{inner}, nil); !strings.HasSuffix(err.Error(), "; or if it is yours, make it again from an elevated command prompt and write into it anew only the files you recognise, with what they should hold, never copying what was moved, which the account that made it can still change; then start Mochi") || strings.Contains(err.Error(), "copy back") {
+		t.Errorf("THE POINT: the report of a directory moved out of the data directory is %q", err)
 	}
 	data := directories_movement{path: `C:\ProgramData\Mochi\data`, reason: inner.reason, made: inner.made, place: holding + `\dddddddddddddddd`, restore: true, directory: true, top: true}
-	if err := directories_reported([]directories_movement{data}, nil); !strings.HasSuffix(err.Error(), "; or if it is yours, start Mochi, which makes a new directory, stop it, and copy back into the new directory from an elevated command prompt only the files you recognise (such as the files of its db directory), never the directory itself; then start Mochi") {
-		t.Errorf("the report of the data directory moved out is %q", err)
+	if err := directories_reported([]directories_movement{data}, nil); !strings.HasSuffix(err.Error(), "; or if it is yours, start Mochi, which makes a new directory, stop it, and write into the new directory anew from an elevated command prompt only the files you recognise, with what they should hold, never copying what was moved, which the account that made it can still change; then start Mochi") || strings.Contains(err.Error(), "copy back") {
+		t.Errorf("THE POINT: the report of the data directory moved out is %q", err)
 	}
 	both := directories_reported([]directories_movement{moves[0], inner, moves[1]}, nil).Error()
-	if !strings.HasSuffix(both, `\bbbbbbbbbbbbbbbb"; or if you put one there yourself, copy it back from an elevated command prompt, which makes Administrators its owner, or for a directory that is yours, make it again from an elevated command prompt and copy back into it only the files you recognise, never the directory itself; then start Mochi`) {
-		t.Errorf("the report of a file and a directory moved out is %q, want each way back", both)
+	if !strings.HasSuffix(both, `\bbbbbbbbbbbbbbbb"; or if you put one there yourself, write it anew from an elevated command prompt, which makes Administrators its owner, with what it should hold, or for a directory that is yours, make it again from an elevated command prompt and write into it anew only the files you recognise, with what they should hold, never copying what was moved, which the account that made it can still change; then start Mochi`) {
+		t.Errorf("THE POINT: the report of a file and a directory moved out is %q, want each way back", both)
 	}
-	if only := directories_reported([]directories_movement{inner, moves[1]}, nil).Error(); !strings.HasSuffix(only, `\bbbbbbbbbbbbbbbb"; or for a directory that is yours, make it again from an elevated command prompt and copy back into it only the files you recognise, never the directory itself; then start Mochi`) {
+	if only := directories_reported([]directories_movement{inner, moves[1]}, nil).Error(); !strings.HasSuffix(only, `\bbbbbbbbbbbbbbbb"; or for a directory that is yours, make it again from an elevated command prompt and write into it anew only the files you recognise, with what they should hold, never copying what was moved, which the account that made it can still change; then start Mochi`) {
 		t.Errorf("the report of a directory and a link moved out is %q, want the directory's way back alone", only)
+	}
+	// What the server copied in its place, which no other account can
+	// change, is what is copied back: a file checked and copied to its path,
+	// a directory's files the operator recognises copied into one made again,
+	// the data directory's into the one the next start makes; never what was
+	// moved, and what a copy lacks written anew.
+	frozen := moves[0]
+	frozen.checked = holding + `\aaaaaaaaaaaaaaaa\planted-checked`
+	if err := directories_reported([]directories_movement{frozen}, nil); !strings.HasSuffix(err.Error(), `; or if you put it there yourself, check "`+frozen.checked+`", the copy the server made of what it held, then copy that back from an elevated command prompt, which makes Administrators its owner, with: copy "`+frozen.checked+`" "C:\ProgramData\Mochi\data\db\planted"; then start Mochi`) || strings.Contains(err.Error(), "write it anew") {
+		t.Errorf("THE POINT: the report of a file moved out with a copy of the server's is %q", err)
+	}
+	unquotable := frozen
+	unquotable.path = `C:\ProgramData\Mochi\data\db\$(x)`
+	if err := directories_reported([]directories_movement{unquotable}, nil); strings.Contains(err.Error(), `copy "`) || !strings.HasSuffix(err.Error(), `; or if you put it there yourself, check `+frozen.checked+`, the copy the server made of what it held, then copy that back to C:\ProgramData\Mochi\data\db\$(x) from an elevated command prompt, which makes Administrators its owner, never copying what was moved, which the account that made it can still change; then start Mochi`) {
+		t.Errorf("THE POINT: the report of a file with a copy, at a path no command can name, is %q", err)
+	}
+	copied := inner
+	copied.checked = holding + `\cccccccccccccccc\db-checked`
+	if err := directories_reported([]directories_movement{copied}, nil); !strings.HasSuffix(err.Error(), `; or if it is yours, make it again from an elevated command prompt and copy into it only the files you recognise from "`+copied.checked+`", the copy the server made of what it held, never that directory itself, never copying what was moved, which the account that made it can still change; then start Mochi`) || strings.Contains(err.Error(), "write into it anew") {
+		t.Errorf("THE POINT: the report of a directory moved out with a copy of the server's is %q", err)
+	}
+	copied.partial = true
+	if err := directories_reported([]directories_movement{copied}, nil); !strings.HasSuffix(err.Error(), `, never copying what was moved, which the account that made it can still change, and write anew from an elevated command prompt, with what they should hold, any files you recognise that the copy lacks, since another process held them open for writing, they could not be copied, or they were not regular files; then start Mochi`) {
+		t.Errorf("THE POINT: the report of a directory whose copy lacks something it held is %q", err)
+	}
+	recovered := data
+	recovered.checked = holding + `\dddddddddddddddd\data-checked`
+	if err := directories_reported([]directories_movement{recovered}, nil); !strings.HasSuffix(err.Error(), `; or if it is yours, start Mochi, which makes a new directory, stop it, and copy into the new directory from an elevated command prompt only the files you recognise (such as the files of its db directory) from "`+recovered.checked+`", the copy the server made of what it held, never that directory itself, never copying what was moved, which the account that made it can still change; then start Mochi`) {
+		t.Errorf("THE POINT: the report of the data directory moved out with a copy of the server's is %q", err)
+	}
+	// A file another process held open for writing has no copy, which its
+	// way back says, alone and among others.
+	held := moves[0]
+	held.held = true
+	if err := directories_reported([]directories_movement{held}, nil); !strings.HasSuffix(err.Error(), `; or if you put it there yourself, another process held it open for writing, so no copy of it could be made: write it anew from an elevated command prompt, which makes Administrators its owner, with what it should hold, never copying what was moved, which the account that made it can still change; then start Mochi`) {
+		t.Errorf("THE POINT: the report of a file held open for writing as it was to be copied is %q", err)
+	}
+	// Among several, each copied entry names its own copy, and the words
+	// for what has none name none.
+	several = directories_reported([]directories_movement{frozen, copied, held, inner}, nil).Error()
+	if !strings.Contains(several, `; for C:\ProgramData\Mochi\data\db\planted, if you put it there yourself, check "`+frozen.checked+`"`) || !strings.Contains(several, `; for C:\ProgramData\Mochi\data\db, if it is yours, make it again from an elevated command prompt and copy into it only the files you recognise from "`+copied.checked+`"`) || !strings.Contains(several, `; for C:\ProgramData\Mochi\data\db\planted, if you put it there yourself, another process held it open for writing, so no copy of it could be made`) || !strings.Contains(several, "; or for a directory that is yours, make it again from an elevated command prompt and write into it anew only the files you recognise") || strings.Contains(several, "if you put one there yourself") {
+		t.Errorf("THE POINT: the report of several moves, some copied, is %q", several)
+	}
+	// The place's record keeps what the copy lacks.
+	if moved, _, ok := directories_noted(directories_noting(copied, "db"), copied.place); !ok || !moved.partial || moved.checked != copied.checked {
+		t.Errorf("the place's record of a directory whose copy lacks something lost it: %+v", moved)
 	}
 	// A link that is a directory is offered no way back, as any link.
 	junction := directories_movement{path: moves[1].path, reason: moves[1].reason, place: moves[1].place, directory: true}
@@ -2157,15 +2217,17 @@ func TestDirectoriesBarredSaysWhatToDo(t *testing.T) {
 	// for its own makes no other, naming each one beside it and who made it.
 	unclaimed := []directories_claimant{{path: `D:\data~new-0123456789abcdef`, made: `HOST\alice (S-1-5-21-1-2-3-1001)`}, {path: `D:\data~new-fedcba9876543210`}}
 	// It never says to start the server as the account that made one, which
-	// may be any account, but the way round by hand.
-	if err := directories_stranded(`D:\data`, unclaimed, true); err == nil || !strings.Contains(err.Error(), `but the server does not take D:\data~new-0123456789abcdef, made by HOST\alice (S-1-5-21-1-2-3-1001), or D:\data~new-fedcba9876543210, made by an account the server cannot read, for its own, and finishes no replacement another account may have begun; rename D:\data, if it is there, and that new directory aside from an elevated command prompt, to names of your own, start Mochi, which makes a new directory, stop it, and copy back into the new directory from an elevated command prompt only the files you recognise, never a directory itself; then start Mochi`) || strings.Contains(err.Error(), "setowner") || strings.Contains(err.Error(), "as the account") {
-		t.Errorf("the refusal of a replacement with no new directory the server takes is %v", err)
+	// may be any account, but the way round by hand; and since the server
+	// moved nothing, and so made no copy, what another account may have made
+	// or changed is never copied back: the files are written anew.
+	if err := directories_stranded(`D:\data`, unclaimed, true); err == nil || !strings.Contains(err.Error(), `but the server does not take D:\data~new-0123456789abcdef, made by HOST\alice (S-1-5-21-1-2-3-1001), or D:\data~new-fedcba9876543210, made by an account the server cannot read, for its own, and finishes no replacement another account may have begun; rename D:\data, if it is there, and that new directory aside from an elevated command prompt, to names of your own, start Mochi, which makes a new directory, stop it, and write into the new directory anew from an elevated command prompt only the files you recognise, with what they should hold, never copying them from a directory renamed aside, which the account that made it can still change; then start Mochi`) || strings.Contains(err.Error(), "setowner") || strings.Contains(err.Error(), "as the account") || strings.Contains(err.Error(), "copy back") {
+		t.Errorf("THE POINT: the refusal of a replacement with no new directory the server takes is %v", err)
 	}
 	// With none, the directory still being emptied holds what had not been
-	// carried, and is renamed aside for what is in it to be copied back; one
-	// emptied holds nothing to keep.
-	if err := directories_stranded(`D:\data`, nil, true); err == nil || !strings.Contains(err.Error(), `D:\data still holds what had not been carried out of it`) || !strings.HasSuffix(err.Error(), `rename D:\data aside from an elevated command prompt, start Mochi, which makes a new directory, stop it, and copy back into the new directory from the one renamed aside only the files you recognise, never a directory itself; then start Mochi`) || strings.Contains(err.Error(), "backup") {
-		t.Errorf("the refusal of a replacement with no new directory, still being emptied, is %v", err)
+	// carried, and is renamed aside, the files the operator recognises written
+	// anew; one emptied holds nothing to keep.
+	if err := directories_stranded(`D:\data`, nil, true); err == nil || !strings.Contains(err.Error(), `D:\data still holds what had not been carried out of it`) || !strings.HasSuffix(err.Error(), `rename D:\data aside from an elevated command prompt, start Mochi, which makes a new directory, stop it, and write into the new directory anew from an elevated command prompt only the files you recognise, with what they should hold, never copying them from the one renamed aside, which another account may still change; then start Mochi`) || strings.Contains(err.Error(), "backup") || strings.Contains(err.Error(), "copy back") {
+		t.Errorf("THE POINT: the refusal of a replacement with no new directory, still being emptied, is %v", err)
 	}
 	if err := directories_stranded(`D:\data`, nil, false); err == nil || !strings.Contains(err.Error(), "and none is there; restore it from a backup") {
 		t.Errorf("the refusal of a replacement with no new directory is %v", err)
@@ -3505,17 +3567,19 @@ func TestServerCreatesTheWindowsConfigurationBeforeReadingIt(t *testing.T) {
 	// file [files] domains names into the data directory only from that copy;
 	// and its place's record is written again with all of it.
 	returned := static_function_source(t, text, "func ini_returned(")
-	taken := strings.Index(returned, "move.checked = ini_frozen(place, move.place, name, trust)")
+	taken := strings.Index(returned, "move.checked, move.held = ini_frozen(place, move.place, name, trust)")
 	copied := strings.Index(returned, "move.own, move.setting, move.copy = own, setting, absolute\n\tif setting != \"\" {\n\t\tmove.copy = \"\"\n\t\tif move.checked != \"\" {\n\t\t\tmove.copy = ini_destination(name, trust)\n\t\t}\n\t}")
 	rewritten := strings.Index(returned, "directories_inscribe(place, name, *move)")
 	if taken < 0 || copied < taken || rewritten < copied {
 		t.Errorf("THE POINT: ini_returned does not give each moved file a copy of its own to check and copy back, recorded: frozen@%d copied@%d rewritten@%d\n%s", taken, copied, rewritten, returned)
 	}
 	// The copy is read through a handle of its own on what was moved, only
-	// when that is a regular file, and made in its place.
+	// when that is a regular file, and made in its place; the handle shares
+	// reading alone, so no process writes to what was moved while it is
+	// copied, and one holding it open for writing is told as held.
 	frozen := static_function_source(t, text, "func ini_frozen(")
-	if !strings.Contains(frozen, "source, err := directories_relative(handle, name, directories_reading|windows.FILE_READ_DATA, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE)") || !strings.Contains(frozen, "if err != nil || object.reparse() || object.directory() || object.attributes&ini_device != 0 {\n\t\treturn \"\"\n\t}") || !strings.Contains(frozen, "if err := directories_copy(source, directories_join(place, name), handle, frozen, destination, trust); err != nil {") {
-		t.Errorf("ini_frozen copies what is not a regular file, or elsewhere than its place:\n%s", frozen)
+	if !strings.Contains(frozen, "source, err := directories_create(handle, name, directories_reading|windows.FILE_READ_DATA, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, windows.FILE_SHARE_READ, nil)") || !strings.Contains(frozen, "return \"\", errors.Is(err, windows.ERROR_SHARING_VIOLATION)") || !strings.Contains(frozen, "if err != nil || object.reparse() || object.directory() || object.attributes&ini_device != 0 {\n\t\treturn \"\", false\n\t}") || !strings.Contains(frozen, "if err := directories_copy(source, directories_join(place, name), handle, frozen, destination, trust); err != nil {") {
+		t.Errorf("THE POINT: ini_frozen copies what is not a regular file, elsewhere than its place, or while another process may write to it:\n%s", frozen)
 	}
 	// mochi.conf another account may keep as its own is replaced by renaming
 	// it aside and copying it back elevated, never by a configuration named
@@ -3587,5 +3651,44 @@ func TestDirectoriesDenialSaysHowToRun(t *testing.T) {
 	}
 	if body := static_function_source(t, string(source), "func directories_hint("); !strings.Contains(body, "return directories_denial(err, windows.ERROR_ACCESS_DENIED)") {
 		t.Errorf("directories_hint does not look for Windows's access denied:\n%s", body)
+	}
+}
+
+// TestDirectoriesFreezeWhatMayBePutBack: what the server moves out that
+// whoever put it there may put back, a file or a directory, the data or cache
+// directory itself among them, is copied in its place once it is moved, the
+// copy recorded with the move, before the refusal names it; a file is read
+// sharing no writing, refused when another process holds it open for
+// writing, and a copy cut short is deleted; a directory's links and
+// junctions are never followed; and a file the configuration names is left
+// to ini_returned, within its bound.
+func TestDirectoriesFreezeWhatMayBePutBack(t *testing.T) {
+	source, err := os.ReadFile("directories_secure_windows.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(source)
+	expel := static_function_source(t, text, "func directories_expel(")
+	moved := strings.Index(expel, "if err := directories_rename(entry, made, name); err != nil {")
+	frozen := strings.Index(expel, "if move.restore && !trust.configured {\n\t\tmove.checked, move.held, move.partial = directories_freeze(made, place, name, directory, trust)\n\t\tdirectories_inscribe(made, name, move)\n\t}")
+	recorded := strings.Index(expel, "trust.moved = append(trust.moved, move)")
+	if moved < 0 || frozen < moved || recorded < frozen {
+		t.Errorf("THE POINT: directories_expel does not copy what may be put back once it is moved, recorded, before the move is named: moved@%d frozen@%d recorded@%d\n%s", moved, frozen, recorded, expel)
+	}
+	file := static_function_source(t, text, "func directories_frozen(")
+	if !strings.Contains(file, "source, err := directories_create(parent, name, directories_reading|windows.FILE_READ_DATA, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE, nil)") || !strings.Contains(file, "return false, errors.Is(err, windows.ERROR_SHARING_VIOLATION)") || !strings.Contains(file, "if err != nil || object.reparse() || object.directory() || object.attributes&ini_device != 0 {") || !strings.Contains(file, "if err := directories_copy(source, path, into, frozen, destination, trust); err != nil {\n\t\tif partial, err := directories_relative(into, frozen, directories_relocating, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE); err == nil {\n\t\t\tdirectories_remove(partial)") {
+		t.Errorf("THE POINT: directories_frozen copies a file another process may write to, what is not a regular file, or leaves a copy cut short:\n%s", file)
+	}
+	tree := static_function_source(t, text, "func directories_frozen_tree(")
+	if !strings.Contains(tree, "case entry.attributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0:\n\t\t\tpartial = true") || !strings.Contains(tree, "if err != nil || object.reparse() || !object.directory() {") || !strings.Contains(tree, "if directories_step() != nil {\n\t\t\treturn true\n\t\t}") {
+		t.Errorf("THE POINT: directories_frozen_tree follows a link or junction, or copies on past a stop:\n%s", tree)
+	}
+	freeze := static_function_source(t, text, "func directories_freeze(")
+	if !strings.Contains(freeze, `frozen := name + "-checked"`) || !strings.Contains(freeze, "duplicate, made, err := directories_make(handle, frozen, directories_reading, directories_sharing, nil)") || !strings.Contains(freeze, "if !made {\n\t\treturn \"\", false, false\n\t}") {
+		t.Errorf("THE POINT: directories_freeze does not make its copy fresh beside what was moved, in the place:\n%s", freeze)
+	}
+	judged := static_function_source(t, text, "func ini_judged(")
+	if !strings.Contains(judged, "trust.configured = true\n\tdefer func() { trust.configured = false }()") {
+		t.Errorf("THE POINT: ini_judged lets directories_expel copy a configured file past ini_frozen_maximum:\n%s", judged)
 	}
 }

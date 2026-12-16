@@ -359,6 +359,14 @@ func TestEncodeSearchesNoObjectOverTheMaximum(t *testing.T) {
 	if found := deltas(one.Size() - 1); found != 0 {
 		t.Errorf("THE POINT: objects over the maximum were searched, and %d went as deltas", found)
 	}
+	// At one's own size one is searched and other, two bytes longer and
+	// sorted before it, is its only base, over the maximum.
+	if other.Size() != one.Size()+2 {
+		t.Fatalf("CONTROL: other is %d bytes and one %d, want other two longer", other.Size(), one.Size())
+	}
+	if found := deltas(one.Size()); found != 0 {
+		t.Errorf("THE POINT: a base over the maximum was offered to a target under it: %d deltas", found)
+	}
 	if found := deltas(one.Size() + 100); found != 1 {
 		t.Errorf("objects under the maximum went as %d deltas, want 1", found)
 	}

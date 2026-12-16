@@ -836,8 +836,8 @@ var (
 			{"tokens/create", ""},
 		}},
 		// Words signs each snapshot it relays with its writer's key, so a
-		// replica in a game of three or four takes a move only from the
-		// player it names (lib/starlark/games.star).
+		// player's copy of a game of three or four takes a move only from
+		// the player it names (lib/starlark/games.star).
 		{"12s6o3pyRNvDY6UbpjgidgibnYBKoLhak5mUUM9ZGLDnv6tmETy", "Words", []struct{ Permission, Object string }{
 			{"entity/sign", ""},
 			{"friends/read", ""},

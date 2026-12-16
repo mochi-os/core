@@ -1465,15 +1465,31 @@ func (r *xmpp_resource) tell() {
 	xmpp_contacts_send(&xmpp_account{user: r.user, id: r.account, address: r.address}, r.full, inner, kind)
 }
 
+// xmpp_probed is when the contacts' presence was last asked for each client,
+// by its user, account and full address: kept apart from the connection, so a
+// client signing in afresh asks no oftener than one coming online again on the
+// same connection. An entry xmpp_probe_interval old goes at the next asking.
+var (
+	xmpp_probed      = map[string]time.Time{}
+	xmpp_probed_lock sync.Mutex
+)
+
 // probe says whether the contacts' presence is asked for a client coming
-// online: not where it was asked for it less than xmpp_probe_interval ago.
+// online: not where it was asked for the same client, on this connection or
+// an earlier one, less than xmpp_probe_interval ago.
 func (r *xmpp_resource) probe() bool {
-	r.lock.Lock()
-	defer r.lock.Unlock()
-	if !r.probed.IsZero() && time.Since(r.probed) < xmpp_probe_interval {
+	key := r.user.UID + " " + r.account + " " + r.full.String()
+	xmpp_probed_lock.Lock()
+	defer xmpp_probed_lock.Unlock()
+	for client, asked := range xmpp_probed {
+		if time.Since(asked) >= xmpp_probe_interval {
+			delete(xmpp_probed, client)
+		}
+	}
+	if _, asked := xmpp_probed[key]; asked {
 		return false
 	}
-	r.probed = time.Now()
+	xmpp_probed[key] = time.Now()
 	return true
 }
 

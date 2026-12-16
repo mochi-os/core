@@ -376,10 +376,11 @@ func xmpp_request_taken(a *xmpp_account, contact jid.JID) bool {
 		debug("XMPP subscription request from %s to %s refused: %s asks too often", contact, a.address, contact)
 		return false
 	}
-	db := db_user_brief(a.user, "networks")
+	db := db_user(a.user, "networks")
 	if db == nil {
 		return false
 	}
+	defer db.close()
 	// An address's domain is what follows its @, or the whole of one with
 	// none.
 	rows, err := db.rows("select substr(address, instr(address, '@') + 1) as domain, count(*) as count from roster where account=? and pending=1 group by 1", a.id)

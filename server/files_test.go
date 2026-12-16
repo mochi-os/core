@@ -151,6 +151,62 @@ func TestFileCopy(t *testing.T) {
 	}
 }
 
+// TestFileCopyTemporaryFitsTheDestination: a copy's temporary is named apart
+// from its destination, so a destination whose name is as long as the
+// validator allows still lands and leaves nothing beside it; and a temporary a
+// stopped copy left is removed at the next walk of its user's storage, not
+// counted, once old enough, where no app call could remove it.
+func TestFileCopyTemporaryFitsTheDestination(t *testing.T) {
+	base, thread := file_api_environment(t)
+	if err := os.WriteFile(base+"/source.txt", []byte("BYTES"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	destination := strings.Repeat("d", 250)
+	if !valid(destination, "filepath") {
+		t.Fatal("CONTROL: a 250-byte name is refused by the validator")
+	}
+	if _, err := api_file_copy(thread, sl.NewBuiltin("mochi.file.copy", nil), sl.Tuple{sl.String("source.txt"), sl.String(destination)}, nil); err != nil {
+		t.Errorf("THE POINT: a copy to a 250-byte name failed: %v", err)
+	}
+	if landed, _ := os.ReadFile(base + "/" + destination); string(landed) != "BYTES" {
+		t.Errorf("the copy to a 250-byte name landed as %q", landed)
+	}
+	entries, _ := os.ReadDir(base)
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), file_copy_prefix) {
+			t.Errorf("the copy left its temporary %s behind", entry.Name())
+		}
+	}
+
+	// Temporaries a stopped copy left: an old one goes at the walk and is not
+	// counted; a fresh one, which a running copy may hold, stays and is.
+	stale, fresh := base+"/"+file_copy_prefix+uid(), base+"/"+file_copy_prefix+uid()
+	for _, name := range []string{stale, fresh} {
+		if err := os.WriteFile(name, []byte("0123456789"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Now().Add(-2 * file_copy_abandoned)
+	os.Chtimes(stale, old, old)
+	before, err := dir_size(user_storage_dir(&User{UID: "testuser"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	used, err := storage_measure(user_storage_dir(&User{UID: "testuser"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stale); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("THE POINT: a temporary a stopped copy left an hour since is still there after the walk (%v)", err)
+	}
+	if used != before-10 {
+		t.Errorf("THE POINT: the walk counted %d bytes, want %d without the stale temporary", used, before-10)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Errorf("CONTROL: a fresh temporary, which a running copy may hold, was removed: %v", err)
+	}
+}
+
 // TestFileCopyRefusesEscapingSymlink is the containment check for the write
 // side. The path validator inspects the string, and a symlink is not in the
 // string, so a link planted at the destination must not redirect the copy

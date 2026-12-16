@@ -798,6 +798,10 @@ type rIterator struct {
 	// Changed for Mochi: the steps the iterator may still take, nil for no
 	// bound. See Bounded.
 	steps *int
+	// Changed for Mochi: done closes when the walk's caller has gone, and
+	// taken counts the steps since it was last looked at. See BoundedUntil.
+	done  <-chan struct{}
+	taken int
 	// Changed for Mochi: the occurrences built at a reading the zone skips,
 	// in time order, waiting for the walk to reach their time. See emit.
 	held []time.Time
@@ -931,7 +935,7 @@ func (iterator *rIterator) spend() bool {
 	if iterator.steps == nil {
 		return true
 	}
-	if *iterator.steps <= 0 {
+	if *iterator.steps <= 0 || iterator.gone(1) {
 		iterator.finished = true
 		return false
 	}
@@ -947,7 +951,7 @@ func (iterator *rIterator) charge(count int) bool {
 	if iterator.steps == nil {
 		return true
 	}
-	if *iterator.steps < count {
+	if *iterator.steps < count || iterator.gone(count) {
 		*iterator.steps = 0
 		iterator.finished = true
 		return false
@@ -955,6 +959,30 @@ func (iterator *rIterator) charge(count int) bool {
 	*iterator.steps -= count
 	tally(&counts.paid, count)
 	return true
+}
+
+// Changed for Mochi: checkSteps is how many steps a walk takes between looks
+// at whether its caller has gone, so a look costs little beside the steps.
+const checkSteps = 1024
+
+// Changed for Mochi: gone counts count steps towards the next look at done,
+// and reports whether the walk's caller has gone, after which every step it
+// had left is spent (*steps is 0), as when they run out.
+func (iterator *rIterator) gone(count int) bool {
+	if iterator.done == nil {
+		return false
+	}
+	if iterator.taken += count; iterator.taken < checkSteps {
+		return false
+	}
+	iterator.taken = 0
+	select {
+	case <-iterator.done:
+		*iterator.steps = 0
+		return true
+	default:
+		return false
+	}
 }
 
 // Changed for Mochi: counting is set while a caller counts the work walks do;
@@ -1405,7 +1433,7 @@ func (s *reusingRemainSlice) Pop() (ret time.Time, ok bool) {
 
 // Iterator return an iterator for RRule
 func (r *RRule) Iterator() Next {
-	return r.iterator(nil)
+	return r.iterator(nil, nil)
 }
 
 // Changed for Mochi: Bounded returns an iterator for the rule that takes at
@@ -1416,11 +1444,19 @@ func (r *RRule) Iterator() Next {
 // ends, as if the rule had, and *steps is 0. The cost of reaching an
 // occurrence is then bounded however rarely, or never, the rule matches.
 func (r *RRule) Bounded(steps *int) Next {
-	return r.iterator(steps)
+	return r.iterator(steps, nil)
 }
 
-func (r *RRule) iterator(steps *int) Next {
-	iterator := rIterator{steps: steps}
+// Changed for Mochi: BoundedUntil is Bounded for a caller that may go before
+// the steps are spent: once done closes, the iterator ends within checkSteps
+// steps, its steps spent, as if they had run out, though one call is walking
+// a rule that never matches.
+func (r *RRule) BoundedUntil(steps *int, done <-chan struct{}) Next {
+	return r.iterator(steps, done)
+}
+
+func (r *RRule) iterator(steps *int, done <-chan struct{}) Next {
+	iterator := rIterator{steps: steps, done: done}
 	// Changed for Mochi: the walk begins at the start's reading; see
 	// ROption.Reading.
 	start := r.start()

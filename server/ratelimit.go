@@ -782,15 +782,23 @@ func url_budget(av *AppVersion) int {
 }
 
 // url_admit charges one outbound mochi.url request to the calling app, against
-// the budget of the version the call runs under. A call with no app context is
-// core's own and is not charged.
-func url_admit(t *sl.Thread) bool {
+// the budget of the version the call runs under, answering nil when it is
+// admitted and else the refusal, which names that budget, not the limiter's
+// default. A call with no app context is core's own and is not charged.
+func url_admit(t *sl.Thread) error {
 	app := principal_app(t)
 	if app == nil {
-		return true
+		return nil
 	}
 	user, _ := principal_storage(t)
-	return rate_limit_url.admit(app.id, url_budget(app.active(user)))
+	budget := url_budget(app.active(user))
+	if rate_limit_url.admit(app.id, budget) {
+		return nil
+	}
+	return &RateLimitError{
+		Retry:  rate_limit_url.retry(app.id),
+		detail: strconv.Itoa(budget) + " requests per minute",
+	}
 }
 
 // refund gives back one request allow counted against key in its current

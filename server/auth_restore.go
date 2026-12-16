@@ -2282,11 +2282,11 @@ func restore_directory_scan(path string) error {
 		return err
 	}
 	defer file.Close()
-	info, err := file.Stat()
+	information, err := file.Stat()
 	if err != nil {
 		return err
 	}
-	size := info.Size()
+	size := information.Size()
 	malformed := fmt.Errorf("bundle is not a zip archive")
 
 	// The end record: the last signature in the final kilobyte, else in the

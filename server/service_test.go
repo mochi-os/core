@@ -10,7 +10,9 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -217,6 +219,40 @@ func TestServiceCallCarriesTheSignInToABrowserAccount(t *testing.T) {
 	}
 	if row, _ := db_user(user, "user").row("select login from accounts where type='browser'"); row_string(row, "login") != "" {
 		t.Errorf("a call no signed-in request made bound the account to %q", row_string(row, "login"))
+	}
+}
+
+// TestSignOutTellsTheAppOfItsBrowserAccounts: a sign-out removes the browser
+// push accounts its sign-in registered and tells the notifications app of
+// each (account_removed), as every other removal does, so the app forgets
+// their destinations and queued pushes; another sign-in's account stays.
+func TestSignOutTellsTheAppOfItsBrowserAccounts(t *testing.T) {
+	test_data_directory(t)
+	user := create_permission_test_user(t, "u-signout")
+	var mutex sync.Mutex
+	var told []string
+	handle_test_notifications(t, func(u *User, args Map) {
+		mutex.Lock()
+		defer mutex.Unlock()
+		id, _ := args["id"].(string)
+		told = append(told, id)
+	})
+	db := db_user(user, "user")
+	defer db.close()
+	db.exec("insert into accounts (id, type, created, login) values ('b1', 'browser', 1, 'ended'), ('b2', 'browser', 1, 'ended'), ('b3', 'browser', 1, 'other')")
+
+	account_login_end(user, "ended")
+
+	mutex.Lock()
+	sort.Strings(told)
+	got := strings.Join(told, ",")
+	mutex.Unlock()
+	if got != "b1,b2" {
+		t.Errorf("THE POINT: the app was told of %q at sign-out, want b1,b2", got)
+	}
+	rows, _ := db.rows("select id from accounts order by id")
+	if len(rows) != 1 || row_string(rows[0], "id") != "b3" {
+		t.Errorf("the accounts left after the sign-out are %v, want b3 alone", rows)
 	}
 }
 

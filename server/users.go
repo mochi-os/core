@@ -1461,6 +1461,8 @@ func api_user_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		// An administrator's storage is exempt and never measured, so a
 		// figure kept from before a promotion would hold them to the quota.
 		storage_forget(id)
+		// The apps whose rules name a role are told who holds it changed.
+		role_changed(old.role, role)
 		if role == "administrator" {
 			audit_admin_escalation(user.Username, id, "promote")
 		} else if old.role == "administrator" {

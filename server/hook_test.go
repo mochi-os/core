@@ -52,14 +52,20 @@ func hook_test_user(t *testing.T, uid string) *User {
 // hook_test_app installs a Starlark app declaring the group/changed hook.
 func hook_test_app(t *testing.T, id string) *App {
 	t.Helper()
+	return hook_test_app_with(t, id, hook_source, map[string]AppHook{hook_code_group_changed: {Function: "hook_group_changed"}})
+}
+
+// hook_test_app_with installs a Starlark app of source declaring hooks.
+func hook_test_app_with(t *testing.T, id string, source string, hooks map[string]AppHook) *App {
+	t.Helper()
 	star := filepath.Join(t.TempDir(), id+".star")
-	if err := os.WriteFile(star, []byte(hook_source), 0o644); err != nil {
+	if err := os.WriteFile(star, []byte(source), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	a := app_external(id)
 	av := &AppVersion{Version: "1.0", Execute: []string{star}}
 	av.Architecture.Engine = "starlark"
-	av.Hooks = map[string]AppHook{hook_code_group_changed: {Function: "hook_group_changed"}}
+	av.Hooks = hooks
 	av.app = a
 	apps_lock.Lock()
 	a.versions = map[string]*AppVersion{"1.0": av}
@@ -80,6 +86,12 @@ func hook_test_app(t *testing.T, id string) *App {
 // order the rows sort.
 func hook_told(t *testing.T, user *User, app *App) []string {
 	t.Helper()
+	return hook_told_of(t, user, app, hook_code_group_changed)
+}
+
+// hook_told_of answers what each call of app's handler for code was told of.
+func hook_told_of(t *testing.T, user *User, app *App, code string) []string {
+	t.Helper()
 	if !file_exists(filepath.Join(data_dir, "users", user.UID, app.id, "app.db")) {
 		return nil
 	}
@@ -88,7 +100,7 @@ func hook_told(t *testing.T, user *User, app *App) []string {
 		t.Fatal("the app's system database could not be opened")
 	}
 	defer db.close()
-	rows, err := db.rows("select operation from access where subject='told' and granter=?", hook_code_group_changed)
+	rows, err := db.rows("select operation from access where subject='told' and granter=?", code)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,6 +187,105 @@ func TestGroupChangesTellTheAppsWhoseRulesNameThem(t *testing.T) {
 	}
 	if file_exists(filepath.Join(data_dir, "users", user.UID, wikis.id, "app.db")) {
 		t.Error("telling the apps laid a rules database for an app the user had none for")
+	}
+}
+
+// TestRoleChangesTellTheAppsWhoseRulesNameThem: a promotion changes who holds
+// "administrator", so each user whose rules in an app name "#administrator"
+// has the app told, as that user, with the roles named; an app whose rules
+// name only "#user", which every user holds either way, is not told; and the
+// code is a catalogue code of its own.
+func TestRoleChangesTellTheAppsWhoseRulesNameThem(t *testing.T) {
+	owner := hook_test_user(t, "u-owner")
+	original := group_changes_delay
+	group_changes_delay = 200 * time.Millisecond
+	t.Cleanup(func() { group_changes_delay = original })
+	if !hook_catalogue[hook_code_role_changed] || hook_code_role_changed != "role/changed" {
+		t.Fatal("CONTROL: role/changed is not in the catalogue")
+	}
+	source := `
+def hook_role_changed(e):
+    mochi.access.allow("told", "call/" + mochi.uid(), ",".join(e.detail["roles"]), e.code)
+`
+	hooks := map[string]AppHook{hook_code_role_changed: {Function: "hook_role_changed"}}
+	forums := hook_test_app_with(t, "roleforums", source, hooks)
+	wikis := hook_test_app_with(t, "rolewikis", source, hooks)
+	for app, subject := range map[*App]string{forums: "#administrator", wikis: "#user"} {
+		db := db_app_system(owner, app)
+		if db == nil {
+			t.Fatal("the app's system database could not be opened")
+		}
+		db.access_set(subject, "forum/f", "view", true, owner.UID)
+		db.close()
+	}
+
+	role_changed("user", "administrator")
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) && len(hook_told_of(t, owner, forums, hook_code_role_changed)) < 1 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(4 * group_changes_delay)
+	if told := hook_told_of(t, owner, forums, hook_code_role_changed); len(told) != 1 || told[0] != "administrator" {
+		t.Errorf("THE POINT: after a promotion, the app whose rules name #administrator was told %v, want [administrator]", told)
+	}
+	if told := hook_told_of(t, owner, wikis, hook_code_role_changed); len(told) != 0 {
+		t.Errorf("THE POINT: the app whose rules name only #user was told %v", told)
+	}
+	if told := hook_told(t, owner, forums); len(told) != 0 {
+		t.Errorf("a role change was told as group/changed: %v", told)
+	}
+}
+
+// TestHookRetriedOnceAfterAFailure: a handler that fails is called once more a
+// moment later with the same detail, and not again after a second failure.
+func TestHookRetriedOnceAfterAFailure(t *testing.T) {
+	user := hook_test_user(t, "u-retried")
+	saved := hook_retry_delay
+	hook_retry_delay = 100 * time.Millisecond
+	t.Cleanup(func() { hook_retry_delay = saved })
+	source := `
+def hook_group_changed(e):
+    mochi.access.allow("tried", "call/" + mochi.uid(), ",".join(e.detail["groups"]), e.code)
+    if not mochi.file.exists("tried"):
+        mochi.file.write("tried", "once")
+        fail("a read that did not last")
+    mochi.access.allow("told", "call/" + mochi.uid(), ",".join(e.detail["groups"]), e.code)
+`
+	app := hook_test_app_with(t, "hookretried", source, map[string]AppHook{hook_code_group_changed: {Function: "hook_group_changed"}})
+	db := db_app_system(user, app)
+	if db == nil {
+		t.Fatal("the app's system database could not be opened")
+	}
+	db.access_set("@family", "forum/f", "view", true, user.UID)
+	db.close()
+
+	hook_tell(user, app, hook_code_group_changed, map[string]any{"groups": []any{"family"}}, "group changes "+user.UID)
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) && len(hook_told(t, user, app)) < 1 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if told := hook_told(t, user, app); len(told) != 1 || told[0] != "family" {
+		t.Errorf("THE POINT: a handler that failed once was told %v after its retry, want [family]", told)
+	}
+
+	// A handler that fails every time is called twice, not more.
+	always := `
+def hook_group_changed(e):
+    mochi.access.allow("tried", "call/" + mochi.uid(), ",".join(e.detail["groups"]), e.code)
+    fail("always")
+`
+	failing := hook_test_app_with(t, "hookfailing", always, map[string]AppHook{hook_code_group_changed: {Function: "hook_group_changed"}})
+	db = db_app_system(user, failing)
+	if db == nil {
+		t.Fatal("the app's system database could not be opened")
+	}
+	db.close()
+	hook_tell(user, failing, hook_code_group_changed, map[string]any{"groups": []any{"family"}}, "group changes "+user.UID)
+	time.Sleep(6 * hook_retry_delay)
+	db = db_app_system(user, failing)
+	defer db.close()
+	if n := db.integer("select count(*) from access where subject='tried'"); n != 2 {
+		t.Errorf("THE POINT: a handler failing every time was called %d times, want twice", n)
 	}
 }
 

@@ -2537,14 +2537,10 @@ func web_serve_html(c *gin.Context, a *App, av *AppVersion, aa *AppAction, e *En
 		// to, on this server too, is told the origin it came from and no more.
 		c.Header("Referrer-Policy", "strict-origin")
 		c.Header("Content-Type", "text/html; charset=utf-8")
-		// User-specific theme is baked in — prevent shared caches from
-		// serving one user's appearance to another. Short private
-		// maximum-age covers rapid app switching without a server round-trip.
-		if web_cache {
-			c.Header("Cache-Control", "private, max-age=60")
-		} else {
-			c.Header("Cache-Control", "no-cache, no-store, must-revalidate")
-		}
+		// Never stored: each frame's address carries a secret of its own, so
+		// no stored copy could serve another frame, and the secret is kept
+		// out of the browser's cache; the user's theme is baked in too.
+		c.Header("Cache-Control", "no-store")
 		c.Header("Vary", "Cookie")
 		c.String(http.StatusOK, content)
 		return

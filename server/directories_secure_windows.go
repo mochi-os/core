@@ -1437,6 +1437,9 @@ func ini_judged(path string, secret bool, setting string, trust *directories_tru
 	}
 	trust.kept = absolute
 	defer trust.release()
+	// What it moves is copied by ini_returned, within ini_frozen_maximum.
+	trust.configured = true
+	defer func() { trust.configured = false }()
 	directories_recall(handle, folder, name, trust)
 	// mochi.conf, and its default, the server's own, that another account
 	// could delete or write to, are moved out as what is not the server's is,
@@ -1487,7 +1490,7 @@ const ini_frozen_maximum = 16 << 20
 func ini_returned(name, absolute, setting string, own bool, trust *directories_trust) {
 	place := trust.places[len(trust.places)-1]
 	move := &trust.moved[len(trust.moved)-1]
-	move.checked = ini_frozen(place, move.place, name, trust)
+	move.checked, move.held = ini_frozen(place, move.place, name, trust)
 	move.own, move.setting, move.copy = own, setting, absolute
 	if setting != "" {
 		move.copy = ""
@@ -1506,29 +1509,32 @@ func ini_returned(name, absolute, setting string, own bool, trust *directories_t
 // account the refusal names may still hold what was moved open, and so
 // change it after the operator checks it; the copy, made in the place, which
 // only the server's accounts can change, cannot be, and is what the operator
-// checks and copies back.
-func ini_frozen(handle windows.Handle, place, name string, trust *directories_trust) string {
-	source, err := directories_relative(handle, name, directories_reading|windows.FILE_READ_DATA, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE)
+// checks and copies back. What was moved is opened sharing reading alone, so
+// no process writes to it while it is copied, and one still holding it open
+// for writing refuses the open: no copy is made then, and held says so, for
+// the way back to tell the operator (directories_uncopied).
+func ini_frozen(handle windows.Handle, place, name string, trust *directories_trust) (string, bool) {
+	source, err := directories_create(handle, name, directories_reading|windows.FILE_READ_DATA, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, windows.FILE_SHARE_READ, nil)
 	if err != nil {
-		return ""
+		return "", errors.Is(err, windows.ERROR_SHARING_VIOLATION)
 	}
 	defer windows.CloseHandle(source)
 	object, err := directories_examine(source, trust)
 	if err != nil || object.reparse() || object.directory() || object.attributes&ini_device != 0 {
-		return ""
+		return "", false
 	}
 	// Another account's file is copied too, so its size is bounded: no
 	// configuration, certificate or key comes near it.
 	var information windows.ByHandleFileInformation
 	if windows.GetFileInformationByHandle(source, &information) != nil || int64(information.FileSizeHigh)<<32|int64(information.FileSizeLow) > ini_frozen_maximum {
-		return ""
+		return "", false
 	}
 	frozen := name + "-checked"
 	destination := directories_join(place, frozen)
 	if err := directories_copy(source, directories_join(place, name), handle, frozen, destination, trust); err != nil {
-		return ""
+		return "", false
 	}
-	return destination
+	return destination, false
 }
 
 // directories_base is the last name in path, a Windows path.
@@ -2933,17 +2939,20 @@ func directories_rules(dacl *windows.ACL) ([]directories_rule, error) {
 // lock is at work in, or the file a check judges, beside which what is not
 // the server's is moved out, moved, what has been (directories_expel), and
 // haven, the directory it was moved into, open, at refuge, which the start
-// keeps open until it is done (release).
+// keeps open until it is done (release). configured is a check of a file the
+// configuration names (ini_judged), whose move is copied by ini_returned,
+// within ini_frozen_maximum, rather than by directories_expel.
 type directories_trust struct {
-	accounts []string
-	owners   []string
-	names    map[string]string
-	elevated bool
-	kept     string
-	moved    []directories_movement
-	places   []windows.Handle
-	haven    windows.Handle
-	refuge   string
+	accounts   []string
+	owners     []string
+	names      map[string]string
+	elevated   bool
+	kept       string
+	moved      []directories_movement
+	places     []windows.Handle
+	haven      windows.Handle
+	refuge     string
+	configured bool
 }
 
 // release closes the directory what was moved out went into, and the places
@@ -3119,9 +3128,142 @@ func directories_expel(entry windows.Handle, name string, alien *directories_ali
 		windows.CloseHandle(made)
 		return directories_unmoved(alien, err, directories_held(err), directories_forbidden(err))
 	}
+	// What whoever put it there may put back is copied in its place, and the
+	// copy, which no other account can change, is what the refusal names
+	// (directories_frozen_back), recorded with the move. A file the
+	// configuration names is copied by ini_returned instead.
+	if move.restore && !trust.configured {
+		move.checked, move.held, move.partial = directories_freeze(made, place, name, directory, trust)
+		directories_inscribe(made, name, move)
+	}
 	trust.places = append(trust.places, made)
 	trust.moved = append(trust.moved, move)
 	return nil
+}
+
+// directories_freeze copies what was moved into place, open as handle, under
+// name, into a new entry beside it, name with -checked after it, which takes
+// the place's DACL, so only the server's accounts can change it, as what was
+// moved, which keeps its owner, its own list and every handle open to it,
+// may still be changed by the account that made it: a file read through a
+// handle of its own sharing reading alone, so no process writes to it as it
+// is copied (directories_frozen); a directory made again, with each regular
+// file in it copied so and each directory in it made again, however deep. It
+// returns the copy's path, empty when there is none; held, a file another
+// process held open for writing, of which there is then no copy; and partial,
+// a directory's copy that lacks something it held: a file another process
+// held open for writing, one that could not be read or copied, or what is
+// neither a regular file nor a directory, as a link or a junction is, which
+// is never followed.
+func directories_freeze(handle windows.Handle, place, name string, directory bool, trust *directories_trust) (string, bool, bool) {
+	frozen := name + "-checked"
+	destination := directories_join(place, frozen)
+	if !directory {
+		copied, held := directories_frozen(handle, name, directories_join(place, name), handle, frozen, destination, trust)
+		if !copied {
+			return "", held, false
+		}
+		return destination, false, false
+	}
+	source, err := directories_relative(handle, name, directories_reading, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE)
+	if err != nil {
+		return "", false, false
+	}
+	defer windows.CloseHandle(source)
+	if object, err := directories_examine(source, trust); err != nil || object.reparse() || !object.directory() {
+		return "", false, false
+	}
+	duplicate, made, err := directories_make(handle, frozen, directories_reading, directories_sharing, nil)
+	if err != nil {
+		return "", false, false
+	}
+	defer windows.CloseHandle(duplicate)
+	if !made {
+		return "", false, false
+	}
+	return destination, false, directories_frozen_tree(source, directories_join(place, name), duplicate, destination, trust)
+}
+
+// directories_frozen_tree copies what source, a directory open at path,
+// holds into duplicate, the directory made for it at destination, as
+// directories_freeze says, and reports whether the copy lacks anything it
+// holds. A stop the server is told of ends it, the copy lacking what was
+// not reached.
+func directories_frozen_tree(source windows.Handle, path string, duplicate windows.Handle, destination string, trust *directories_trust) bool {
+	listed, err := directories_enumerate(source, path)
+	if err != nil {
+		return true
+	}
+	partial := false
+	for _, entry := range listed {
+		if directories_step() != nil {
+			return true
+		}
+		inner, copied := directories_join(path, entry.name), directories_join(destination, entry.name)
+		switch {
+		case entry.attributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0:
+			partial = true
+		case entry.attributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0:
+			child, err := directories_relative(source, entry.name, directories_reading, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE)
+			if err != nil {
+				partial = true
+				continue
+			}
+			object, err := directories_examine(child, trust)
+			if err != nil || object.reparse() || !object.directory() {
+				windows.CloseHandle(child)
+				partial = true
+				continue
+			}
+			made, fresh, err := directories_make(duplicate, entry.name, directories_reading, directories_sharing, nil)
+			if err != nil || !fresh {
+				if err == nil {
+					windows.CloseHandle(made)
+				}
+				windows.CloseHandle(child)
+				partial = true
+				continue
+			}
+			if directories_frozen_tree(child, inner, made, copied, trust) {
+				partial = true
+			}
+			windows.CloseHandle(made)
+			windows.CloseHandle(child)
+		default:
+			if done, _ := directories_frozen(source, entry.name, inner, duplicate, entry.name, copied, trust); !done {
+				partial = true
+			}
+		}
+	}
+	return partial
+}
+
+// directories_frozen copies name, a regular file in the directory parent has
+// open, at path, into a new file named frozen in into, at destination, read
+// through a handle sharing no writing, so no process writes to it while it
+// is copied, and one still holding it open for writing refuses the open:
+// held then. Deleting is shared, so the handle the move was made through,
+// which asked for it alone and is still open, does not refuse it. What is not
+// a regular file is not copied, and a copy cut short is deleted, never left
+// to be taken for whole. True once it is copied.
+func directories_frozen(parent windows.Handle, name, path string, into windows.Handle, frozen, destination string, trust *directories_trust) (bool, bool) {
+	source, err := directories_create(parent, name, directories_reading|windows.FILE_READ_DATA, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE, nil)
+	if err != nil {
+		return false, errors.Is(err, windows.ERROR_SHARING_VIOLATION)
+	}
+	defer windows.CloseHandle(source)
+	object, err := directories_examine(source, trust)
+	if err != nil || object.reparse() || object.directory() || object.attributes&ini_device != 0 {
+		return false, false
+	}
+	if err := directories_copy(source, path, into, frozen, destination, trust); err != nil {
+		if partial, err := directories_relative(into, frozen, directories_relocating, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE); err == nil {
+			directories_remove(partial)
+			windows.CloseHandle(partial)
+		}
+		return false, false
+	}
+	return true, false
 }
 
 // directories_inscribe writes the record of move, of name, into the place

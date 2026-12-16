@@ -298,6 +298,25 @@ func ical_test_match(cal *ical.Calendar, comp *ical.Component, prop *ical.Prop, 
 	return ical_query_for(context.Background(), cal, &steps, time.UTC).matches(comp, prop, from, until)
 }
 
+// TestIcalWalkEndsWhenTheCallerGoes: a walk of a series' rule whose caller
+// has gone ends within a few steps, inside the one call to a rule that never
+// matches, rather than spend every step it was given.
+func TestIcalWalkEndsWhenTheCallerGoes(t *testing.T) {
+	start := time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)
+	rule, err := rrule.NewRRule(rrule.ROption{Freq: rrule.SECONDLY, Bysetpos: []int{2}, Dtstart: start})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone := make(chan struct{})
+	close(gone)
+	steps := 1000000
+	readings := &ical_readings{rule: rule, zone: time.UTC, steps: &steps, done: gone}
+	work := ical_test_count(func() { readings.written(start.Add(time.Hour)) })
+	if work.Paid > 4096 || steps != 0 {
+		t.Errorf("THE POINT: a walk whose caller had gone took %d steps of a million (%d left), want it ended within a few thousand", work.Paid, steps)
+	}
+}
+
 // ical_test_work is the work reading a calendar did, counted here and in the
 // recurrence library while a test ran the reading.
 type ical_test_work struct {

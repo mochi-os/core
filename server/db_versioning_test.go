@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1047,6 +1048,9 @@ func TestVersionedStepsKeepTheirSchema(t *testing.T) {
 	check("db_upgrade_65.networks", versioning_schema(db_open("db/networks.db")))
 	db_upgrade_66()
 	check("db_upgrade_66.schedule", versioning_schema(jobs))
+	db_upgrade_67()
+	check("db_upgrade_67.users", versioning_schema(users))
+	check("db_upgrade_67.sessions", versioning_schema(sessions))
 
 	for name, steps := range map[string][]func(*DB) error{
 		"user":          db_user_steps["user"],
@@ -1065,6 +1069,68 @@ func TestVersionedStepsKeepTheirSchema(t *testing.T) {
 			check(fmt.Sprintf("%s_upgrade_%d", name, k+1), versioning_schema(db))
 		}
 	}
+}
+
+// TestSchema67DoesWhatASkippedStepLeft: on an install where steps 33, 34, 37
+// and 42 passed over their work, as a failed read of whether their table was
+// there made them, schema 67 hashes the sessions and step-ups still named by
+// their cookie, adds users.suspended and moves a suspension out of the status,
+// keeps a minted password under no app and indexes tokens by expiry; run again
+// it changes nothing; and a lookup it cannot read stops it.
+func TestSchema67DoesWhatASkippedStepLeft(t *testing.T) {
+	test_bare_directory(t)
+	sessions := db_open("db/sessions.db")
+	sessions.exec("create table sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
+	sessions.exec("create table reauthentication (id text primary key, user text not null, session text not null default '', methods text not null default '', expires integer not null)")
+	cookie := "ABCDEFGHIJ0123456789"
+	sum := sha256.Sum256([]byte(cookie))
+	digest := hex.EncodeToString(sum[:])
+	sessions.exec("insert into sessions (user, code, expires) values ('u1', ?, 1), ('u2', ?, 1)", cookie, strings.Repeat("a", 64))
+	sessions.exec("insert into reauthentication (id, user, session, expires) values ('r1', 'u1', ?, 1)", cookie)
+	users := db_open("db/users.db")
+	users.exec("create table users (uid text not null primary key, username text not null, role text not null default 'user', methods text not null default '', disabled text not null default '', status text not null default 'active', restore_source text not null default '', restore_passkeys integer not null default 0, purge integer not null default 0)")
+	users.exec("insert into users (uid, username, status) values ('u1', 'one@example.com', 'suspended'), ('u2', 'two@example.com', 'active')")
+	users.exec("create table tokens (hash text primary key not null, user text not null, app text not null, created integer not null, expires integer not null default 0, kind text not null default '')")
+	users.exec("insert into tokens (hash, user, app, created, kind) values ('p1', 'u1', 'chat', 1, 'password'), ('s1', 'u1', 'chat', 1, 'signin')")
+
+	db_upgrade_67()
+	if found, _ := sessions.exists("select 1 from sessions where code=?", digest); !found {
+		t.Error("THE POINT: a session still named by its cookie was not named by the cookie's hash")
+	}
+	if found, _ := sessions.exists("select 1 from reauthentication where session=?", digest); !found {
+		t.Error("THE POINT: a step-up still naming its session's cookie was not moved to the hash")
+	}
+	if found, _ := sessions.exists("select 1 from sessions where code=?", strings.Repeat("a", 64)); !found {
+		t.Error("a session already named by its hash was changed")
+	}
+	if row, err := users.row("select status, suspended from users where uid='u1'"); err != nil || row_string(row, "status") != "active" || row_int(row, "suspended") != 1 {
+		t.Errorf("THE POINT: an account suspended by its status read as %v (%v), want active and suspended", row, err)
+	}
+	if row, _ := users.row("select suspended from users where uid='u2'"); row_int(row, "suspended") != 0 {
+		t.Errorf("an active account read as suspended: %v", row)
+	}
+	if row, _ := users.row("select app from tokens where hash='p1'"); row_string(row, "app") != "" {
+		t.Errorf("THE POINT: a minted password is kept under the app %q", row_string(row, "app"))
+	}
+	if row, _ := users.row("select app from tokens where hash='s1'"); row_string(row, "app") != "chat" {
+		t.Errorf("a sign-in token's app was changed to %q", row_string(row, "app"))
+	}
+	if found, _ := users.exists("select 1 from sqlite_master where type='index' and name='tokens_expires'"); !found {
+		t.Error("THE POINT: tokens are not indexed by when they expire")
+	}
+	db_upgrade_67()
+	if row, _ := users.row("select status, suspended from users where uid='u1'"); row_string(row, "status") != "active" || row_int(row, "suspended") != 1 {
+		t.Errorf("run again, schema 67 changed the account to %v", row)
+	}
+
+	// A lookup that cannot be read stops the step.
+	users.internal.Close()
+	defer func() {
+		if message := fmt.Sprint(recover()); !strings.Contains(message, "Schema upgrade 67: users table lookup") {
+			t.Errorf("THE POINT: a lookup that could not be read answered %q, want the step stopped", message)
+		}
+	}()
+	db_upgrade_67()
 }
 
 // TestSchema29KeepsTimesAndRelations: schema 29 gives the events kept before

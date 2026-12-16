@@ -1378,12 +1378,42 @@ func account_login_live(login string) bool {
 }
 
 // account_login_end removes a user's browser push accounts bound to a session
-// that has just ended, at sign-out, before any push looks.
+// that has just ended, at sign-out, before any push looks, and tells the app
+// each is gone (account_removed), as every other removal does. It never
+// fails the sign-out: an account whose read or removal fails is left for its
+// next push, which finds the session ended and retires it the same way.
 func account_login_end(user *User, login string) {
 	if user == nil || login == "" {
 		return
 	}
-	db_user_brief(user, "user").exec_bg("sign-out", "delete from accounts where type='browser' and login=?", login)
+	db := db_user(user, "user")
+	if db == nil {
+		return
+	}
+	defer db.close()
+	if db.absent || db_quarantined(db.path) {
+		return
+	}
+	failed := func(what string, err error) {
+		if db_error_is_corruption(err) {
+			db_quarantine(db.path, "sign-out", err)
+			return
+		}
+		warn("Sign-out of user %s: %s: %v", user.UID, what, err)
+	}
+	rows, err := db.rows("select id from accounts where type='browser' and login=?", login)
+	if err != nil {
+		failed("browser push accounts not read", err)
+		return
+	}
+	for _, row := range rows {
+		id := row_string(row, "id")
+		if err := db.exec_e("delete from accounts where id=?", id); err != nil {
+			failed("browser push account "+id+" not removed", err)
+			continue
+		}
+		account_removed(user, id)
+	}
 }
 
 // account_hosted_lock is held while a user's hosted account is checked for and

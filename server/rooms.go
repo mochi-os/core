@@ -2739,7 +2739,9 @@ func rooms_join(ctx context.Context, user string, address string, via ...spec.Se
 	// The latest invitation's server is asked first. A server that invites
 	// may not be in the room - nothing here says which sender is - so the
 	// room id's own server, which a room id of the versions before 12 names,
-	// and every other invitation's server are asked after it, always.
+	// and every other invitation's server are asked after it, always. A join
+	// no invitation drives asks the servers it was given alone, and the room
+	// id's server only where nothing else names one to ask.
 	rows, _ := networks_database().rows("select sender from invites where room=? and user=? order by created desc", room, user)
 	var invited []spec.ServerName
 	for _, row := range rows {
@@ -2747,10 +2749,11 @@ func rooms_join(ctx context.Context, user string, address string, via ...spec.Se
 			invited = append(invited, inviter.Domain())
 		}
 	}
+	named := slices.ContainsFunc(servers, func(server spec.ServerName) bool { return !federation_local(server) })
 	if len(invited) > 0 {
 		servers = append([]spec.ServerName{invited[0]}, servers...)
 	}
-	if i := strings.IndexByte(room, ':'); i > 0 {
+	if i := strings.IndexByte(room, ':'); i > 0 && (len(invited) > 0 || !named) {
 		servers = append(servers, spec.ServerName(room[i+1:]))
 	}
 	if len(invited) > 1 {

@@ -190,6 +190,68 @@ func TestEmailCannotBeSwitchedOffWhileAnAccountHasNoOtherWay(t *testing.T) {
 	}
 }
 
+// TestMethodCannotBeSwitchedOffWhileAnAccountHasNoOtherWay: switching off
+// passkeys, the authenticator or sign-in providers waits, as email codes do,
+// until no account has that method as its only way in, the user's own email
+// switch counted; and a read of the accounts that fails lets nothing through.
+func TestMethodCannotBeSwitchedOffWhileAnAccountHasNoOtherWay(t *testing.T) {
+	test_data_directory(t)
+	db_create()
+	setting_set("oauth_google_client_id", "id")
+	setting_set("oauth_google_client_secret", "secret")
+	users := db_open("db/users.db")
+	users.exec("insert into users (uid, username, role) values ('u-admin', 'admin@example.com', 'administrator')")
+	admin := &User{UID: "u-admin", Username: "admin@example.com", Role: "administrator"}
+	thread := create_test_thread(admin, create_internal_app("settings"))
+	set := sl.NewBuiltin("mochi.setting.set", api_setting_set)
+	for _, c := range []struct {
+		setting string
+		method  string
+		only    string // the statement that gives u-only the method as its one way in
+	}{
+		{"auth_passkey", "passkey", "insert into credentials (id, user, public_key, created) values (x'01', 'u-only', x'00', 1)"},
+		{"auth_totp", "totp", "insert into totp (user, secret, verified, created) values ('u-only', 'JBSWY3DPEHPK3PXP', 1, 1)"},
+		{"auth_oauth", "oauth", "insert into oauth (user, provider, subject, created) values ('u-only', 'google', 's-only', 1)"},
+	} {
+		users.exec("delete from users where uid='u-only'")
+		users.exec("delete from credentials")
+		users.exec("delete from totp")
+		users.exec("delete from oauth")
+		users.exec("insert into users (uid, username, disabled) values ('u-only', 'only@example.com', 'email')")
+		users.exec(c.only)
+		_, err := api_setting_set(thread, set, sl.Tuple{sl.String(c.setting), sl.String("disabled")}, nil)
+		var refusal *Refusal
+		if !errors.As(err, &refusal) || refusal.Status != http.StatusConflict || refusal.Key != "errors.method_stranded" {
+			t.Errorf("THE POINT: %s was switched off with an account that has no other way in: %v", c.setting, err)
+		}
+		if auth_method_state(c.method) == "disabled" {
+			t.Fatalf("THE POINT: the refused %s switch was written", c.setting)
+		}
+
+		// The user's email codes back on: the account has another way in.
+		users.exec("update users set disabled='' where uid='u-only'")
+		if _, err := api_setting_set(thread, set, sl.Tuple{sl.String(c.setting), sl.String("disabled")}, nil); err != nil {
+			t.Errorf("CONTROL: %s could not be switched off once every account had another way in: %v", c.setting, err)
+		}
+		if auth_method_state(c.method) != "disabled" {
+			t.Errorf("CONTROL: the %s switch was not written", c.setting)
+		}
+		setting_set(c.setting, "allowed")
+	}
+
+	// The accounts cannot be read: nothing is switched off.
+	users.exec("alter table users rename to users_away")
+	defer users.exec("alter table users_away rename to users")
+	_, err := api_setting_set(thread, set, sl.Tuple{sl.String("auth_totp"), sl.String("disabled")}, nil)
+	var refusal *Refusal
+	if !errors.As(err, &refusal) || refusal.Key != "errors.accounts_unreadable" {
+		t.Errorf("THE POINT: a switch-off with the accounts unreadable answered %v, want errors.accounts_unreadable", err)
+	}
+	if auth_method_state("totp") == "disabled" {
+		t.Error("THE POINT: a switch-off was written though the accounts could not be read")
+	}
+}
+
 // TestExpectedRefusalsAnswerInTheUserLanguage is #971: what a settings page
 // offers whatever the state - removing the last way in, unlinking a provider
 // not linked, deleting a passkey that is gone, a setting value its pattern

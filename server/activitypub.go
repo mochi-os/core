@@ -2451,11 +2451,14 @@ func inbound_manager() {
 var inbound_lock sync.Mutex
 
 // inbound_process takes one batch for each account with rows waiting, oldest
-// account first, and returns how many rows it handled. A row is deleted once
-// offered to the apps; an app's error is logged and does not hold the queue.
-// A row the queue refuses to delete ends the pass as one that handled
-// nothing, so the manager waits its poll before offering it again rather than
-// offering it over and over at once.
+// account first, and returns how many rows it handled. A batch is taken from
+// the queue before it is offered to the apps, in one transaction, so a batch
+// the queue refuses to give up is offered to no app and ends the pass as one
+// that handled nothing: the manager waits its poll before trying it again,
+// and no app hears the same rows over and over while deletes fail. A stop
+// between the taking and the offering loses that batch, as a stop part way
+// through offering it did. An app's error is logged and does not hold the
+// queue.
 func inbound_process() int {
 	inbound_lock.Lock()
 	defer inbound_lock.Unlock()
@@ -2464,14 +2467,16 @@ func inbound_process() int {
 	handled := 0
 	for _, row := range accounts {
 		account, user_id := row_string(row, "account"), row_string(row, "user")
-		rows, _ := db.rows("select id, actor, type, body from inbound where account=? order by created limit ?", account, inbound_batch)
+		rows, err := inbound_take(db, account)
+		if err != nil {
+			warn("ActivityPub inbound for account %s not taken from the queue: %v", account, err)
+			return 0
+		}
 		if len(rows) == 0 {
 			continue
 		}
-		ids := make([]string, 0, len(rows))
 		activities := make([]any, 0, len(rows))
 		for _, r := range rows {
-			ids = append(ids, row_string(r, "id"))
 			var activity any
 			if err := json.Unmarshal([]byte(row_string(r, "body")), &activity); err == nil {
 				activities = append(activities, map[string]any{"actor": row_string(r, "actor"), "type": row_string(r, "type"), "activity": activity})
@@ -2489,15 +2494,53 @@ func inbound_process() int {
 				}
 			}
 		}
-		for _, id := range ids {
-			if err := db.exec_e("delete from inbound where id=?", id); err != nil {
-				warn("ActivityPub inbound for account %s not taken from the queue: %v", account, err)
-				return 0
-			}
-		}
-		handled += len(ids)
+		handled += len(rows)
 	}
 	return handled
+}
+
+// inbound_take reads an account's next batch of inbound rows, oldest first,
+// and deletes them, in one transaction: the batch is answered only once the
+// queue has given it up, and on an error none of it is.
+func inbound_take(db *DB, account string) ([]map[string]any, error) {
+	tx, err := db.internal.Beginx()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var rows []map[string]any
+	found, err := tx.Queryx("select id, actor, type, body from inbound where account=? order by created limit ?", account, inbound_batch)
+	if err != nil {
+		return nil, err
+	}
+	for found.Next() {
+		row := map[string]any{}
+		if err := found.MapScan(row); err != nil {
+			found.Close()
+			return nil, err
+		}
+		// Text the driver hands back as bytes is read as text, as rows does.
+		for column, value := range row {
+			if bytes, ok := value.([]byte); ok {
+				row[column] = string(bytes)
+			}
+		}
+		rows = append(rows, row)
+	}
+	err = found.Err()
+	found.Close()
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		if _, err := tx.Exec("delete from inbound where id=?", row_string(row, "id")); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return rows, nil
 }
 
 // === Removal ===

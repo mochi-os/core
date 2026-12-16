@@ -145,7 +145,7 @@ func addGenList(genList *[]genItem, next Next) {
 
 // Iterator returns an iterator for rrule.Set
 func (set *Set) Iterator() (next func() (time.Time, bool)) {
-	return set.iterator(nil)
+	return set.iterator(nil, nil)
 }
 
 // Changed for Mochi: Bounded returns an iterator for the set whose rule takes
@@ -153,7 +153,13 @@ func (set *Set) Iterator() (next func() (time.Time, bool)) {
 // since the set reads the rule's first occurrence before it answers. Its
 // first walk after its dates change spends a step for each of them too.
 func (set *Set) Bounded(steps *int) Next {
-	return set.iterator(steps)
+	return set.iterator(steps, nil)
+}
+
+// Changed for Mochi: BoundedUntil is Bounded for a caller that may go before
+// the steps are spent, as RRule.BoundedUntil describes.
+func (set *Set) BoundedUntil(steps *int, done <-chan struct{}) Next {
+	return set.iterator(steps, done)
 }
 
 // Changed for Mochi: sorted returns the times in order, each instant once, the
@@ -211,7 +217,7 @@ func excepted(exceptions []time.Time, dt time.Time) bool {
 	return i < len(exceptions) && exceptions[i].Equal(dt)
 }
 
-func (set *Set) iterator(steps *int) Next {
+func (set *Set) iterator(steps *int, done <-chan struct{}) Next {
 	// Changed for Mochi: the walk is counted; see Count.
 	tally(&counts.walks, 1)
 	// Changed for Mochi: the dates are prepared once; see prepare. A walk
@@ -223,7 +229,7 @@ func (set *Set) iterator(steps *int) Next {
 
 	addGenList(&rlist, timeSliceIterator(set.dates))
 	if set.rrule != nil {
-		addGenList(&rlist, set.rrule.iterator(steps))
+		addGenList(&rlist, set.rrule.iterator(steps, done))
 	}
 	sort.Sort(genItemSlice(rlist))
 

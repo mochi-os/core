@@ -1203,11 +1203,17 @@ func network_login_join(user *User, id string, proof string) (bool, string) {
 	return true, pending.Kind
 }
 
+// network_login_notices counts the join notices still being sent
+// (network_login_notice), which a test waits for before its databases go.
+var network_login_notices sync.WaitGroup
+
 // network_login_notice tells the owner by email that an account on another
 // network has become a way to sign in to theirs, so a join they did not make
 // does not pass unseen.
 func network_login_notice(user *User, pending *network_login_pending) {
+	network_login_notices.Add(1)
 	go guard("network join notice", nil, func() {
+		defer network_login_notices.Done()
 		language := user_language(user)
 		account := pending.Profile.Address
 		if account == "" {

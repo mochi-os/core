@@ -803,6 +803,12 @@ func TestDomainAutomaticAPI(t *testing.T) {
 	if row, _ := sl_decode(value).(map[string]any); err != nil || row["automatic"] != true {
 		t.Errorf("THE POINT: mochi.domain.get answered %v, %v; want automatic true", value, err)
 	}
+	// mochi.domain.lookup answers the row as get does.
+	lookup := sl.NewBuiltin("mochi.domain.lookup", api_domain_lookup)
+	value, err = api_domain_lookup(thread, lookup, sl.Tuple{sl.String("auto.example")}, nil)
+	if row, _ := sl_decode(value).(map[string]any); err != nil || row["automatic"] != true || row["certificate"] != false || row["https"] == nil {
+		t.Errorf("THE POINT: mochi.domain.lookup answered %v, %v; want automatic true, certificate false and https, as get answers", value, err)
+	}
 	list := sl.NewBuiltin("mochi.domain.list", api_domain_list)
 	value, err = api_domain_list(thread, list, nil, nil)
 	rows, _ := sl_decode(value).([]any)

@@ -260,9 +260,9 @@ func entity_placed(id string) string {
 		return net_id
 	}
 
-	// Check the directory for an active peer claim. `seen` ages out via
-	// the 30-day cleanup in directory_manager.
-	row, _ := db_open("db/directory.db").row("select peer from entries where entity=? and peer!=? and seen > ? order by seen desc limit 1", id, net_id, now()-30*86400)
+	// Check the directory for an active peer claim. `seen` ages out after
+	// directory_retention (directory_manager's cleanup).
+	row, _ := db_open("db/directory.db").row("select peer from entries where entity=? and peer!=? and seen > ? order by seen desc limit 1", id, net_id, now()-directory_retention)
 	if row != nil {
 		if peer, ok := row["peer"].(string); ok && peer != "" {
 			return peer

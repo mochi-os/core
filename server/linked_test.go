@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -54,6 +55,9 @@ func create_linked_test_env(t *testing.T) *User {
 		// A presence telling still going (presence_tell) hands the app what
 		// the rooms heard through linked_inbound, which is put back below.
 		presence_pending.Wait()
+		// A join notice still being sent records its delivery in the user's
+		// own databases, which go with the test.
+		network_login_notices.Wait()
 		encryption_reset()
 		linked_lock.Lock()
 		linked_sessions = saved_sessions
@@ -61,6 +65,69 @@ func create_linked_test_env(t *testing.T) *User {
 		network_scheme, bluesky_servers, bluesky_nonces, linked_inbound = saved_scheme, saved_servers, saved_nonces, saved_inbound
 	})
 	return alice
+}
+
+// TestNetworkLoginNoticeSettles: the email telling an owner that an identity
+// joined their account is sent on a goroutine of its own, which is counted
+// (network_login_notices), and the linked test environment waits for it
+// before the user's databases, where its delivery is recorded, go with the
+// test.
+func TestNetworkLoginNoticeSettles(t *testing.T) {
+	// A mail server that takes the connection and never greets holds the
+	// notice in its send until the test lets it go.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	held := make(chan net.Conn, 1)
+	go func() {
+		if connection, err := listener.Accept(); err == nil {
+			held <- connection
+		}
+	}()
+	host, port, enabled := email_host, email_port, email_tls
+	email_host, email_port, email_tls = "127.0.0.1", listener.Addr().(*net.TCPAddr).Port, false
+	t.Cleanup(func() {
+		email_host, email_port, email_tls = host, port, enabled
+		listener.Close()
+	})
+	released := make(chan struct{})
+	if !t.Run("environment", func(t *testing.T) {
+		alice := network_login_env(t)
+		owner := *alice
+		owner.Username = "alice@mochi-notice.net"
+		network_login_notice(&owner, &network_login_pending{Kind: "bluesky", Subject: "did:plc:settles", Profile: linked_profile{ID: "did:plc:settles", Address: "settles.example", Name: "Settles"}})
+		var connection net.Conn
+		select {
+		case connection = <-held:
+		case <-time.After(10 * time.Second):
+			t.Fatal("CONTROL: the notice never reached the mail server")
+		}
+		settled := make(chan struct{})
+		go func() {
+			network_login_notices.Wait()
+			close(settled)
+		}()
+		select {
+		case <-settled:
+			t.Error("THE POINT: the wait for join notices ended while one was still being sent")
+		case <-time.After(300 * time.Millisecond):
+		}
+		// The send is let go only after the test's body has ended, so the
+		// environment's cleanup is what waits for it.
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			close(released)
+			connection.Close()
+		}()
+	}) {
+		return
+	}
+	select {
+	case <-released:
+	default:
+		t.Error("THE POINT: the linked test environment's cleanup ended while a join notice was still being sent")
+	}
 }
 
 // linked_test_end ends the linked sessions running and waits for them, so

@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -235,10 +236,50 @@ func atproto_relays(ctx context.Context) []map[string]any {
 		}
 	}
 	slices.Sort(hosts)
+	return atproto_relay_statuses(ctx, hosts)
+}
+
+// atproto_relay_timeout bounds a look at the relay's standing: one host's, and
+// the Status page's for every host together.
+const atproto_relay_timeout = 10 * time.Second
+
+// atproto_relay_workers is how many hosts the Status page asks the relay about
+// at once, so a server with many hosted domains does not open a request for
+// each together.
+const atproto_relay_workers = 8
+
+// atproto_relay_slow is why a look at the relay ends when the relay takes
+// longer than atproto_relay_timeout: an answer of its own, kept as unknown. A
+// look ended because its caller went says nothing of the relay, and is not
+// kept.
+var atproto_relay_slow = errors.New("the relay did not answer in time")
+
+// atproto_relay_statuses is each host's standing with the relay, in the hosts'
+// order: a slow relay costs the page atproto_relay_timeout once, not once a
+// host, as the hosts it has no answer kept for are asked at once, a few at a
+// time, under one deadline.
+func atproto_relay_statuses(ctx context.Context, hosts []string) []map[string]any {
+	ctx, cancel := context.WithTimeoutCause(ctx, atproto_relay_timeout, atproto_relay_slow)
+	defer cancel()
+	answers := make([]map[string]any, len(hosts))
+	slots := make(chan struct{}, atproto_relay_workers)
+	var wait sync.WaitGroup
+	for i, host := range hosts {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			guard("Bluesky relay standing", nil, func() {
+				answers[i] = atproto_relay_status(ctx, host)
+			})
+		}()
+	}
+	wait.Wait()
 	out := []map[string]any{}
-	for _, host := range hosts {
-		if relay := atproto_relay_status(ctx, host); relay != nil {
-			out = append(out, relay)
+	for _, answer := range answers {
+		if answer != nil {
+			out = append(out, answer)
 		}
 	}
 	return out
@@ -246,14 +287,16 @@ func atproto_relays(ctx context.Context) []map[string]any {
 
 // atproto_relay_status is a host's standing with the relay: whether the
 // relay follows it, how many accounts it admits and how many it counts, read
-// at most every few minutes. Each caller has its own copy of the answer.
+// at most every few minutes. Each caller has its own copy of the answer. A
+// look whose caller went before the relay answered is not kept, so the next
+// one asks again rather than show unknown for five minutes.
 func atproto_relay_status(ctx context.Context, host string) map[string]any {
 	if value, found := atproto_relay_cache.Load(host); found {
 		if held := value.(*atproto_relay_answer); time.Since(held.when) < 5*time.Minute {
 			return maps.Clone(held.answer)
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeoutCause(ctx, atproto_relay_timeout, atproto_relay_slow)
 	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, "GET", strings.TrimSuffix(bluesky_relay, "/")+"/xrpc/com.atproto.sync.getHostStatus?hostname="+url.QueryEscape(host), nil)
 	if err != nil {
@@ -281,6 +324,9 @@ func atproto_relay_status(ctx context.Context, host string) map[string]any {
 				answer["status"] = status.Error
 			}
 		}
+	}
+	if answer["status"] == "unknown" && ctx.Err() != nil && !errors.Is(context.Cause(ctx), atproto_relay_slow) {
+		return answer
 	}
 	atproto_relay_cache.Store(host, &atproto_relay_answer{when: time.Now(), answer: answer})
 	return maps.Clone(answer)

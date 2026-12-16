@@ -2125,7 +2125,7 @@ func TestRepositoryBlobMetered(t *testing.T) {
 
 // TestAtprotoGraphPast500: a follow or a block older than the account's 500
 // newest is found, so it can be lifted: by the follow's row where it has one,
-// and else among every record of the collection.
+// and else by the person the records index keeps beside it.
 func TestAtprotoGraphPast500(t *testing.T) {
 	alice, _ := create_atproto_test_env(t)
 	ctx := context.Background()
@@ -2169,8 +2169,8 @@ func TestAtprotoGraphPast500(t *testing.T) {
 		t.Fatal(err)
 	}
 	db_user_brief(alice, "user").exec("insert into following (account, actor, inbox, activity, accepted, created) values ('b1', ?, '', ?, 1, 1)", subject("app.bsky.graph.follow", 1), "at://"+did+"/app.bsky.graph.follow/3g001")
-	if rkey := atproto_graph(alice, "b1", "app.bsky.graph.follow", subject("app.bsky.graph.follow", 1)); rkey != "3g001" {
-		t.Errorf("THE POINT: the follow its row names = %q", rkey)
+	if rkey, err := atproto_graph(alice, "b1", "app.bsky.graph.follow", subject("app.bsky.graph.follow", 1)); err != nil || rkey != "3g001" {
+		t.Errorf("THE POINT: the follow its row names = %q (%v)", rkey, err)
 	}
 	if err := atproto_unfollow(ctx, alice, row, subject("app.bsky.graph.follow", 1)); err != nil || held("app.bsky.graph.follow", "3g001") {
 		t.Errorf("THE POINT: unfollowing by the row kept the record: %v", err)
@@ -2181,6 +2181,71 @@ func TestAtprotoGraphPast500(t *testing.T) {
 	atproto_block(ctx, alice, subject("app.bsky.graph.block", 0), false)
 	if held("app.bsky.graph.block", "3g000") {
 		t.Error("THE POINT: lifting a block older than the newest 500 kept it")
+	}
+}
+
+// TestAtprotoGraphByTheIndex: a follow or a block is found by the person the
+// records index keeps beside it, which its writing sets, so a new follow or a
+// block reads no record of the collection; a repository that came without the
+// subjects (moved from user.db) has them filled as it is first asked of; and
+// networks_upgrade_6 fills them for the records held before it.
+func TestAtprotoGraphByTheIndex(t *testing.T) {
+	alice, _ := create_atproto_test_env(t)
+	ctx := context.Background()
+	if err := atproto_account_create(ctx, alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	row := account_hosted_get(alice, "b1")
+	bob, carol := "did:plc:bobbobbobbobbobbobbobbob", "did:plc:carolcarolcarolcarolcaro"
+	if _, err := atproto_follow(ctx, alice, row, bob); err != nil {
+		t.Fatal(err)
+	}
+	if err := atproto_block_account(ctx, alice, "b1", carol, true); err != nil {
+		t.Fatal(err)
+	}
+	networks := repository_database(alice)
+	defer networks.close()
+	subjects := func() map[string]string {
+		rows, _ := networks.rows("select collection, subject from records where account='b1' and collection in ('app.bsky.graph.follow', 'app.bsky.graph.block')")
+		out := map[string]string{}
+		for _, r := range rows {
+			out[row_string(r, "collection")] = row_string(r, "subject")
+		}
+		return out
+	}
+	if got := subjects(); got["app.bsky.graph.follow"] != bob || got["app.bsky.graph.block"] != carol {
+		t.Fatalf("THE POINT: the records index keeps the subjects %v, want the follow's bob and the block's carol", got)
+	}
+
+	// The lookup reads the index, not the records: a block whose subject the
+	// index does not hold is not found, though its record names carol.
+	networks.exec("update records set subject='' where account='b1' and collection='app.bsky.graph.block'")
+	if rkey, err := atproto_graph(alice, "b1", "app.bsky.graph.block", carol); err != nil || rkey != "" {
+		t.Errorf("THE POINT: the block was found as %q (%v) with its subject gone from the index, so the collection was read", rkey, err)
+	}
+	// A repository that came without its subjects has them filled when first
+	// asked of.
+	networks.exec("update repositories set graphed=0 where account='b1'")
+	if rkey, err := atproto_graph(alice, "b1", "app.bsky.graph.block", carol); err != nil || rkey == "" {
+		t.Errorf("THE POINT: the block of a repository moved without its subjects was not found: %q (%v)", rkey, err)
+	}
+	if found, _ := networks.exists("select 1 from repositories where account='b1' and graphed=1"); !found {
+		t.Error("the repository was not marked whole once its subjects were filled")
+	}
+	if err := atproto_block_account(ctx, alice, "b1", carol, false); err != nil {
+		t.Fatal(err)
+	}
+	if rkey, _ := atproto_graph(alice, "b1", "app.bsky.graph.block", carol); rkey != "" {
+		t.Errorf("CONTROL: the block outlived lifting it: %q", rkey)
+	}
+
+	// The step fills the subjects of the records held before it.
+	networks.exec("update records set subject='' where account='b1'")
+	if err := networks_upgrade_6(networks); err != nil {
+		t.Fatal(err)
+	}
+	if got := subjects(); got["app.bsky.graph.follow"] != bob {
+		t.Errorf("THE POINT: networks_upgrade_6 left the follow's subject %q, want bob", got["app.bsky.graph.follow"])
 	}
 }
 

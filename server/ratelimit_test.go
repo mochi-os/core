@@ -338,7 +338,7 @@ func TestRateLimitURLBudget(t *testing.T) {
 		defer rate_limit_url.reset(id)
 		admitted := 0
 		for i := 0; i < url_budget_maximum+10; i++ {
-			if url_admit(thread) {
+			if url_admit(thread) == nil {
 				admitted++
 			}
 		}
@@ -350,8 +350,25 @@ func TestRateLimitURLBudget(t *testing.T) {
 	if got := charge("test-url-budget-default", version(`{}`)); got != rate_limit_url.limit {
 		t.Errorf("an app declaring nothing was admitted %d requests, want %d", got, rate_limit_url.limit)
 	}
-	if !url_admit(&sl.Thread{}) {
+	if url_admit(&sl.Thread{}) != nil {
 		t.Error("a call with no app context was charged")
+	}
+
+	// mochi.rss.fetch's refusal names the budget it was held to, not the
+	// limiter's default.
+	app := &App{id: "test-url-budget-rss", internal: version(`{"limits": {"url": 3}}`)}
+	thread := &sl.Thread{}
+	thread.SetLocal("app", app)
+	defer rate_limit_url.reset(app.id)
+	fetch := sl.NewBuiltin("mochi.rss.fetch", api_rss_fetch)
+	for i := 0; i < 3; i++ {
+		if url_admit(thread) != nil {
+			t.Fatalf("CONTROL: request %d of a budget of 3 was refused", i+1)
+		}
+	}
+	_, err := api_rss_fetch(thread, fetch, sl.Tuple{sl.String("https://example.com/feed")}, nil)
+	if err == nil || !strings.Contains(err.Error(), "(3 requests per minute)") {
+		t.Errorf("THE POINT: a fetch past a budget of 3 was refused as %v, want it to name 3 requests per minute", err)
 	}
 }
 

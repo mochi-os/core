@@ -150,6 +150,7 @@ func admin_administrator(c *gin.Context) {
 	// An administrator's storage is exempt and never measured, so a figure
 	// kept from before the promotion would hold them to the quota.
 	storage_forget(u.UID)
+	role_changed(u.Role, "administrator")
 	peer, _, _ := audit_peer_identity(c.Request.Context())
 	audit_admin_escalation(fmt.Sprintf("operator:%d", peer), u.UID, "promote")
 	info("Admin: %q given the administrator role by the operator", u.Username)

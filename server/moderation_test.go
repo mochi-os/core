@@ -308,8 +308,9 @@ func TestMuteRemoveReadsAsAddKeeps(t *testing.T) {
 // TestBlockEndsFollowsAtTheirServer: blocking a person sends their server the
 // Undo of each Follow a hosted fediverse account sent them and a Reject of
 // theirs, as their server reads one; a Bluesky account's follow is not the
-// fediverse's to undo; and what the client interface kept of them is
-// forgotten.
+// fediverse's to undo; and the account the client interface kept of them
+// stays, for a client's block list to show them once their server no longer
+// answers for them (mastodon_forget keeps one the user's lists name).
 func TestBlockEndsFollowsAtTheirServer(t *testing.T) {
 	alice, bob := create_activitypub_test_env(t)
 	db := db_user(alice, "user")
@@ -347,8 +348,8 @@ func TestBlockEndsFollowsAtTheirServer(t *testing.T) {
 	if found, _ := db.exists("select 1 from following where actor=? union all select 1 from followers where actor=?", bob.id, bob.id); found {
 		t.Error("a blocked person stayed followed or a follower")
 	}
-	if found, _ := db_user_brief(alice, "networks").exists("select 1 from snapshots where kind='account' and key=?", bob.id); found {
-		t.Error("THE POINT: what the client interface kept of a blocked person was not forgotten")
+	if found, _ := db_user_brief(alice, "networks").exists("select 1 from snapshots where kind='account' and key=?", bob.id); !found {
+		t.Error("THE POINT: the account a client's block list shows for a blocked person was forgotten")
 	}
 }
 

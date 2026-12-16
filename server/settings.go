@@ -500,10 +500,21 @@ func api_setting_set(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		return sl_error(fn, "%v", refuse(http.StatusBadRequest, "errors.setting_invalid", nil))
 	}
 
-	// Switching email codes off drops them from every account's sign-in, so
-	// it waits until every account has another way in.
-	if name == "auth_email" && value == "disabled" && setting_email_stranded() {
-		return sl_error(fn, "%v", refuse(http.StatusConflict, "errors.email_stranded", nil))
+	// Switching a sign-in method off drops it from every account's sign-in,
+	// so it waits until every account has another way in; a read of the
+	// accounts that fails lets nothing through.
+	if method, ok := setting_methods[name]; ok && value == "disabled" {
+		stranded, err := setting_method_stranded(method)
+		if err != nil {
+			warn("Setting %s: the accounts were not read: %v", name, err)
+			return sl_error(fn, "%v", refuse(http.StatusInternalServerError, "errors.accounts_unreadable", nil))
+		}
+		if stranded && method == "email" {
+			return sl_error(fn, "%v", refuse(http.StatusConflict, "errors.email_stranded", nil))
+		}
+		if stranded {
+			return sl_error(fn, "%v", refuse(http.StatusConflict, "errors.method_stranded", nil))
+		}
 	}
 
 	setting_set(name, value)
@@ -568,26 +579,39 @@ func api_setting_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	return sl_encode(settings), nil
 }
 
-// setting_email_stranded reports whether some account would have no way to
-// sign in with email codes switched off: no passkey, authenticator or OAuth
-// identity that the operator allows, the user keeps on and the account holds.
-func setting_email_stranded() bool {
+// setting_methods are the operator's switches of the sign-in methods, by
+// setting, each naming its method in auth_factor_list.
+var setting_methods = map[string]string{
+	"auth_email":   "email",
+	"auth_passkey": "passkey",
+	"auth_totp":    "totp",
+	"auth_oauth":   "oauth",
+}
+
+// setting_method_stranded reports whether some account would have no way to
+// sign in with method switched off: no other factor that the operator allows,
+// the user keeps on and the account holds (user_method_usable). A read of the
+// users that fails is answered as its error, never as no one stranded.
+func setting_method_stranded(method string) (bool, error) {
 	db := db_open("db/users.db")
-	rows, _ := db.rows("select uid, disabled from users")
+	rows, err := db.rows("select uid, disabled from users")
+	if err != nil {
+		return false, err
+	}
 	for _, row := range rows {
 		user := &User{UID: row_string(row, "uid"), Disabled: row_string(row, "disabled")}
 		usable := false
-		for _, method := range auth_factor_list {
-			if method != "email" && user_method_usable(user, method) {
+		for _, other := range auth_factor_list {
+			if other != method && user_method_usable(user, other) {
 				usable = true
 				break
 			}
 		}
 		if !usable {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // setting_signup_enabled returns whether new user signup is enabled

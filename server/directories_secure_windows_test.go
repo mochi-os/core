@@ -752,26 +752,43 @@ func TestDirectoriesDisposeMovesWhatIsNotTheServers(t *testing.T) {
 			t.Errorf("%s was moved into %s, want a directory of its own in %s", move.path, move.place, holding)
 		}
 		places[move.place] = true
+		// Each is copied in its place, the copy recorded, and what was moved
+		// left as it is.
+		if move.checked != filepath.Join(move.place, names[index]+"-checked") || move.held || move.partial {
+			t.Errorf("THE POINT: %s was copied to %q (held %v, partial %v), want a whole copy beside it", move.path, move.checked, move.held, move.partial)
+		}
 		if names[index] == loose {
 			directories_test_file(t, filepath.Join(move.place, loose), loose)
+			directories_test_file(t, move.checked, loose)
 		} else {
 			directories_test_file(t, filepath.Join(move.place, names[index], "inside.txt"), names[index])
+			directories_test_file(t, filepath.Join(move.checked, "inside.txt"), names[index])
 		}
 		if !move.restore || move.top || move.directory != (names[index] != loose) {
 			t.Errorf("%s was recorded as restore %v, directory %v, top %v", move.path, move.restore, move.directory, move.top)
 		}
 	}
 	// The only commands named delete the places the server made, by their
-	// own names.
+	// own names, or copy back the server's copy in one of them to where what
+	// was moved was.
 	report := directories_reported(trust.moved, nil).Error()
 	quoted := strings.Split(report, `"`)
 	for index := 1; index < len(quoted); index += 2 {
-		if filepath.Dir(quoted[index]) != holding {
+		named := filepath.Dir(quoted[index]) == holding || strings.HasPrefix(quoted[index], holding+`\`)
+		for _, move := range trust.moved {
+			named = named || quoted[index] == move.path
+		}
+		if !named {
 			t.Errorf("the report of what was moved out quotes %q", quoted[index])
 		}
 	}
-	if !strings.Contains(report, "moved "+filepath.Join(dir, names[0])+" into "+trust.moved[0].place+", made by HOST\\mallory") || !strings.HasSuffix(report, `"; or if you put one there yourself, copy it back from an elevated command prompt, which makes Administrators its owner, or for a directory that is yours, make it again from an elevated command prompt and copy back into it only the files you recognise, never the directory itself; then start Mochi`) || !strings.Contains(report, `delete each with: cmd /c rmdir /s /q "`+trust.moved[0].place+`", then`) {
+	if !strings.Contains(report, "moved "+filepath.Join(dir, names[0])+" into "+trust.moved[0].place+", made by HOST\\mallory") || !strings.Contains(report, `delete each with: cmd /c rmdir /s /q "`+trust.moved[0].place+`", then`) || strings.Contains(report, "anew") {
 		t.Errorf("the report of what was moved out is %s", report)
+	}
+	for _, move := range trust.moved {
+		if !strings.Contains(report, "; for "+move.path+", ") || !strings.Contains(report, move.checked) {
+			t.Errorf("THE POINT: the report of what was moved out does not name %s's copy: %s", move.path, report)
+		}
 	}
 	trust.release()
 	probe, err := directories_relative(shelter, filepath.Base(trust.moved[0].place), directories_reading|windows.DELETE, windows.FILE_OPEN, 0)
@@ -892,8 +909,15 @@ func TestDirectoriesEvictMovesOutTheDirectoryItself(t *testing.T) {
 		t.Fatalf("the move of the data directory was recorded as %+v", trust.moved)
 	}
 	directories_test_file(t, filepath.Join(trust.moved[0].place, "data", "db", "settings.db"), "settings")
-	if report := directories_reported(trust.moved, nil).Error(); !strings.HasSuffix(report, `; delete it with: cmd /c rmdir /s /q "`+trust.moved[0].place+`"; or if it is yours, start Mochi, which makes a new directory, stop it, and copy back into the new directory from an elevated command prompt only the files you recognise (such as the files of its db directory), never the directory itself; then start Mochi`) {
-		t.Errorf("the report of the data directory moved out is %s", report)
+	// Its files are copied in its place, and the copy is what the refusal
+	// names to copy them back from.
+	checked := filepath.Join(trust.moved[0].place, "data-checked")
+	if trust.moved[0].checked != checked || trust.moved[0].partial {
+		t.Errorf("THE POINT: the data directory moved out was copied to %q (partial %v), want %s whole", trust.moved[0].checked, trust.moved[0].partial, checked)
+	}
+	directories_test_file(t, filepath.Join(checked, "db", "settings.db"), "settings")
+	if report := directories_reported(trust.moved, nil).Error(); !strings.HasSuffix(report, `; delete it with: cmd /c rmdir /s /q "`+trust.moved[0].place+`"; or if it is yours, start Mochi, which makes a new directory, stop it, and copy into the new directory from an elevated command prompt only the files you recognise (such as the files of its db directory) from "`+checked+`", the copy the server made of what it held, never that directory itself, never copying what was moved, which the account that made it can still change; then start Mochi`) {
+		t.Errorf("THE POINT: the report of the data directory moved out is %s", report)
 	}
 }
 
@@ -1846,16 +1870,78 @@ func TestIniFrozenCopiesOnlyAFile(t *testing.T) {
 	place := directories_test_temporary(t)
 	directories_test_tree(t, place, map[string]string{filepath.Join("mochi.conf", "inside"): "inside", "plain.conf": "[web]\n"})
 	handle := directories_test_open(t, place)
-	if got := ini_frozen(handle, place, "mochi.conf", directories_test_trust(t)); got != "" {
-		t.Errorf("a directory at mochi.conf is copied to %s", got)
+	if got, held := ini_frozen(handle, place, "mochi.conf", directories_test_trust(t)); got != "" || held {
+		t.Errorf("a directory at mochi.conf is copied to %s (held %v)", got, held)
 	}
 	if _, err := os.Lstat(filepath.Join(place, "mochi.conf-checked")); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("a copy of a directory was made: %v", err)
 	}
-	if got := ini_frozen(handle, place, "plain.conf", directories_test_trust(t)); got != filepath.Join(place, "plain.conf-checked") {
-		t.Errorf("a file is copied to %q", got)
+	if got, held := ini_frozen(handle, place, "plain.conf", directories_test_trust(t)); got != filepath.Join(place, "plain.conf-checked") || held {
+		t.Errorf("a file is copied to %q (held %v)", got, held)
 	}
 	directories_test_file(t, filepath.Join(place, "plain.conf-checked"), "[web]\n")
+}
+
+// A file another process holds open for writing as the server copies it is
+// not copied, since that process could change it during the copy, and is told
+// as held, for the refusal to say so.
+func TestIniFrozenRefusesAFileHeldOpenForWriting(t *testing.T) {
+	place := directories_test_temporary(t)
+	directories_test_tree(t, place, map[string]string{"held.conf": "[web]\n"})
+	writer, err := os.OpenFile(filepath.Join(place, "held.conf"), os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	handle := directories_test_open(t, place)
+	if got, held := ini_frozen(handle, place, "held.conf", directories_test_trust(t)); got != "" || !held {
+		t.Errorf("THE POINT: a file held open for writing was copied to %q (held %v), want no copy, told as held", got, held)
+	}
+	if _, err := os.Lstat(filepath.Join(place, "held.conf-checked")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a copy of a file held open for writing was made: %v", err)
+	}
+	writer.Close()
+	if got, held := ini_frozen(handle, place, "held.conf", directories_test_trust(t)); got != filepath.Join(place, "held.conf-checked") || held {
+		t.Errorf("CONTROL: once let go, the file was copied to %q (held %v)", got, held)
+	}
+}
+
+// A directory moved out is copied in its place, its regular files and the
+// directories in them, however deep, into a directory beside it, which
+// takes the place's permissions; a file another process holds open for
+// writing is left out, and the copy said to lack it. A file moved out alone
+// is copied beside it.
+func TestDirectoriesFreezeCopiesADirectory(t *testing.T) {
+	place := directories_test_temporary(t)
+	directories_test_tree(t, place, map[string]string{
+		filepath.Join("db", "settings.db"):       "settings",
+		filepath.Join("db", "inner", "users.db"): "users",
+		filepath.Join("db", "held.db"):           "held",
+		"lone.txt":                               "lone",
+	})
+	writer, err := os.OpenFile(filepath.Join(place, "db", "held.db"), os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	handle := directories_test_open(t, place)
+	trust := directories_test_trust(t)
+	copied, held, partial := directories_freeze(handle, place, "db", true, trust)
+	if copied != filepath.Join(place, "db-checked") || held || !partial {
+		t.Errorf("THE POINT: a directory with a file held open for writing was copied to %q, held %v, partial %v; want db-checked, lacking the held file", copied, held, partial)
+	}
+	directories_test_file(t, filepath.Join(place, "db-checked", "settings.db"), "settings")
+	directories_test_file(t, filepath.Join(place, "db-checked", "inner", "users.db"), "users")
+	if _, err := os.Lstat(filepath.Join(place, "db-checked", "held.db")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("THE POINT: a file held open for writing was copied: %v", err)
+	}
+	if directories_test_identity(t, filepath.Join(place, "db-checked", "settings.db")) == directories_test_identity(t, filepath.Join(place, "db", "settings.db")) {
+		t.Error("the copy is the object moved, not a copy")
+	}
+	if got, held, partial := directories_freeze(handle, place, "lone.txt", false, trust); got != filepath.Join(place, "lone.txt-checked") || held || partial {
+		t.Errorf("CONTROL: a file was copied to %q (held %v, partial %v)", got, held, partial)
+	}
+	directories_test_file(t, filepath.Join(place, "lone.txt-checked"), "lone")
 }
 
 // A configuration file that is not the server's, here a directory where it

@@ -1587,14 +1587,6 @@ func TestRestoreFediverseMoveRefusedOntoAnAccount(t *testing.T) {
 	}
 }
 
-// A user's deletion beside a release of their name: each told the hosted
-// account's network it was gone, the deletion ending the accounts it had
-// listed whatever else removed them meanwhile. The deletion claims each
-// account as a release does now (user_account_gone): where the release is
-// removing it, the deletion is refused as being removed, the user kept, and
-// tried again once the release has ended; where the deletion is ending it,
-// the release is refused. Either way the network is told once and the user
-// goes.
 // TestUserDeleteRefusalKeepsItsStatus: mochi.user.delete hands the app the
 // refusal user_delete gave - an account of the user's already being removed -
 // with its status and label, not as bare English text.
@@ -1621,6 +1613,14 @@ func TestUserDeleteRefusalKeepsItsStatus(t *testing.T) {
 	}
 }
 
+// A user's deletion beside a release of their name: each told the hosted
+// account's network it was gone, the deletion ending the accounts it had
+// listed whatever else removed them meanwhile. The deletion claims each
+// account as a release does now (user_account_gone): where the release is
+// removing it, the deletion is refused as being removed, the user kept, and
+// tried again once the release has ended; where the deletion is ending it,
+// the release is refused. Either way the network is told once and the user
+// goes.
 func TestUserDeleteBesideARelease(t *testing.T) {
 	for _, c := range []struct {
 		what  string

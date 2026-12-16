@@ -117,12 +117,11 @@ type xmpp_resource struct {
 	// told is when the account's contacts were last sent the client's
 	// presence, and telling the send due once xmpp_presence_interval has
 	// passed since (tell); parting is what the client said as it last went
-	// unavailable; probed is when the contacts' presence was last asked for
-	// it (probe).
+	// unavailable. When the contacts' presence was last asked for it is kept
+	// apart from the connection (xmpp_probed).
 	told    time.Time
 	telling *time.Timer
 	parting string
-	probed  time.Time
 }
 
 // An xmpp_queued is text waiting for a client: a stanza, which stream

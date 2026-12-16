@@ -974,6 +974,37 @@ func TestXMPPPresenceCoalesced(t *testing.T) {
 	}
 }
 
+// TestXMPPProbeKeptAcrossConnections: a client signing in afresh within
+// xmpp_probe_interval does not have its contacts' presence asked again,
+// though its connection is new; another client of the account, or the same
+// one once the interval has passed, does.
+func TestXMPPProbeKeptAcrossConnections(t *testing.T) {
+	saved := xmpp_probe_interval
+	xmpp_probe_interval = time.Minute
+	xmpp_probed_lock.Lock()
+	xmpp_probed = map[string]time.Time{}
+	xmpp_probed_lock.Unlock()
+	t.Cleanup(func() { xmpp_probe_interval = saved })
+	alice := &User{UID: "u-probe"}
+	address := mustjid("alice@example.com")
+	connect := func(resource string) *xmpp_resource {
+		return xmpp_resource_new(alice, "x1", address, mustjid("alice@example.com/"+resource))
+	}
+	if !connect("Phone").probe() {
+		t.Fatal("CONTROL: a client's first coming online did not ask its contacts' presence")
+	}
+	if connect("Phone").probe() {
+		t.Error("THE POINT: the same client signing in afresh asked its contacts' presence again within the interval")
+	}
+	if !connect("Laptop").probe() {
+		t.Error("another client of the account did not ask its contacts' presence")
+	}
+	xmpp_probe_interval = 0
+	if !connect("Phone").probe() {
+		t.Error("the client did not ask again once the interval had passed")
+	}
+}
+
 // TestXMPPShareInTurn: a hosted XMPP account's showing of the user's
 // presence, changed by an app, is told in turn with the other tellings of
 // the user's presence to XMPP, so the last to run reads what the state came

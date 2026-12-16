@@ -1525,7 +1525,7 @@ func encryption_device_read(user *User, account string) (string, error) {
 // end too, and no sign-in naming the device lands while its keys go. The
 // closure is taken first and the device's hold under it, so a sign-out
 // waiting on a closure holds none of the holds other users' devices share;
-// no holder of a closure takes a device's hold. A read that fails, of
+// no holder of a device's hold takes a closure. A read that fails, of
 // Mochi's own device, of the device's tokens or of a suspended user's device
 // as it stands, fails the request, as a write that fails does, rather than
 // sign out Mochi's device, answer a device signed out whose tokens still

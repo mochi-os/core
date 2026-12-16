@@ -37,8 +37,8 @@ func api_rss_fetch(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tupl
 
 	// Rate limit by app ID
 	app, _ := t.Local("app").(*App)
-	if !url_admit(t) {
-		return sl_error(fn, rate_limit_refuse(rate_limit_url, app.id, "requests per minute"))
+	if err := url_admit(t); err != nil {
+		return sl_error(fn, err)
 	}
 
 	url, ok := sl.AsString(args[0])

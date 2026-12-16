@@ -118,6 +118,10 @@ func create_xmpp_server_env(t *testing.T) *xmpp_env {
 	xmpp_shown_lock.Lock()
 	xmpp_shown, xmpp_returning = map[string]string{}, map[string]bool{}
 	xmpp_shown_lock.Unlock()
+	// So is when each client last had its contacts' presence asked for.
+	xmpp_probed_lock.Lock()
+	xmpp_probed = map[string]time.Time{}
+	xmpp_probed_lock.Unlock()
 	env := &xmpp_env{alice: alice, bob: bob, addresses: map[string]string{}, certs: map[string]*tls.Certificate{}}
 	env.key, _ = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Test authority"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}

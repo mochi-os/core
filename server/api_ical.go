@@ -705,9 +705,12 @@ func ical_written(instance map[string]any, reading time.Time, skipped bool) {
 type ical_readings struct {
 	master *ical.Component
 	rule   *rrule.RRule
-	loc    *time.Location
+	zone   *time.Location
 	steps  *int
-	dates  map[int64]time.Time // nil until read
+	// done closes when the walk's caller has gone, which a walk of the rule
+	// then sees within a few steps (rrule's BoundedUntil).
+	done  <-chan struct{}
+	dates map[int64]time.Time // nil until read
 	// The times the start or an extra date names as written, and, of the
 	// times a value written at a skipped reading names, whether the rule
 	// builds one there that reads as written: one occurrence, which the
@@ -751,7 +754,7 @@ func (r *ical_readings) written(t time.Time) bool {
 		return answer
 	}
 	answer := false
-	next := r.rule.Bounded(r.steps)
+	next := r.rule.BoundedUntil(r.steps, r.done)
 	for {
 		occurrence, ok := next()
 		if !ok || occurrence.After(t) {
@@ -776,7 +779,7 @@ func (r *ical_readings) read() {
 		r.dates = map[int64]time.Time{}
 		r.plain = map[int64]bool{}
 		if dtstart := r.master.Props.Get(ical.PropDateTimeStart); dtstart != nil {
-			if t, err := dtstart.DateTime(r.loc); err == nil {
+			if t, err := dtstart.DateTime(r.zone); err == nil {
 				if reading, ok := ical_skipped(dtstart.Value, t); ok {
 					r.dates[t.Unix()] = reading
 				} else {
@@ -792,7 +795,7 @@ func (r *ical_readings) read() {
 			for _, prop := range r.master.Props[ical.PropRecurrenceDates] {
 				reader := ical_read(&prop)
 				for _, value := range strings.Split(prop.Value, ",") {
-					if t, _, err := reader.read(value, r.loc); err == nil {
+					if t, _, err := reader.read(value, r.zone); err == nil {
 						if reading, ok := ical_skipped(value, t); ok {
 							r.dates[t.Unix()] = reading
 						} else {
@@ -1321,13 +1324,13 @@ const ical_margin = 24 * time.Hour
 // a daylight-saving change; shift is the same move as an interval, near enough
 // to bound a walk by.
 type ical_future struct {
-	comp     *ical.Component
-	at       time.Time
-	days     int
-	clock    int // seconds
-	shift    time.Duration
-	duration ical_duration
-	allday   bool
+	component *ical.Component
+	at        time.Time
+	days      int
+	clock     int // seconds
+	shift     time.Duration
+	duration  ical_duration
+	allday    bool
 	// The zone the override's own start is in, by whose calendar a
 	// whole-day one's occurrences are dated.
 	zone *time.Location
@@ -1383,14 +1386,14 @@ func ical_overrides(overrides []*ical.Component, loc, zone *time.Location) (sing
 			}
 		}
 		futures = append(futures, ical_future{
-			comp:     o,
-			at:       at,
-			days:     int(ical_day(moved) - ical_day(named)),
-			clock:    ical_daytime(moved) - ical_daytime(named),
-			shift:    start.Sub(at),
-			duration: length,
-			allday:   allday,
-			zone:     start.Location(),
+			component: o,
+			at:        at,
+			days:      int(ical_day(moved) - ical_day(named)),
+			clock:     ical_daytime(moved) - ical_daytime(named),
+			shift:     start.Sub(at),
+			duration:  length,
+			allday:    allday,
+			zone:      start.Location(),
 		})
 	}
 	sort.SliceStable(futures, func(i, j int) bool { return futures[i].at.Before(futures[j].at) })
@@ -1553,7 +1556,7 @@ func ical_listing(ctx context.Context, cal *ical.Calendar, from, until time.Time
 			}
 			return
 		}
-		readings := &ical_readings{master: g.master, rule: set.GetRRule(), loc: loc, steps: steps}
+		readings := &ical_readings{master: g.master, rule: set.GetRRule(), zone: loc, steps: steps, done: done}
 		periods := ical_periods(g.master, loc)
 		// An occurrence that started before the range can still reach into
 		// it, so the window opens one duration early, the longest period's
@@ -1583,7 +1586,7 @@ func ical_listing(ctx context.Context, cal *ical.Calendar, from, until time.Time
 			before = time.Now().AddDate(1, 0, 0)
 		}
 		before = before.Add(ical_sum(late, ical_margin))
-		next := set.Bounded(steps)
+		next := set.BoundedUntil(steps, done)
 		for *steps > 0 && len(out) < ical_instances_maximum {
 			if ical_cancelled(done) {
 				*steps = 0
@@ -1600,7 +1603,7 @@ func ical_listing(ctx context.Context, cal *ical.Calendar, from, until time.Time
 			if f := ical_governing(futures, occurrence); f != nil {
 				moved, reading := f.move(occurrence, readings.clock(occurrence))
 				if extent := ical_finish(moved, reading, f.duration, f.allday); ical_overlaps(moved, extent.finish, from, until) {
-					instance := emit(f.comp, extent, f.allday, true, false)
+					instance := emit(f.component, extent, f.allday, true, false)
 					if f.allday {
 						// Dated by the override's own calendar, not the
 						// series' zone it was moved in.
@@ -1684,7 +1687,7 @@ type ical_query struct {
 	// done closes when the query's caller has gone, and the steps left are
 	// then all taken.
 	done <-chan struct{}
-	loc  *time.Location
+	zone *time.Location
 	// Each component's series, a parent's components of one name grouped at
 	// the first test of one of them, each component's periods, and the
 	// alarms of each the listing reads.
@@ -1725,7 +1728,7 @@ func ical_query_for(ctx context.Context, cal *ical.Calendar, steps *int, loc *ti
 		parents: map[*ical.Component]*ical.Component{},
 		steps:   steps,
 		done:    ctx.Done(),
-		loc:     loc,
+		zone:    loc,
 		series:  map[*ical.Component]*ical_series{},
 		grouped: map[ical_siblings]bool{},
 		periods: map[*ical.Component]map[int64]time.Duration{},
@@ -1776,7 +1779,7 @@ func (q *ical_query) matches(comp *ical.Component, prop *ical.Prop, from, until 
 		if !q.spend(strings.Count(prop.Value, ",") + 1) {
 			return true
 		}
-		for _, t := range ical_dates(prop, q.loc) {
+		for _, t := range ical_dates(prop, q.zone) {
 			if b.early(t) && b.after(t) {
 				return true
 			}
@@ -1818,7 +1821,7 @@ func (q *ical_query) lengths(comp *ical.Component) (periods map[int64]time.Durat
 		if !q.spend(ical_count(comp, ical.PropRecurrenceDates)) {
 			return nil, false
 		}
-		periods = ical_periods(comp, q.loc)
+		periods = ical_periods(comp, q.zone)
 		q.periods[comp] = periods
 	}
 	return periods, true
@@ -1829,12 +1832,12 @@ func (q *ical_query) lengths(comp *ical.Component) (periods map[int64]time.Durat
 // none written lasts the day. A DURATION's days are counted from each
 // occurrence's own start.
 func (q *ical_query) event(comp *ical.Component, b ical_bounds) bool {
-	start, present, err := ical_moment(comp, ical.PropDateTimeStart, q.loc)
+	start, present, err := ical_moment(comp, ical.PropDateTimeStart, q.zone)
 	if !present || err != nil {
 		return false
 	}
 	date := comp.Props.Get(ical.PropDateTimeStart).ValueType() == ical.ValueDate
-	end, ended, err := ical_moment(comp, ical.PropDateTimeEnd, q.loc)
+	end, ended, err := ical_moment(comp, ical.PropDateTimeEnd, q.zone)
 	if err != nil {
 		return false
 	}
@@ -1881,7 +1884,7 @@ func (q *ical_query) event(comp *ical.Component, b ical_bounds) bool {
 // another row would read cannot make the to-do unreadable. A duration's days
 // are counted from each occurrence's own start.
 func (q *ical_query) todo(comp *ical.Component, b ical_bounds) bool {
-	start, started, err := ical_moment(comp, ical.PropDateTimeStart, q.loc)
+	start, started, err := ical_moment(comp, ical.PropDateTimeStart, q.zone)
 	if err != nil {
 		return false
 	}
@@ -1889,14 +1892,14 @@ func (q *ical_query) todo(comp *ical.Component, b ical_bounds) bool {
 	dated := comp.Props.Get(ical.PropDue) != nil
 	if !started {
 		if dated {
-			due, _, err := ical_moment(comp, ical.PropDue, q.loc)
+			due, _, err := ical_moment(comp, ical.PropDue, q.zone)
 			return err == nil && b.before(due) && b.reach(due)
 		}
-		completed, done, err := ical_moment(comp, ical.PropCompleted, q.loc)
+		completed, done, err := ical_moment(comp, ical.PropCompleted, q.zone)
 		if err != nil {
 			return false
 		}
-		created, made, err := ical_moment(comp, ical.PropCreated, q.loc)
+		created, made, err := ical_moment(comp, ical.PropCreated, q.zone)
 		if err != nil {
 			return false
 		}
@@ -1921,7 +1924,7 @@ func (q *ical_query) todo(comp *ical.Component, b ical_bounds) bool {
 			return b.early(finish) && (b.after(s) || b.reach(finish))
 		})
 	case dated:
-		due, _, err := ical_moment(comp, ical.PropDue, q.loc)
+		due, _, err := ical_moment(comp, ical.PropDue, q.zone)
 		if err != nil {
 			return false
 		}
@@ -1938,7 +1941,7 @@ func (q *ical_query) todo(comp *ical.Component, b ical_bounds) bool {
 // journal: an entry's start lies in the range, or a whole day's entry's day
 // overlaps it; an entry with no start never does.
 func (q *ical_query) journal(comp *ical.Component, b ical_bounds) bool {
-	start, present, err := ical_moment(comp, ical.PropDateTimeStart, q.loc)
+	start, present, err := ical_moment(comp, ical.PropDateTimeStart, q.zone)
 	if !present || err != nil {
 		return false
 	}
@@ -1956,11 +1959,11 @@ func (q *ical_query) journal(comp *ical.Component, b ical_bounds) bool {
 // freebusy: the span its start and end give overlaps the range, or with
 // neither one of its FREEBUSY periods does.
 func (q *ical_query) freebusy(comp *ical.Component, b ical_bounds) bool {
-	start, started, err := ical_moment(comp, ical.PropDateTimeStart, q.loc)
+	start, started, err := ical_moment(comp, ical.PropDateTimeStart, q.zone)
 	if err != nil {
 		return false
 	}
-	end, ended, err := ical_moment(comp, ical.PropDateTimeEnd, q.loc)
+	end, ended, err := ical_moment(comp, ical.PropDateTimeEnd, q.zone)
 	if err != nil {
 		return false
 	}
@@ -1973,7 +1976,7 @@ func (q *ical_query) freebusy(comp *ical.Component, b ical_bounds) bool {
 		}
 		reader := ical_read(&prop)
 		for _, value := range strings.Split(prop.Value, ",") {
-			if s, length, err := reader.read(value, q.loc); err == nil && b.before(s.Add(length)) && b.after(s) {
+			if s, length, err := reader.read(value, q.zone); err == nil && b.before(s.Add(length)) && b.after(s) {
 				return true
 			}
 		}
@@ -2051,7 +2054,7 @@ func (q *ical_query) alarm(comp *ical.Component, b ical_bounds) bool {
 		return q.relative(parent, offset, strings.EqualFold(trigger.Params.Get(ical.ParamRelated), "END"), b, fires)
 	}
 	// A fixed time, whether its VALUE parameter says so or not.
-	at, err := trigger.DateTime(q.loc)
+	at, err := trigger.DateTime(q.zone)
 	if err != nil {
 		return false
 	}
@@ -2066,7 +2069,7 @@ func (q *ical_query) listed(parent, alarm *ical.Component) bool {
 	read, ok := q.alarms[parent]
 	if !ok {
 		read = map[*ical.Component]bool{}
-		ical_alarms(parent, q.loc, read)
+		ical_alarms(parent, q.zone, read)
 		q.alarms[parent] = read
 	}
 	return read[alarm]
@@ -2077,11 +2080,11 @@ func (q *ical_query) listed(parent, alarm *ical.Component) bool {
 // when it is due, the offset's days by the clock of that end's zone. An end
 // before the start is read as the start, as the listing reads it.
 func (q *ical_query) relative(parent *ical.Component, offset ical_duration, end bool, b ical_bounds, fires func(time.Time, time.Time) bool) bool {
-	start, started, err := ical_moment(parent, ical.PropDateTimeStart, q.loc)
+	start, started, err := ical_moment(parent, ical.PropDateTimeStart, q.zone)
 	if err != nil {
 		return false
 	}
-	due, dated, err := ical_moment(parent, ical.PropDue, q.loc)
+	due, dated, err := ical_moment(parent, ical.PropDue, q.zone)
 	if err != nil {
 		return false
 	}
@@ -2098,11 +2101,11 @@ func (q *ical_query) relative(parent *ical.Component, offset ical_duration, end 
 	date := false
 	var ending *time.Location
 	if end {
-		ending = ical_ending(parent, q.loc)
+		ending = ical_ending(parent, q.zone)
 		if dated {
 			length = ical_exact(due.Sub(start))
 		} else {
-			_, lasting, allday, err := ical_span(parent, q.loc)
+			_, lasting, allday, err := ical_span(parent, q.zone)
 			if err != nil {
 				return false
 			}
@@ -2226,7 +2229,7 @@ func (q *ical_query) walk(s *ical_series, step func(time.Time) (bool, bool)) boo
 	if *q.steps <= 0 {
 		return true
 	}
-	next := s.set.Bounded(q.steps)
+	next := s.set.BoundedUntil(q.steps, q.done)
 	for *q.steps > 0 {
 		if ical_cancelled(q.done) {
 			*q.steps = 0
@@ -2296,21 +2299,21 @@ func (q *ical_query) read(s *ical_series) bool {
 		return false
 	}
 	ical_tally(&ical_counts.series, 1)
-	zone := q.loc
+	zone := q.zone
 	if master != nil && master.Props.Get(ical.PropRecurrenceID) == nil {
-		if start, present, err := ical_moment(master, ical.PropDateTimeStart, q.loc); present && err == nil {
+		if start, present, err := ical_moment(master, ical.PropDateTimeStart, q.zone); present && err == nil {
 			s.started, s.start, zone = true, start, start.Location()
 			// A rule the library cannot read leaves set nil.
-			if set, err := ical_recurrence(master, start, q.loc); err == nil && set != nil {
+			if set, err := ical_recurrence(master, start, q.zone); err == nil && set != nil {
 				s.set = set
-				s.readings = &ical_readings{master: master, rule: set.GetRRule(), loc: q.loc, steps: q.steps}
+				s.readings = &ical_readings{master: master, rule: set.GetRRule(), zone: q.zone, steps: q.steps, done: q.done}
 			}
 		}
 	}
-	s.single, s.futures = ical_overrides(s.group.overrides, q.loc, zone)
+	s.single, s.futures = ical_overrides(s.group.overrides, q.zone, zone)
 	s.own = map[*ical.Component]*ical_future{}
 	for i := range s.futures {
-		s.own[s.futures[i].comp] = &s.futures[i]
+		s.own[s.futures[i].component] = &s.futures[i]
 	}
 	s.ok = true
 	return true

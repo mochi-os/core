@@ -194,6 +194,11 @@ func (c *cbor_segments) next(size int64) ([]byte, error) {
 				return nil, err
 			}
 			if n > 0 {
+				// A whole segment read ahead by an earlier call is held to
+				// size too, as one still arriving is below.
+				if int64(n) > size {
+					return nil, fmt.Errorf("%w of %d bytes", error_segment_size, size)
+				}
 				segment := c.buffer[:n:n]
 				c.buffer = c.buffer[n:]
 				return segment, nil

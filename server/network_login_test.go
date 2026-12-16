@@ -2002,7 +2002,9 @@ func TestNetworkLoginAnswersJoined(t *testing.T) {
 // pending identity it carried where the identity was read, joined or not, so
 // a browser whose cookie a later sign-in in another tab replaced can tell the
 // account its own tab held was not the one joined; an identity gone names
-// none, and a login carrying none says nothing.
+// none, and a login carrying none says nothing. Each login asks to join, as
+// the login page's do while it shows the notice: one that does not joins and
+// reports nothing (TestNetworkLoginAnswersJoined).
 func TestNetworkLoginNamesNetwork(t *testing.T) {
 	alice := network_login_env(t)
 	users := db_open("db/users.db")
@@ -2014,7 +2016,7 @@ func TestNetworkLoginNamesNetwork(t *testing.T) {
 	login := func(cookies ...*http.Cookie) map[string]any {
 		code := random_alphanumeric(16)
 		sessions.exec("insert into codes (code, username, expires) values (?, ?, ?)", code, alice.Username, now()+600)
-		w := network_login_post(web_login_verify, "/_/auth/verify", map[string]any{"code": code}, cookies...)
+		w := network_login_post(web_login_verify, "/_/auth/verify", map[string]any{"code": code, "join": true}, cookies...)
 		var body map[string]any
 		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != http.StatusOK {
 			t.Fatalf("CONTROL: the login = %d %s", w.Code, w.Body.String())
@@ -2048,6 +2050,7 @@ func TestNetworkLoginNamesNetwork(t *testing.T) {
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest("POST", "http://example.com/_/auth/verify", nil)
 	c.Request.AddCookie(cookie)
+	c.Set("network_login_join", true)
 	c.Set("network_login", token)
 	c.Set("network_login_proof", verifier)
 	network_login_apply(c, alice)
@@ -2074,12 +2077,17 @@ func TestNetworkLoginRedirect(t *testing.T) {
 		id := network_login_keep(map[string]any{"kind": "bluesky", "subject": subject, "profile": linked_profile{ID: subject, Address: "redirect.example", Name: "Redirect"}, "data": map[string]any{"token": "t"}})
 		return &http.Cookie{Name: network_login_cookie, Value: id}
 	}
-	redirect := func(user *User, target string, cookies ...*http.Cookie) string {
+	// A provider sign-in begun with join, as the login page begins each one
+	// while it shows the notice (web_oauth_begin), joins the cookie's identity.
+	login := func(join bool, user *User, target string, cookies ...*http.Cookie) string {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
 		c.Request = httptest.NewRequest("GET", "http://example.com/_/auth/oauth/google/callback", nil)
 		for _, cookie := range cookies {
 			c.Request.AddCookie(cookie)
+		}
+		if join {
+			c.Set("network_login_join", true)
 		}
 		auth_redirect_login(c, user, target)
 		if w.Code != http.StatusFound {
@@ -2087,9 +2095,20 @@ func TestNetworkLoginRedirect(t *testing.T) {
 		}
 		return w.Header().Get("Location")
 	}
+	redirect := func(user *User, target string, cookies ...*http.Cookie) string {
+		return login(true, user, target, cookies...)
+	}
 
 	if to := redirect(alice, "/feeds/"); to != "/feeds/" {
 		t.Errorf("THE POINT: a login carrying nothing went to %q", to)
+	}
+	// One begun without join joins nothing and goes straight to its target,
+	// the cookie's identity left unheld.
+	if to := login(false, alice, "/feeds/", browser("did:plc:redirectunasked")); to != "/feeds/" {
+		t.Errorf("THE POINT: a login that did not ask went to %q, want /feeds/", to)
+	}
+	if row, _ := db_open("db/users.db").row("select user from oauth where provider='bluesky' and subject='did:plc:redirectunasked'"); row != nil {
+		t.Errorf("THE POINT: a login that did not ask joined its cookie's identity to %v", row["user"])
 	}
 	want := app_login_route("") + "?joined=bluesky&redirect=" + url.QueryEscape("/feeds/")
 	if to := redirect(alice, "/feeds/", browser("did:plc:redirectlive")); to != want {

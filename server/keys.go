@@ -350,8 +350,7 @@ func keypairs_replace(user *User, account string) error {
 	if err != nil {
 		return err
 	}
-	keypair_keep(user, key)
-	return nil
+	return keypair_keep(user, key)
 }
 
 // keypair_next makes a new signing key for an account, of the algorithm of the
@@ -368,26 +367,30 @@ func keypair_next(user *User, account string) (*keypair, error) {
 	return &keypair{Account: account, Kind: key_signing, Algorithm: key.Algorithm, Public: public, Private: private, Created: time.Now().Unix()}, nil
 }
 
+// The writes of an account's keys below answer a write that fails as their
+// error, never a panic: their callers run on the identity resend's goroutines
+// as well as in requests, and each decides what a key not kept means.
+
 // keypair_keep keeps a signing key keypair_next made, in place of the last.
-func keypair_keep(user *User, key *keypair) {
+func keypair_keep(user *User, key *keypair) error {
 	db := db_user(user, "user")
 	defer db.close()
-	db.exec("update keys set public=?, private=?, created=? where account=? and kind=?", key.Public, key.Private, key.Created, key.Account, key.Kind)
+	return db.exec_e("update keys set public=?, private=?, created=? where account=? and kind=?", key.Public, key.Private, key.Created, key.Account, key.Kind)
 }
 
 // keypair_pending_keep keeps a signing key keypair_next made aside, as the
 // account's pending key (key_pending), in place of any before it.
-func keypair_pending_keep(user *User, key *keypair) {
+func keypair_pending_keep(user *User, key *keypair) error {
 	db := db_user(user, "user")
 	defer db.close()
-	db.exec("insert into keys (account, kind, algorithm, public, private, created) values (?, ?, ?, ?, ?, ?) on conflict(account, kind) do update set algorithm=excluded.algorithm, public=excluded.public, private=excluded.private, created=excluded.created", key.Account, key_pending, key.Algorithm, key.Public, key.Private, key.Created)
+	return db.exec_e("insert into keys (account, kind, algorithm, public, private, created) values (?, ?, ?, ?, ?, ?) on conflict(account, kind) do update set algorithm=excluded.algorithm, public=excluded.public, private=excluded.private, created=excluded.created", key.Account, key_pending, key.Algorithm, key.Public, key.Private, key.Created)
 }
 
 // keypair_pending_forget drops an account's pending key.
-func keypair_pending_forget(user *User, account string) {
+func keypair_pending_forget(user *User, account string) error {
 	db := db_user(user, "user")
 	defer db.close()
-	db.exec("delete from keys where account=? and kind=?", account, key_pending)
+	return db.exec_e("delete from keys where account=? and kind=?", account, key_pending)
 }
 
 // keypair_recovery makes a recovery key for a Bluesky account: the public
@@ -405,27 +408,29 @@ func keypair_recovery() (string, string, error) {
 
 // keypair_recovery_keep keeps the public half of a recovery key the identity
 // now lists, as a rotation key above core's own, in place of the last.
-func keypair_recovery_keep(user *User, account string, public string) {
-	db := db_user(user, "user")
-	defer db.close()
-	db.exec("delete from keys where account=? and kind=?", account, key_recovery)
-	db.exec("insert into keys (account, kind, algorithm, public, private, created) values (?, ?, ?, ?, '', ?)", account, key_recovery, key_p256, public, time.Now().Unix())
+func keypair_recovery_keep(user *User, account string, public string) error {
+	return keypair_public_keep(user, account, key_recovery, public)
 }
 
 // keypair_unconfirmed_keep holds the public half of a recovery key the
 // identity may now list (key_unconfirmed), in place of any before it.
-func keypair_unconfirmed_keep(user *User, account string, public string) {
+func keypair_unconfirmed_keep(user *User, account string, public string) error {
+	return keypair_public_keep(user, account, key_unconfirmed, public)
+}
+
+// keypair_public_keep keeps the public half of a P-256 key of an account, of
+// a kind it holds one of, in place of any before it, in one write.
+func keypair_public_keep(user *User, account string, kind string, public string) error {
 	db := db_user(user, "user")
 	defer db.close()
-	db.exec("delete from keys where account=? and kind=?", account, key_unconfirmed)
-	db.exec("insert into keys (account, kind, algorithm, public, private, created) values (?, ?, ?, ?, '', ?)", account, key_unconfirmed, key_p256, public, time.Now().Unix())
+	return db.exec_e("insert into keys (account, kind, algorithm, public, private, created) values (?, ?, ?, ?, '', ?) on conflict(account, kind) do update set algorithm=excluded.algorithm, public=excluded.public, private='', created=excluded.created", account, kind, key_p256, public, time.Now().Unix())
 }
 
 // keypair_unconfirmed_forget drops an account's unconfirmed recovery key.
-func keypair_unconfirmed_forget(user *User, account string) {
+func keypair_unconfirmed_forget(user *User, account string) error {
 	db := db_user(user, "user")
 	defer db.close()
-	db.exec("delete from keys where account=? and kind=?", account, key_unconfirmed)
+	return db.exec_e("delete from keys where account=? and kind=?", account, key_unconfirmed)
 }
 
 // keypairs_readable is nil when every key of an account reads, or the keys

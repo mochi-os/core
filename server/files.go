@@ -61,7 +61,67 @@ func user_storage_remaining(u *User) (int64, error) {
 var storage_lifetime = 60 * time.Second
 
 // storage_walk measures a user's storage. A var so tests can count the walks.
-var storage_walk = dir_size
+var storage_walk = storage_measure
+
+// file_copy_prefix begins the name of the temporary mochi.file.copy writes
+// beside its destination: the prefix and a uid, so it fits wherever the
+// destination does, and a name the filepath validator refuses, so no app call
+// can reach one a copy left when the server stopped part way.
+const file_copy_prefix = ".copy-"
+
+// file_copy_abandoned is how old a copy's temporary is before a walk of its
+// user's storage takes it for one a stopped copy left: far longer than any
+// copy runs, a write of object_maximum included.
+var file_copy_abandoned = time.Hour
+
+// file_copy_temporary reports whether name is a copy's temporary.
+func file_copy_temporary(name string) bool {
+	id, found := strings.CutPrefix(name, file_copy_prefix)
+	if !found || len(id) != 32 {
+		return false
+	}
+	for _, c := range id {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// storage_measure totals a user's storage as dir_size does, and removes on the
+// way each temporary a copy left older than file_copy_abandoned, which is then
+// not counted: no app call can remove one, and it would stay charged to the
+// user for good. An administrator's storage is never walked, and has no quota
+// to be charged against.
+func storage_measure(path string) (int64, error) {
+	var size int64
+	err := filepath.WalkDir(path, func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		information, err := entry.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if information.Mode().IsRegular() && file_copy_temporary(entry.Name()) && time.Since(information.ModTime()) > file_copy_abandoned {
+			if err := os.Remove(name); err == nil || errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+		}
+		size += information.Size()
+		return nil
+	})
+	return size, err
+}
 
 // storage_exceeded refuses a write that would take its user past the quota.
 var storage_exceeded = errors.New("storage limit exceeded")
@@ -825,9 +885,11 @@ func api_file_copy(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tupl
 	// Written beside the destination and renamed over it. Opening the
 	// destination truncated it before a byte was read, so a copy onto its own
 	// source emptied the file and answered success, and a copy that failed
-	// part way left the destination truncated.
+	// part way left the destination truncated. The temporary's name is of a
+	// fixed length, so it fits wherever the destination does; one a stopped
+	// copy leaves goes at a later walk of the user's storage (storage_measure).
 	owner := storage_owner(root.Name())
-	temporary := filepath.Join(filepath.Dir(destination), "."+filepath.Base(destination)+".copy-"+uid())
+	temporary := filepath.Join(filepath.Dir(destination), file_copy_prefix+uid())
 	written, err := root_write_file(root, temporary, f)
 	if err == nil {
 		err = storage_rename(root, owner, temporary, destination)

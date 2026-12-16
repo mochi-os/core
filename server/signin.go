@@ -1979,7 +1979,9 @@ var signin_devices [16]sync.Mutex
 
 // signin_device_hold takes the hold on a device of a user's account and
 // answers the function that lets it go; nothing is held for no device. A
-// holder never takes a second hold, which may be the stripe it holds.
+// holder never takes a second hold, which may be the stripe it holds, nor a
+// closure (closure_holding): a closure is taken before a device's hold, never
+// under one, as a sign-out takes them (clients_device_end, clients_departed).
 func signin_device_hold(user string, account string, device string) func() {
 	if device == "" {
 		return func() {}

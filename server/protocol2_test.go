@@ -114,6 +114,29 @@ func TestStreamReadRefusesTooManyItems(t *testing.T) {
 	}
 }
 
+// A segment read ahead whole by the read of the one before it is held to the
+// size its own read names, as one still arriving is.
+func TestStreamSegmentReadAheadHeldToItsSize(t *testing.T) {
+	first, _ := cbor.Marshal(bytes.Repeat([]byte{1}, 3000))
+	second, _ := cbor.Marshal(bytes.Repeat([]byte{2}, 300))
+	segments := func() *cbor_segments {
+		c := &cbor_segments{reader: bytes.NewReader(append(append([]byte{}, first...), second...)), remaining: 1 << 20}
+		if segment, err := c.next(1 << 20); err != nil || !bytes.Equal(segment, first) {
+			t.Fatalf("CONTROL: the first segment read as %d bytes, %v", len(segment), err)
+		}
+		if !bytes.Equal(c.buffer, second) {
+			t.Fatalf("CONTROL: the second segment was not read ahead whole: %d bytes buffered", len(c.buffer))
+		}
+		return c
+	}
+	if segment, err := segments().next(100); !errors.Is(err, error_segment_size) {
+		t.Errorf("THE POINT: a %d-byte segment read ahead was returned to a read of at most 100 bytes: %d bytes, %v", len(second), len(segment), err)
+	}
+	if segment, err := segments().next(1000); err != nil || !bytes.Equal(segment, second) {
+		t.Errorf("CONTROL: the second segment read within its size as %d bytes, %v", len(segment), err)
+	}
+}
+
 // The walk finds where a value ends however its bytes are split across reads,
 // counts as the decoder does, and agrees with it at the nesting bound.
 func TestCborWalkFollowsSplitValues(t *testing.T) {

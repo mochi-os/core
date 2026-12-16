@@ -2084,7 +2084,7 @@ func TestActivityPubLoopbackRemote(t *testing.T) {
 
 // TestActivityPubQueue: an activity the engine does not handle itself is queued
 // for the account and handed to the apps of the receiving services in batches,
-// each account in turn, and the rows go once offered.
+// each account in turn, the rows taken from the queue as they are offered.
 func TestActivityPubQueue(t *testing.T) {
 	alice, bob := create_activitypub_test_env(t)
 	like := map[string]any{"@context": activitystreams, "id": "https://remote.example/likes/1", "type": "Like", "actor": bob.id, "object": "https://example.com/~f1/post1"}
@@ -2155,15 +2155,23 @@ func TestActivityPubQueue(t *testing.T) {
 	// goes on.
 	inbound_add(alice, "f2", bob.id, "Like", []byte(`{"type":"Like"}`))
 	db.exec("create trigger refuse_inbound before delete on inbound begin select raise(abort, 'refused'); end")
-	handled := -1
-	panicked := true
-	func() {
-		defer func() { recover() }()
-		handled = inbound_process()
-		panicked = false
-	}()
-	if panicked || handled != 0 {
-		t.Errorf("THE POINT: a pass whose row the queue refused to delete panicked (%v) or answered %d handled, want 0", panicked, handled)
+	offered := len(calls)
+	for pass := range 2 {
+		handled := -1
+		panicked := true
+		func() {
+			defer func() { recover() }()
+			handled = inbound_process()
+			panicked = false
+		}()
+		if panicked || handled != 0 {
+			t.Errorf("THE POINT: pass %d, whose row the queue refused to delete, panicked (%v) or answered %d handled, want 0", pass+1, panicked, handled)
+		}
+	}
+	// Nothing the queue would not give up reaches an app, however many
+	// passes meet it.
+	if len(calls) != offered {
+		t.Errorf("THE POINT: rows the queue refused to delete were offered to the apps %d times: %v", len(calls)-offered, calls[offered:])
 	}
 	db.exec("drop trigger refuse_inbound")
 	if n := inbound_process(); n != 1 {

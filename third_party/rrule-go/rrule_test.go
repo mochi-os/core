@@ -4052,6 +4052,42 @@ func TestBoundedEndsARuleThatNeverMatches(t *testing.T) {
 	}
 }
 
+// Changed for Mochi: a walk whose caller has gone ends within checkSteps
+// steps of it, in one call to a rule that never matches, its steps spent; a
+// rule or a set walked so.
+func TestBoundedUntilEndsWhenTheCallerGoes(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	r, err := NewRRule(ROption{Freq: SECONDLY, Bysetpos: []int{2}, Dtstart: start})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone := make(chan struct{})
+	close(gone)
+	paid := func(walk func()) int64 { return counted(walk).Paid }
+	steps := 1000000
+	spent := paid(func() {
+		if value, ok := r.BoundedUntil(&steps, gone)(); ok {
+			t.Errorf("an occurrence %v", value)
+		}
+	})
+	if steps != 0 || spent > 2*checkSteps {
+		t.Errorf("THE POINT: a walk whose caller had gone took %d steps of a million, %d left, want it ended within %d", spent, steps, checkSteps)
+	}
+	set := &Set{}
+	set.RRule(r)
+	steps = 1000000
+	spent = paid(func() { set.BoundedUntil(&steps, gone)() })
+	if steps != 0 || spent > 2*checkSteps {
+		t.Errorf("THE POINT: a set's walk whose caller had gone took %d steps, %d left", spent, steps)
+	}
+	// A caller still there spends the steps as Bounded does.
+	steps = 5000
+	r.BoundedUntil(&steps, make(chan struct{}))()
+	if steps != 0 {
+		t.Errorf("CONTROL: a walk whose caller stayed left %d steps", steps)
+	}
+}
+
 // counted runs walk with the work walks do counted, and answers the work it
 // did.
 func counted(walk func()) Counts {

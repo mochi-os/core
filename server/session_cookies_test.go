@@ -259,6 +259,42 @@ func TestSessionLookedUpOncePerRequest(t *testing.T) {
 	}
 }
 
+// TestFrameHTMLIsNotStored: each frame's address carries a secret of its
+// own, so a stored copy of a frame's page could serve no other frame and only
+// keeps the secret on disk: the page is answered no-store with caching on. An
+// app's page served as the top window keeps its short private cache.
+func TestFrameHTMLIsNotStored(t *testing.T) {
+	r, session, _ := session_request_env(t)
+	for _, c := range []struct{ name, destination string }{
+		{"a frame the browser names", "iframe"},
+		{"a frame known by its address", ""},
+	} {
+		request := httptest.NewRequest("GET", "/bearertest/?_shell=1&_frame=0123456789abcdef0123456789abcdef", nil)
+		request.Header.Set("Accept", "text/html")
+		if c.destination != "" {
+			request.Header.Set("Sec-Fetch-Dest", c.destination)
+		}
+		request.AddCookie(&http.Cookie{Name: "session", Value: session})
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, request)
+		if w.Code != http.StatusOK {
+			t.Fatalf("CONTROL: %s answered %d %s", c.name, w.Code, w.Body.String())
+		}
+		if got := w.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("THE POINT: %s answered Cache-Control %q, want no-store", c.name, got)
+		}
+	}
+
+	app := app_by_id("bearertest")
+	w := httptest.NewRecorder()
+	top, _ := gin.CreateTestContext(w)
+	top.Request = httptest.NewRequest("GET", "/bearertest/", nil)
+	web_serve_html(top, app, app.internal, &AppAction{File: "index.html"}, nil, filepath.Join(app.internal.base, "index.html"))
+	if got := w.Header().Get("Cache-Control"); w.Code != http.StatusOK || got != "private, max-age=60" {
+		t.Errorf("CONTROL: the top window's page answered %d with Cache-Control %q, want private, max-age=60", w.Code, got)
+	}
+}
+
 // Core's own refusals answer in the signed-in user's language, not the
 // browser's: by the session cookie, and by a token, which is all a request
 // from the shell's frame carries.

@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/gin-gonic/gin"
@@ -668,6 +669,53 @@ func TestAtprotoGeneratorsRenamed(t *testing.T) {
 	}
 }
 
+// TestAtprotoGeneratorsRenamedOnce: the server-wide renaming is made at a
+// start until one pass renames every active account whole, and not after; an
+// account restored to active is renamed as it is restored.
+func TestAtprotoGeneratorsRenamedOnce(t *testing.T) {
+	alice, _, _ := create_appview_test_env(t)
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('hub.example', 1, 1, 1)")
+	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
+	create := func() string {
+		value, err := api_account_object_create(thread, fn, sl.Tuple{sl.String("b1"), sl_encode(map[string]any{"$type": "app.bsky.feed.generator", "did": "did:web:hub.example", "displayName": "Hub", "createdAt": "2026-10-15T00:00:00Z"})}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, rkey, _ := bluesky_uri(sl_decode_map(value)["id"].(string))
+		return rkey
+	}
+	names := func(rkey string) string {
+		_, value := repository_record(alice, "b1", "app.bsky.feed.generator", rkey)
+		named, _ := value["did"].(string)
+		return named
+	}
+	saved := setting_get(atproto_generators_setting, "")
+	t.Cleanup(func() { setting_set(atproto_generators_setting, saved) })
+
+	first := create()
+	setting_set(atproto_generators_setting, "1")
+	atproto_generators_once(context.Background())
+	if named := names(first); named != "did:web:hub.example" {
+		t.Errorf("THE POINT: with the pass marked done, a start renamed the record to %q", named)
+	}
+	setting_set(atproto_generators_setting, "")
+	atproto_generators_once(context.Background())
+	if named := names(first); named != "did:web:example.com" {
+		t.Errorf("THE POINT: the pass at a start left the record naming %q", named)
+	}
+	if setting_get(atproto_generators_setting, "") == "" {
+		t.Error("THE POINT: a pass that renamed every account whole was not marked done")
+	}
+
+	// Restored from a takedown, an account is renamed as it is restored.
+	second := create()
+	atproto_takedown(alice, account_hosted_get(alice, "b1"), true)
+	atproto_takedown(alice, account_hosted_get(alice, "b1"), false)
+	if named := names(second); named != "did:web:example.com" {
+		t.Errorf("THE POINT: an account restored to active kept a record naming %q", named)
+	}
+}
+
 // TestAtprotoSubject: a client signing in to a hosted Bluesky account is told
 // the account's identifier as the subject of its tokens, which is how an AT
 // Protocol client, and Mochi's own sign-in provider, knows the account.
@@ -751,5 +799,71 @@ func TestAtprotoRelayStatus(t *testing.T) {
 		if host != "example.com" {
 			t.Errorf("THE POINT: the relay was asked about %q, a host with no account", host)
 		}
+	}
+}
+
+// TestAtprotoRelayHostsAskedAtOnce: the Status page asks the relay about its
+// hosts at once, so a slow relay costs it one wait, not one a host, and gives
+// them back in the hosts' order; a look whose caller went keeps nothing, so
+// the next view asks again, while one the relay was too slow for is kept as
+// unknown.
+func TestAtprotoRelayHostsAskedAtOnce(t *testing.T) {
+	create_appview_test_env(t)
+	var lock sync.Mutex
+	asking, most := 0, 0
+	all := make(chan struct{})
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lock.Lock()
+		asking++
+		most = max(most, asking)
+		if asking == 3 {
+			close(all)
+		}
+		lock.Unlock()
+		// Held until all three are asking, or a second has passed.
+		select {
+		case <-all:
+		case <-time.After(time.Second):
+		case <-r.Context().Done():
+		}
+		lock.Lock()
+		asking--
+		lock.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"status": "active", "accountCount": 1, "accountLimit": 10, "seq": 1}`))
+	}))
+	t.Cleanup(relay.Close)
+	saved := bluesky_relay
+	bluesky_relay = relay.URL
+	atproto_relay_cache.Clear()
+	t.Cleanup(func() {
+		bluesky_relay = saved
+		atproto_relay_cache.Clear()
+	})
+
+	relays := atproto_relay_statuses(context.Background(), []string{"a.example", "b.example", "c.example"})
+	lock.Lock()
+	defer lock.Unlock()
+	if most != 3 {
+		t.Errorf("THE POINT: the relay was asked about %d hosts at once, want all 3", most)
+	}
+	if len(relays) != 3 || relays[0]["host"] != "a.example" || relays[1]["host"] != "b.example" || relays[2]["host"] != "c.example" || relays[0]["status"] != "active" {
+		t.Errorf("the hosts' standing came back as %v, want a, b and c in order, active", relays)
+	}
+
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	if answer := atproto_relay_status(gone, "gone.example"); answer["status"] != "unknown" {
+		t.Errorf("CONTROL: a look whose caller had gone answered %v", answer)
+	}
+	if _, kept := atproto_relay_cache.Load("gone.example"); kept {
+		t.Error("THE POINT: a look whose caller went was kept, standing for five minutes as the relay's answer")
+	}
+	slow, done := context.WithTimeoutCause(context.Background(), time.Millisecond, atproto_relay_slow)
+	defer done()
+	<-slow.Done()
+	atproto_relay_status(slow, "slow.example")
+	if _, kept := atproto_relay_cache.Load("slow.example"); !kept {
+		t.Error("CONTROL: a look the relay was too slow for was not kept")
 	}
 }

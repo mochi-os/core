@@ -239,7 +239,7 @@ func repository_create(user *User, account string, did string) *repository {
 	defer release()
 	db := repository_database(user)
 	defer db.close()
-	db.exec("insert or ignore into repositories (account, did, created, cited) values (?, ?, ?, 1)", account, did, now())
+	db.exec("insert or ignore into repositories (account, did, created, cited, graphed) values (?, ?, ?, 1, 1)", account, did, now())
 	return repository_get(user, account)
 }
 
@@ -809,7 +809,19 @@ func repository_index(ctx context.Context, tx *sql.Tx, account string, op reposi
 	if op.cid == nil {
 		_, err = tx.ExecContext(ctx, "delete from records where account=? and collection=? and rkey=?", account, collection, rkey)
 	} else {
-		_, err = tx.ExecContext(ctx, "insert into records (account, collection, rkey, cid, created, updated) values (?, ?, ?, ?, ?, 0) on conflict(account, collection, rkey) do update set cid=excluded.cid, updated=? where cid!=excluded.cid", account, collection, rkey, op.cid.String(), now(), now())
+		// A follow or block keeps the person it names beside it
+		// (repository_subject).
+		subject := ""
+		if repository_graph_collections[collection] {
+			data := op.data
+			if data == nil {
+				if data, err = repository_block(ctx, tx, account, op.cid.String()); err != nil {
+					return nil, err
+				}
+			}
+			subject = repository_subject(collection, data)
+		}
+		_, err = tx.ExecContext(ctx, "insert into records (account, collection, rkey, cid, subject, created, updated) values (?, ?, ?, ?, ?, ?, 0) on conflict(account, collection, rkey) do update set cid=excluded.cid, subject=excluded.subject, updated=? where cid!=excluded.cid", account, collection, rkey, op.cid.String(), subject, now(), now())
 	}
 	if err != nil || (op.cid != nil && held == op.cid.String()) {
 		return replaced, err
@@ -942,6 +954,91 @@ func repository_citations(user *User, account string) error {
 		return err
 	}
 	return db.exec_e("update repositories set cited=1 where account=?", account)
+}
+
+// repository_graph_collections are the collections whose records name a
+// person by their subject, which the records index keeps (records.subject), so
+// the record naming one is found without reading the collection.
+var repository_graph_collections = map[string]bool{"app.bsky.graph.follow": true, "app.bsky.graph.block": true}
+
+// repository_subject is the person a record of a graph collection names: its
+// subject, or empty for any other collection, a record that cannot be read or
+// one whose subject is not text.
+func repository_subject(collection string, data []byte) string {
+	if !repository_graph_collections[collection] || data == nil {
+		return ""
+	}
+	value, err := atdata.UnmarshalCBOR(data)
+	if err != nil {
+		return ""
+	}
+	subject, _ := value["subject"].(string)
+	return subject
+}
+
+// repository_subjects fills records.subject for the graph records held, of
+// one account or, for none named, of every account in the file, each read
+// once.
+func repository_subjects(db *DB, account string) error {
+	query := "select r.account, r.collection, r.rkey, n.data from records r join blocks n on n.account=r.account and n.cid=r.cid where r.collection in ('app.bsky.graph.follow', 'app.bsky.graph.block')"
+	var values []any
+	if account != "" {
+		query += " and r.account=?"
+		values = append(values, account)
+	}
+	type named struct{ account, collection, rkey, subject string }
+	var found []named
+	rows, err := db.internal.Query(query, values...)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var n named
+		var data []byte
+		if err := rows.Scan(&n.account, &n.collection, &n.rkey, &data); err != nil {
+			rows.Close()
+			return err
+		}
+		if n.subject = repository_subject(n.collection, data); n.subject != "" {
+			found = append(found, n)
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	for start := 0; start < len(found); start += 1000 {
+		tx, err := db.internal.BeginTx(context.Background(), db_transaction_options)
+		if err != nil {
+			return err
+		}
+		for _, n := range found[start:min(start+1000, len(found))] {
+			if _, err := tx.Exec("update records set subject=? where account=? and collection=? and rkey=?", n.subject, n.account, n.collection, n.rkey); err != nil {
+				tx.Rollback()
+				return err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// repository_graphed fills the subjects of an account's graph records where
+// its repository came without them - moved from user.db (user_upgrade_6)
+// after this file had the column - and marks it whole. The caller holds the
+// repository's writer, so no record is written meanwhile.
+func repository_graphed(db *DB, account string) error {
+	ungraphed, err := db.exists("select 1 from repositories where account=? and graphed=0", account)
+	if err != nil || !ungraphed {
+		return err
+	}
+	if err := repository_subjects(db, account); err != nil {
+		return err
+	}
+	return db.exec_e("update repositories set graphed=1 where account=?", account)
 }
 
 // repository_unreferenced drops the record blocks among candidates that
@@ -2432,14 +2529,16 @@ func atproto_manager() {
 	// The relay is asked to listen before any account's events go out, and
 	// each hour the accounts it does not hold are announced again.
 	atproto_crawls.Go(atproto_crawl_all)
+	// The feed generator records made before each named its account's own
+	// domain are renamed at a start, until a pass has renamed them whole.
+	guard("Bluesky feed renaming", nil, func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		atproto_generators_once(ctx)
+	})
 	for range time.Tick(time.Hour) {
 		guard("Bluesky stream cleanup", nil, stream_cleanup)
 		guard("Bluesky relay repair", nil, atproto_repair_pass)
-		guard("Bluesky feed renaming", nil, func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-			defer cancel()
-			atproto_generators_repair(ctx)
-		})
 	}
 }
 

@@ -430,7 +430,7 @@ func access_open(t *sl.Thread, user string) (*DB, *User, string, error) {
 		}
 	}
 
-	db := db_app_system(owner, app)
+	db := db_app_system(owner, app) // handle-ok: handed to the caller, which closes it (access_open's contract)
 	if db == nil {
 		// A removed owner's (user_absent): its storage refuses every call.
 		return nil, nil, "", fmt.Errorf("no system database")

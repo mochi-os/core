@@ -1058,7 +1058,13 @@ func (alien *directories_alien) Error() string {
 // can read, path then only the name it had. own is the server's own file,
 // moved out for what another account could do to it (ini_exposed), which is
 // only ever put back; mochi.conf another account owns carries copy and
-// checked too, put back only if the operator put it there.
+// checked too, put back only if the operator put it there. Any other file
+// or directory whoever put it there may put back carries checked too, the
+// copy the server made of what it held in its place (directories_freeze),
+// which is what is copied back. held is a file of which no copy was made
+// since another process held it open for writing, and partial a directory
+// whose copy lacks something it held, both of which the way back says
+// (directories_uncopied, directories_lacking).
 type directories_movement struct {
 	path       string
 	reason     string
@@ -1071,6 +1077,8 @@ type directories_movement struct {
 	setting    string
 	copy       string
 	checked    string
+	held       bool
+	partial    bool
 	earlier    bool
 	unrecorded bool
 }
@@ -1090,6 +1098,8 @@ type directories_note struct {
 	Setting   string `json:"setting"`
 	Copy      string `json:"copy"`
 	Checked   string `json:"checked"`
+	Held      bool   `json:"held,omitempty"`
+	Partial   bool   `json:"partial,omitempty"`
 }
 
 // directories_record_maximum bounds the record a place holds, which a start
@@ -1108,7 +1118,7 @@ func directories_record(name string) string {
 
 // directories_noting is the record of move, of name, for its place.
 func directories_noting(move directories_movement, name string) []byte {
-	data, _ := json.Marshal(directories_note{Name: name, Path: move.path, Reason: move.reason, Made: move.made, Restore: move.restore, Directory: move.directory, Top: move.top, Own: move.own, Setting: move.setting, Copy: move.copy, Checked: move.checked})
+	data, _ := json.Marshal(directories_note{Name: name, Path: move.path, Reason: move.reason, Made: move.made, Restore: move.restore, Directory: move.directory, Top: move.top, Own: move.own, Setting: move.setting, Copy: move.copy, Checked: move.checked, Held: move.held, Partial: move.partial})
 	return data
 }
 
@@ -1120,7 +1130,7 @@ func directories_noted(data []byte, place string) (directories_movement, string,
 	if len(data) > directories_record_maximum || json.Unmarshal(data, &note) != nil || note.Name == "" || note.Path == "" || strings.ContainsAny(note.Name, `\/`) {
 		return directories_movement{}, "", false
 	}
-	return directories_movement{path: note.Path, reason: note.Reason, made: note.Made, place: place, restore: note.Restore, directory: note.Directory, top: note.Top, own: note.Own, setting: note.Setting, copy: note.Copy, checked: note.Checked, earlier: true}, note.Name, true
+	return directories_movement{path: note.Path, reason: note.Reason, made: note.Made, place: place, restore: note.Restore, directory: note.Directory, top: note.Top, own: note.Own, setting: note.Setting, copy: note.Copy, checked: note.Checked, held: note.Held, partial: note.Partial, earlier: true}, note.Name, true
 }
 
 // directories_report is the refusal of a start that moved what is not the
@@ -1157,23 +1167,77 @@ func (report *directories_report) Unwrap() error {
 	return report.err
 }
 
-// directories_restoring is what follows the report of a file moved out that
-// its owner may have put there: a copy made elevated is owned by
+// directories_unchanged is why what was moved is never what is copied back:
+// it keeps its owner, its own list and every handle open to it, so the
+// account that made it could change it after the operator checked it. Only a
+// copy the server made of it in its place (ini_frozen, directories_freeze)
+// is copied back.
+const directories_unchanged = "never copying what was moved, which the account that made it can still change"
+
+// directories_restored is what follows the report of move, a file moved out
+// that its owner may have put there, of which the server could make no copy
+// (directories_uncopied): written anew elevated, it is owned by
 // Administrators, and so taken as the server's.
-const directories_restoring = "if you put it there yourself, copy it back from an elevated command prompt, which makes Administrators its owner"
+func directories_restored(move directories_movement) string {
+	return "if you put it there yourself, " + directories_uncopied(move) + "write it anew from an elevated command prompt, which makes Administrators its owner, with what it should hold, " + directories_unchanged
+}
 
 // directories_remaking is what follows the report of a directory moved out of
-// one the server keeps that its owner may have put there: it is made again
-// elevated, so Administrators own it, and only the files in it are copied
-// back, never the directory, which would take whatever its new parent passes
-// down, and could carry a junction another account put in it.
-const directories_remaking = "if it is yours, make it again from an elevated command prompt and copy back into it only the files you recognise, never the directory itself"
+// one the server keeps that its owner may have put there, of which the server
+// could make no copy: it is made again elevated, so Administrators own it,
+// and only the files in it written anew, never the directory copied back,
+// which would take whatever its new parent passes down, and could carry a
+// junction another account put in it.
+const directories_remaking = "if it is yours, make it again from an elevated command prompt and write into it anew only the files you recognise, with what they should hold, " + directories_unchanged
 
 // directories_recovering is what follows the report of the data or cache
-// directory itself moved out (directories_evict): the next start makes a new
-// one, locked, and only once it is stopped are the files copied back into it,
-// as directories_remaking says why.
-const directories_recovering = "if it is yours, start Mochi, which makes a new directory, stop it, and copy back into the new directory from an elevated command prompt only the files you recognise (such as the files of its db directory), never the directory itself"
+// directory itself moved out (directories_evict), of which the server could
+// make no copy: the next start makes a new one, locked, and only once it is
+// stopped are files written into it, as directories_remaking says why.
+const directories_recovering = "if it is yours, start Mochi, which makes a new directory, stop it, and write into the new directory anew from an elevated command prompt only the files you recognise, with what they should hold, " + directories_unchanged
+
+// directories_frozen_back is how move, a file or directory whoever put it
+// there may put back, is put back from move.checked, the copy the server made
+// of what it held in its place (directories_freeze), which no other account
+// can change, as what was moved may still be: a file checked, then copied
+// back to the path it was at from an elevated command prompt, which makes
+// Administrators its owner; a directory made again elevated, the data or
+// cache directory itself by the next start, stopped then, and only the files
+// the operator recognises copied into it from the copy, never the copy's
+// directory itself, which would take whatever its new parent passes down;
+// and what the copy lacks written anew (directories_lacking). In words, the
+// paths unquoted, when one cannot stand in a command (directories_quotable).
+func directories_frozen_back(move directories_movement) string {
+	switch {
+	case move.directory && move.top:
+		return fmt.Sprintf("if it is yours, start Mochi, which makes a new directory, stop it, and copy into the new directory from an elevated command prompt only the files you recognise (such as the files of its db directory) from %s, the copy the server made of what it held, never that directory itself, %s%s", directories_quoted(move.checked), directories_unchanged, directories_lacking(move))
+	case move.directory:
+		return fmt.Sprintf("if it is yours, make it again from an elevated command prompt and copy into it only the files you recognise from %s, the copy the server made of what it held, never that directory itself, %s%s", directories_quoted(move.checked), directories_unchanged, directories_lacking(move))
+	case directories_quotable(move.checked) && directories_quotable(move.path):
+		return fmt.Sprintf(`if you put it there yourself, check "%s", the copy the server made of what it held, then copy that back from an elevated command prompt, which makes Administrators its owner, with: copy "%s" "%s"`, move.checked, move.checked, move.path)
+	}
+	return fmt.Sprintf("if you put it there yourself, check %s, the copy the server made of what it held, then copy that back to %s from an elevated command prompt, which makes Administrators its owner, %s", move.checked, move.path, directories_unchanged)
+}
+
+// directories_quoted is path as a command names it: in double quotes when it
+// can stand in one (directories_quotable), and as it is otherwise.
+func directories_quoted(path string) string {
+	if directories_quotable(path) {
+		return `"` + path + `"`
+	}
+	return path
+}
+
+// directories_lacking says what follows the way back of move, a directory
+// whose copy lacks something it held (move.partial): a file another process
+// held open for writing, one that could not be read or copied, or what is
+// neither a regular file nor a directory; else nothing.
+func directories_lacking(move directories_movement) string {
+	if !move.partial {
+		return ""
+	}
+	return ", and write anew from an elevated command prompt, with what they should hold, any files you recognise that the copy lacks, since another process held them open for writing, they could not be copied, or they were not regular files"
+}
 
 // directories_reported is the refusal of a start that moved moves out, each
 // into a directory of its own the server made for it: what it moved, where,
@@ -1211,17 +1275,20 @@ func directories_reported(moves []directories_movement, err error) error {
 	// own file or directory, mochi.conf itself: it is checked before anything
 	// is deleted, never deleted alone.
 	if unrecorded {
-		remedy = "check what was moved before you delete anything, since no record says where it was moved from or why, and it may be a file or directory of yours, such as mochi.conf, which you then copy back from an elevated command prompt; otherwise " + remedy
+		remedy = "check what was moved before you delete anything, since no record says where it was moved from or why, and it may be a file or directory of yours, such as mochi.conf, which you then write anew from an elevated command prompt with what it should hold, " + directories_unchanged + "; otherwise " + remedy
 	}
 	switch move := moves[0]; {
 	case len(moves) > 1:
 		joining := "; or"
 		if file {
-			remedy += "; or if you put one there yourself, copy it back from an elevated command prompt, which makes Administrators its owner"
+			remedy += "; or if you put one there yourself, write it anew from an elevated command prompt, which makes Administrators its owner, with what it should hold"
 			joining = ", or"
 		}
 		if directory {
-			remedy += joining + " for a directory that is yours, make it again from an elevated command prompt and copy back into it only the files you recognise, never the directory itself"
+			remedy += joining + " for a directory that is yours, make it again from an elevated command prompt and write into it anew only the files you recognise, with what they should hold"
+		}
+		if file || directory {
+			remedy += ", " + directories_unchanged
 		}
 		// A move with a way back of its own keeps it among others.
 		for _, move := range moves {
@@ -1236,12 +1303,14 @@ func directories_reported(moves []directories_movement, err error) error {
 		remedy += "; or if you put it there yourself, " + directories_returning(move)
 	case move.setting != "":
 		remedy += "; or if you put it there yourself, " + directories_serving(move)
+	case move.checked != "":
+		remedy += "; or " + directories_frozen_back(move)
 	case move.directory && move.top:
 		remedy += "; or " + directories_recovering
 	case move.directory:
 		remedy += "; or " + directories_remaking
 	default:
-		remedy += "; or " + directories_restoring
+		remedy += "; or " + directories_restored(move)
 	}
 	return &directories_report{text: "the server moved out what is not its own: " + strings.Join(lines, "; ") + "; " + remedy + "; then start Mochi", err: err}
 }
@@ -1277,12 +1346,12 @@ func directories_deleting(places []string) string {
 // such name, or a path that cannot stand in a command, in words. The copy is
 // made from move.checked, the one the server made in its place (ini_frozen),
 // never from what was moved, which the account that made it may still hold
-// open and change after it is checked; with no such copy, the operator makes
-// one first and checks that.
+// open and change after it is checked; with no such copy, the operator
+// copies the file it should be from one of their own.
 func directories_serving(move directories_movement) string {
 	switch {
 	case move.checked == "":
-		return fmt.Sprintf("copy it from an elevated command prompt into a directory only SYSTEM, Administrators and the server's accounts can read, check what that copy holds, never what was moved, which the account that made it may still change, and point %s at that copy", move.setting)
+		return fmt.Sprintf("%scopy the file it should be from an elevated command prompt into a directory only SYSTEM, Administrators and the server's accounts can read, and point %s at that copy, %s", directories_uncopied(move), move.setting, directories_unchanged)
 	case move.copy != "" && directories_quotable(move.checked) && directories_quotable(move.copy):
 		return fmt.Sprintf(`check what it holds, then copy it into the data directory from an elevated command prompt with: copy "%s" "%s", and point %s at that copy`, move.checked, move.copy, move.setting)
 	}
@@ -1296,22 +1365,35 @@ func directories_serving(move directories_movement) string {
 // be, is checked, then copied back to move.copy, the path it was at, from an
 // elevated cmd prompt, a new file the copy gives Administrators, and nothing
 // deleted or renamed at that path, where the account could have put a
-// junction; in words when a path cannot stand in a command.
+// junction; in words when a path cannot stand in a command. With no such copy
+// it is written anew, never copied from what was moved.
 func directories_returning(move directories_movement) string {
 	switch {
 	case move.checked == "":
-		return fmt.Sprintf("what was at %s is in %s: check it, then copy it back from an elevated cmd prompt if it is a file of yours, or write %s anew from an elevated cmd prompt with what it should hold", move.copy, move.place, move.copy)
+		return fmt.Sprintf("what was at %s is in %s; %swrite %s anew from an elevated cmd prompt with what it should hold, %s", move.copy, move.place, directories_uncopied(move), move.copy, directories_unchanged)
 	case directories_quotable(move.checked) && directories_quotable(move.copy):
 		return fmt.Sprintf(`check "%s", then from an elevated cmd prompt: copy "%s" "%s"`, move.checked, move.checked, move.copy)
 	}
 	return fmt.Sprintf("check %s, then from an elevated cmd prompt copy it back to %s", move.checked, move.copy)
 }
 
+// directories_uncopied says why move has no copy the server made of it in its
+// place, where it says: another process held it open for writing, so it
+// could not be read whole (ini_frozen); else nothing.
+func directories_uncopied(move directories_movement) string {
+	if move.held {
+		return "another process held it open for writing, so no copy of it could be made: "
+	}
+	return ""
+}
+
 // directories_own is the way back of move when it has one of its own, as
 // mochi.conf the server moved out for what another account could do to it
-// (directories_returning) and a file [files] domains names
-// (directories_serving) have, which a report of several moves names for
-// each; empty for any other.
+// (directories_returning), a file [files] domains names
+// (directories_serving), what the server made a copy of in its place
+// (directories_frozen_back) and a file another process held open for writing
+// as it was to be copied (directories_restored) have, which a report of
+// several moves names for each; empty for any other.
 func directories_own(move directories_movement) string {
 	switch {
 	case !move.restore:
@@ -1322,6 +1404,10 @@ func directories_own(move directories_movement) string {
 		return "if you put it there yourself, " + directories_returning(move)
 	case move.setting != "":
 		return "if you put it there yourself, " + directories_serving(move)
+	case move.checked != "":
+		return directories_frozen_back(move)
+	case move.held && !move.directory:
+		return directories_restored(move)
 	}
 	return ""
 }
@@ -1394,9 +1480,11 @@ func directories_owner(path, owner, account string, owners []string) error {
 // another account's to change. A directory on the way is the operator's to
 // replace with a new one, made elevated, into which the directory the server
 // keeps is moved back, which keeps its own permissions, and only files the
-// operator recognises copied: a directory tree copied back takes the new
-// directory's permissions, and its maker may have put links in it. The
-// directory the server keeps is moved out by the server itself
+// operator recognises written anew: a directory tree copied back takes the
+// new directory's permissions, its maker may have put links in it, and a
+// file in it is still that account's to change after the operator checks it;
+// the server moves nothing here, and so has made no copy of it to name.
+// The directory the server keeps is moved out by the server itself
 // (directories_summit), so the next start makes a new one locked.
 type directories_usurper struct {
 	path string
@@ -1405,7 +1493,7 @@ type directories_usurper struct {
 
 // Error is the refusal of a directory on the way to one the server keeps.
 func (usurper *directories_usurper) Error() string {
-	return fmt.Sprintf("%s is owned by %s, %s; rename it aside from an elevated command prompt and make it again, then move back into it the directories the server keeps there, which keep their own permissions, and copy back only files you recognise, then start Mochi again", usurper.path, usurper.made, directories_owners)
+	return fmt.Sprintf("%s is owned by %s, %s; rename it aside from an elevated command prompt and make it again, then move back into it the directories the server keeps there, which keep their own permissions, and write into it anew only the files you recognise, with what they should hold, never copying them from the directory renamed aside, which the account that owns it can still change, then start Mochi again", usurper.path, usurper.made, directories_owners)
 }
 
 // directories_reboot ends the remedy for what another account owned or could
@@ -1675,9 +1763,11 @@ type directories_claimant struct {
 // have the server take what another account planted for its own; a start run
 // as the account that made one takes it for its own and finishes the
 // replacement. With none there, remaining says path still holds what had not
-// been carried when the replacement stopped: renamed aside, it is the
-// operator's to copy what they recognise back from into the new one the next
-// start makes.
+// been carried when the replacement stopped. Neither is moved by the server,
+// so it has made no copy of either to name (directories_freeze), and what
+// another account may have made or changed is never copied back: the
+// operator writes the files they recognise anew into the new directory the
+// next start makes.
 func directories_stranded(path string, unclaimed []directories_claimant, remaining bool) error {
 	if len(unclaimed) > 0 {
 		named := []string{}
@@ -1688,10 +1778,10 @@ func directories_stranded(path string, unclaimed []directories_claimant, remaini
 			}
 			named = append(named, claimant.path+", made by "+made)
 		}
-		return fmt.Errorf("%s was being replaced by a new directory beside it, which holds what was carried out of it, but the server does not take %s, for its own, and finishes no replacement another account may have begun; rename %s, if it is there, and that new directory aside from an elevated command prompt, to names of your own, start Mochi, which makes a new directory, stop it, and copy back into the new directory from an elevated command prompt only the files you recognise, never a directory itself; then start Mochi", path, strings.Join(named, ", or "), path)
+		return fmt.Errorf("%s was being replaced by a new directory beside it, which holds what was carried out of it, but the server does not take %s, for its own, and finishes no replacement another account may have begun; rename %s, if it is there, and that new directory aside from an elevated command prompt, to names of your own, start Mochi, which makes a new directory, stop it, and write into the new directory anew from an elevated command prompt only the files you recognise, with what they should hold, never copying them from a directory renamed aside, which the account that made it can still change; then start Mochi", path, strings.Join(named, ", or "), path)
 	}
 	if remaining {
-		return fmt.Errorf("%s still holds what had not been carried out of it when a first lock replacing it stopped, but the new directory it was carrying into is gone, and with it what had been carried; rename %s aside from an elevated command prompt, start Mochi, which makes a new directory, stop it, and copy back into the new directory from the one renamed aside only the files you recognise, never a directory itself; then start Mochi", path, path)
+		return fmt.Errorf("%s still holds what had not been carried out of it when a first lock replacing it stopped, but the new directory it was carrying into is gone, and with it what had been carried; rename %s aside from an elevated command prompt, start Mochi, which makes a new directory, stop it, and write into the new directory anew from an elevated command prompt only the files you recognise, with what they should hold, never copying them from the one renamed aside, which another account may still change; then start Mochi", path, path)
 	}
 	return fmt.Errorf("%s was being replaced by a new directory beside it, which held what was carried out of it, and none is there; restore it from a backup, then start Mochi again", path)
 }

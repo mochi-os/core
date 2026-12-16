@@ -637,7 +637,10 @@ func atproto_keys_replaced(ctx context.Context, user *User, id string) error {
 		last, _, unread := plc_fresh(ctx, did)
 		var unsettled *plc_unsettled
 		if unread != nil && errors.As(err, &unsettled) && unsettled.sent {
-			keypair_pending_keep(user, key)
+			if err := keypair_pending_keep(user, key); err != nil {
+				warn("Bluesky identity %s: a new signing key the directory may name could not be kept: %v", did, err)
+				return err
+			}
 			atproto_key_later(user, row)
 			info("Bluesky identity %s: a new signing key may be named, the directory's answer lost; kept until it can be read: %v", did, err)
 			return refuse(http.StatusBadGateway, "errors.directory_unreachable", map[string]any{"reason": refusal_reason(unread)})
@@ -646,8 +649,7 @@ func atproto_keys_replaced(ctx context.Context, user *User, id string) error {
 			return refuse(http.StatusBadGateway, "errors.key_not_announced", map[string]any{"reason": refusal_reason(err)})
 		}
 	}
-	atproto_key_announce(ctx, user, row, key)
-	return nil
+	return atproto_key_announce(ctx, user, row, key)
 }
 
 // atproto_key_announce makes a signing key the identity names the account's
@@ -659,12 +661,20 @@ func atproto_keys_replaced(ctx context.Context, user *User, id string) error {
 // once announced. A re-signing that fails leaves the key kept and pending
 // both, and the announcing is tried again as plc_resend falls due
 // (atproto_key_settle): the key is the account's either way, so this is no
-// failure of the replacement.
-func atproto_key_announce(ctx context.Context, user *User, row map[string]any, key *keypair) {
+// failure of the replacement. A key that cannot be kept is: it is answered as
+// the error, the key kept pending where that can be done, for the resend to
+// settle.
+func atproto_key_announce(ctx context.Context, user *User, row map[string]any, key *keypair) error {
 	id, did := row_string(row, "id"), atproto_did(row)
 	release := repository_lock(user, id)
 	defer release()
-	keypair_keep(user, key)
+	if err := keypair_keep(user, key); err != nil {
+		warn("Bluesky account %s: the signing key the identity names could not be kept; tried again later: %v", id, err)
+		if err := keypair_pending_keep(user, key); err == nil {
+			atproto_key_later(user, row)
+		}
+		return err
+	}
 	r := repository_get(user, id)
 	var err error
 	if r == nil {
@@ -674,13 +684,19 @@ func atproto_key_announce(ctx context.Context, user *User, row map[string]any, k
 	}
 	if err != nil {
 		warn("Bluesky account %s: the new signing key kept, the repository not re-signed with it; tried again later: %v", id, err)
-		keypair_pending_keep(user, key)
+		if err := keypair_pending_keep(user, key); err != nil {
+			warn("Bluesky account %s: the new signing key not kept pending for the re-signing: %v", id, err)
+			return nil
+		}
 		atproto_key_later(user, row)
-		return
+		return nil
 	}
-	keypair_pending_forget(user, id)
+	if err := keypair_pending_forget(user, id); err != nil {
+		warn("Bluesky account %s: the pending signing key, now kept, not dropped: %v", id, err)
+	}
 	domain, _ := account_data(row)["domain"].(string)
 	stream_append(did, domain, "#identity", map[string]any{"did": did, "handle": row_string(row, "identifier")})
+	return nil
 }
 
 // atproto_key_later has plc_resend settle the account's pending key as it
@@ -717,7 +733,8 @@ func atproto_key_later(user *User, row map[string]any) {
 // restored here and not moved yet, whose identity is the old server's
 // (restore_carry settles it once moved). Nil once the identity has been read,
 // or with nothing pending; the error is a directory or a key not to be read
-// now, or an account not to be settled yet, what waits kept for the next try.
+// now, a key's write that failed, or an account not to be settled yet, what
+// waits kept for the next try.
 // The caller holds plc_hold.
 func atproto_key_settle(ctx context.Context, user *User, id string) error {
 	pending, err := keypair_read(user, id, key_pending)
@@ -731,12 +748,15 @@ func atproto_key_settle(ctx context.Context, user *User, id string) error {
 	if pending == nil && unconfirmed == nil {
 		return nil
 	}
+	// Both dropped, the first write that fails answered: what it left waits
+	// for the next try.
+	forget := func() error {
+		return errors.Join(keypair_pending_forget(user, id), keypair_unconfirmed_forget(user, id))
+	}
 	row := account_hosted_get(user, id)
 	did := atproto_did(row)
 	if row == nil || did == "" {
-		keypair_pending_forget(user, id)
-		keypair_unconfirmed_forget(user, id)
-		return nil
+		return forget()
 	}
 	if atproto_restoring(row) {
 		return atproto_moving
@@ -746,26 +766,27 @@ func atproto_key_settle(ctx context.Context, user *User, id string) error {
 		if !plc_absent(status) {
 			return err
 		}
-		keypair_pending_forget(user, id)
-		keypair_unconfirmed_forget(user, id)
-		return nil
+		return forget()
 	}
 	if unconfirmed != nil {
 		if slices.Contains(object_strings(last["rotationKeys"]), unconfirmed.Public) {
 			info("Bluesky identity %s: the unconfirmed recovery key is listed, and is kept", did)
-			keypair_recovery_keep(user, id, unconfirmed.Public)
+			if err := keypair_recovery_keep(user, id, unconfirmed.Public); err != nil {
+				return err
+			}
 		} else {
 			info("Bluesky identity %s: the unconfirmed recovery key is not listed, and is dropped", did)
 		}
-		keypair_unconfirmed_forget(user, id)
+		if err := keypair_unconfirmed_forget(user, id); err != nil {
+			return err
+		}
 	}
 	if pending == nil {
 		return nil
 	}
 	if methods, _ := last["verificationMethods"].(map[string]any); methods["atproto"] != pending.Public {
 		info("Bluesky identity %s: the pending signing key was not taken, and is dropped", did)
-		keypair_pending_forget(user, id)
-		return nil
+		return keypair_pending_forget(user, id)
 	}
 	// Taken down, the repository could not be re-signed with it: the key
 	// waits until the account is restored.
@@ -775,8 +796,7 @@ func atproto_key_settle(ctx context.Context, user *User, id string) error {
 	key := *pending
 	key.Kind = key_signing
 	info("Bluesky identity %s: the pending signing key is named, and is the account's", did)
-	atproto_key_announce(ctx, user, row, &key)
-	return nil
+	return atproto_key_announce(ctx, user, row, &key)
 }
 
 // atproto_key_resend settles a pending signing key or unconfirmed recovery
@@ -852,7 +872,9 @@ func atproto_recovery_added(ctx context.Context, user *User, id string, recovery
 			var unsettled *plc_unsettled
 			if errors.As(err, &unsettled) && unsettled.sent {
 				info("Bluesky identity %s: a new recovery key may be listed, the directory's answer lost: %v", did, err)
-				keypair_unconfirmed_keep(user, id, recovery)
+				if err := keypair_unconfirmed_keep(user, id, recovery); err != nil {
+					return false, err
+				}
 				atproto_key_later(user, row)
 				return false, nil
 			}
@@ -862,8 +884,12 @@ func atproto_recovery_added(ctx context.Context, user *User, id string, recovery
 			return false, err
 		}
 	}
-	keypair_recovery_keep(user, id, recovery)
-	keypair_unconfirmed_forget(user, id)
+	if err := keypair_recovery_keep(user, id, recovery); err != nil {
+		return false, err
+	}
+	if err := keypair_unconfirmed_forget(user, id); err != nil {
+		warn("Bluesky identity %s: the recovery key kept, its unconfirmed copy not dropped: %v", did, err)
+	}
 	return true, nil
 }
 
@@ -2212,31 +2238,32 @@ func atproto_identities_here(domains []any, after string) []string {
 // atproto_graph finds the account's record of a graph collection naming a
 // person: the record key, or empty. A follow is found by the record its
 // following row names, while that record still names the person; one with no
-// such row - written before, or imported - and a block are looked for among
-// every record of the collection.
-func atproto_graph(user *User, account string, collection string, did string) string {
+// such row - written before, imported or written by an app - and a block are
+// found by the person the records index keeps beside each (records.subject),
+// the newest first, without reading the collection. The caller holds the
+// repository's writer. A read that fails is its error, never no record.
+func atproto_graph(user *User, account string, collection string, did string) (string, error) {
 	if collection == "app.bsky.graph.follow" {
 		row, _ := db_user_brief(user, "user").row("select activity from following where account=? and actor=?", account, did)
 		if _, kind, rkey, err := bluesky_uri(row_string(row, "activity")); err == nil && kind == collection {
 			if _, value := repository_record(user, account, collection, rkey); value != nil && value["subject"] == did {
-				return rkey
+				return rkey, nil
 			}
 		}
 	}
-	cursor := ""
-	for {
-		items, next := repository_records(user, account, collection, 500, cursor, false)
-		for _, item := range items {
-			value, _ := item["value"].(map[string]any)
-			if subject, _ := value["subject"].(string); subject == did {
-				return item["rkey"].(string)
-			}
-		}
-		if next == "" {
-			return ""
-		}
-		cursor = next
+	db := repository_database(user)
+	if db == nil {
+		return "", fmt.Errorf("the user's networks.db could not be opened")
 	}
+	defer db.close()
+	if err := repository_graphed(db, account); err != nil {
+		return "", err
+	}
+	row, err := db.row("select rkey from records where account=? and collection=? and subject=? order by rkey desc limit 1", account, collection, did)
+	if err != nil {
+		return "", err
+	}
+	return row_string(row, "rkey"), nil
 }
 
 // atproto_follow follows a person as a hosted Bluesky account: a follow record,
@@ -2254,7 +2281,11 @@ func atproto_follow(ctx context.Context, user *User, row map[string]any, did str
 	if r == nil {
 		return "", fmt.Errorf("account has no repository")
 	}
-	if rkey := atproto_graph(user, id, "app.bsky.graph.follow", did); rkey != "" {
+	rkey, err := atproto_graph(user, id, "app.bsky.graph.follow", did)
+	if err != nil {
+		return "", err
+	}
+	if rkey != "" {
 		// A record an app wrote (xrpc.go) has its row already; one from
 		// before is given it.
 		uri := "at://" + r.did + "/app.bsky.graph.follow/" + rkey
@@ -2262,7 +2293,7 @@ func atproto_follow(ctx context.Context, user *User, row map[string]any, did str
 		follows_index(user, id, did)
 		return uri, nil
 	}
-	rkey := repository_clock.Next().String()
+	rkey = repository_clock.Next().String()
 	record := map[string]any{"$type": "app.bsky.graph.follow", "subject": did, "createdAt": time.Now().UTC().Format(time.RFC3339Nano)}
 	if _, _, err := repository_write(ctx, r, "app.bsky.graph.follow", rkey, record, false); err != nil {
 		return "", err
@@ -2286,7 +2317,11 @@ func atproto_unfollow(ctx context.Context, user *User, row map[string]any, did s
 	if r == nil {
 		return fmt.Errorf("account has no repository")
 	}
-	if rkey := atproto_graph(user, id, "app.bsky.graph.follow", did); rkey != "" {
+	rkey, err := atproto_graph(user, id, "app.bsky.graph.follow", did)
+	if err != nil {
+		return err
+	}
+	if rkey != "" {
 		if _, err := repository_remove(ctx, r, "app.bsky.graph.follow", rkey, false); err != nil {
 			return err
 		}
@@ -2320,8 +2355,10 @@ func atproto_block_account(ctx context.Context, user *User, id string, did strin
 	if r == nil {
 		return nil
 	}
-	rkey := atproto_graph(user, id, "app.bsky.graph.block", did)
-	var err error
+	rkey, err := atproto_graph(user, id, "app.bsky.graph.block", did)
+	if err != nil {
+		return err
+	}
 	switch {
 	case on && rkey == "":
 		record := map[string]any{"$type": "app.bsky.graph.block", "subject": did, "createdAt": time.Now().UTC().Format(time.RFC3339Nano)}
@@ -2441,6 +2478,13 @@ func atproto_takedown(user *User, row map[string]any, down bool) {
 	}
 	domain, _ := account_data(current)["domain"].(string)
 	stream_append(did, domain, "#account", event)
+	// An account restored to active has its feed generator records renamed,
+	// as atproto_generators_repair renamed those active when it ran.
+	if event["active"] == true {
+		if r := repository_get(user, id); r != nil {
+			atproto_generators_renaming(context.Background(), r, atproto_generators_formers(), atproto_generator_did(domain))
+		}
+	}
 }
 
 var api_server_account = sls.FromStringDict(sl.String("mochi.server.account"), sl.StringDict{
@@ -2549,38 +2593,79 @@ func atproto_generators(c *gin.Context) []map[string]any {
 // address. A record naming another service is left as it is, as is one
 // naming the service on a domain registered here but not served (not
 // verified).
-func atproto_generators_repair(ctx context.Context) {
+// The pass answers whether every account active then was renamed whole; an
+// account that becomes active later - activated, as an imported one is, or
+// restored from a takedown - is renamed as it does (atproto_generators_renaming).
+func atproto_generators_repair(ctx context.Context) bool {
 	if !network_enabled("bluesky") {
+		return false
+	}
+	formers := atproto_generators_formers()
+	finished := true
+	for _, a := range atproto_active() {
+		if !atproto_generators_rename(ctx, a.r.user, a.r.account, formers, atproto_generator_did(a.domain)) {
+			finished = false
+		}
+	}
+	return finished && ctx.Err() == nil
+}
+
+// atproto_generators_setting is set once a pass of atproto_generators_repair
+// has renamed every active account's generator records whole, after which the
+// pass is not made again.
+const atproto_generators_setting = "bluesky_generators_renamed"
+
+// atproto_generators_once makes the server-wide pass at a start until one has
+// finished (atproto_generators_setting): the records it renames were made
+// before a release, so no later write needs it.
+func atproto_generators_once(ctx context.Context) {
+	if setting_get(atproto_generators_setting, "") != "" {
 		return
 	}
+	if atproto_generators_repair(ctx) {
+		setting_set(atproto_generators_setting, "1")
+	}
+}
+
+// atproto_generators_formers are the services a generator record may name at
+// a domain of this server's other than its account's: one for each domain
+// served.
+func atproto_generators_formers() map[string]bool {
 	formers := map[string]bool{}
 	for _, d := range domain_list() {
 		if d.Verified == 1 && !strings.HasPrefix(d.Domain, "*.") {
 			formers[atproto_generator_did(d.Domain)] = true
 		}
 	}
-	for _, a := range atproto_active() {
-		atproto_generators_rename(ctx, a.r.user, a.r.account, formers, atproto_generator_did(a.domain))
-	}
+	return formers
 }
 
 // atproto_generators_rename gives an account's generator records naming any
-// of the former services the one named, under the repository's writer.
-func atproto_generators_rename(ctx context.Context, user *User, account string, formers map[string]bool, named string) {
+// of the former services the one named, under the repository's writer, and
+// answers whether it renamed them whole.
+func atproto_generators_rename(ctx context.Context, user *User, account string, formers map[string]bool, named string) bool {
 	release := repository_lock(user, account)
 	defer release()
 	r := repository_get(user, account)
 	if r == nil {
-		return
+		return true
 	}
+	return atproto_generators_renaming(ctx, r, formers, named)
+}
+
+// atproto_generators_renaming is atproto_generators_rename for a caller that
+// holds the repository's writer: an account that has just become active
+// (xrpc_activation, atproto_takedown). An account not active as it stands is
+// left as it is, and is not renamed whole.
+func atproto_generators_renaming(ctx context.Context, r *repository, formers map[string]bool, named string) bool {
 	// As the account stands under the writer: one deactivated or taken down
 	// since it was listed is left as it is.
 	if _, row, held := atproto_identity(r.did); row == nil || held == nil || atproto_status(row) != "" {
-		return
+		return false
 	}
 	cursor := ""
 	for {
-		items, next := repository_records(user, account, "app.bsky.feed.generator", 100, cursor, true)
+		items, next := repository_records(r.user, r.account, "app.bsky.feed.generator", 100, cursor, true)
 		for _, item := range items {
 			value, _ := item["value"].(map[string]any)
 			if did, _ := value["did"].(string); did == named || !formers[did] {
@@ -2591,11 +2676,11 @@ func atproto_generators_rename(ctx context.Context, user *User, account string, 
 			// what people write themselves.
 			if _, _, err := repository_write(ctx, r, "app.bsky.feed.generator", row_string(item, "rkey"), value, true); err != nil {
 				info("Bluesky feed %s of %s not renamed: %v", row_string(item, "rkey"), r.did, err)
-				return
+				return false
 			}
 		}
 		if next == "" {
-			return
+			return true
 		}
 		cursor = next
 	}

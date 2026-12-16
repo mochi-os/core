@@ -115,7 +115,7 @@ type DB struct {
 }
 
 const (
-	schema_version = 66
+	schema_version = 67
 )
 
 // withdrawals_schema is the current shape of directory.db's withdrawals
@@ -645,7 +645,7 @@ var db_user_steps = map[string][]func(*DB) error{
 
 // networks_steps are the per-user networks.db's, named apart for
 // user_upgrade_3, which opens that file.
-var networks_steps = []func(*DB) error{networks_upgrade_1, networks_upgrade_2, networks_upgrade_3, networks_upgrade_4, networks_upgrade_5}
+var networks_steps = []func(*DB) error{networks_upgrade_1, networks_upgrade_2, networks_upgrade_3, networks_upgrade_4, networks_upgrade_5, networks_upgrade_6}
 
 // user_upgrade_1 lays user.db as it was when it gained a version, and makes
 // once the changes it used to make on every open: the column additions, the
@@ -1245,6 +1245,38 @@ func networks_upgrade_5(db *DB) error {
 		return err
 	}
 	return db.exec_e("update repositories set cited=1")
+}
+
+// networks_upgrade_6 keeps with each follow and block record of the user's
+// hosted Bluesky repositories the person it names (records.subject), which the
+// record's writing keeps (repository_index), indexed, so the record naming a
+// person is one query and not a read of every record of the collection
+// (atproto_graph); and marks each repository whose subjects are whole
+// (graphed). It fills them from the records held, each read once, and marks
+// those repositories; one that comes later without them (moved from user.db by
+// user_upgrade_6) is filled as it is first asked of (repository_graphed).
+func networks_upgrade_6(db *DB) error {
+	for _, check := range []struct{ table, column, statement string }{
+		{"records", "subject", "alter table records add column subject text not null default ''"},
+		{"repositories", "graphed", "alter table repositories add column graphed integer not null default 0"},
+	} {
+		found, err := db.exists("select 1 from pragma_table_info(?) where name=?", check.table, check.column)
+		if err != nil {
+			return err
+		}
+		if !found {
+			if err := db.exec_e(check.statement); err != nil {
+				return err
+			}
+		}
+	}
+	if err := db.exec_e("create index if not exists records_subject on records(account, collection, subject)"); err != nil {
+		return err
+	}
+	if err := repository_subjects(db, ""); err != nil {
+		return err
+	}
+	return db.exec_e("update repositories set graphed=1")
 }
 
 // notifications_upgrade_1 lays the per-user notification-delivery dedup (email
@@ -2581,6 +2613,8 @@ func db_upgrade() {
 			db_upgrade_65()
 		case 66:
 			db_upgrade_66()
+		case 67:
+			db_upgrade_67()
 		default:
 			panic(fmt.Sprintf("No upgrade path for schema version %d", next))
 		}
@@ -5708,6 +5742,70 @@ func db_upgrade_66() {
 		schedule.exec("alter table schedule add column claimed int not null default 0")
 	}
 	schedule.exec("create index if not exists schedule_ready on schedule(max(due, claimed))")
+}
+
+// db_upgrade_67 does again what steps 33, 34, 37 and 42 did, for an install
+// where they did not: each read whether its table was there with the lookup's
+// error discarded, so a read that failed at that start was taken for a table
+// missing and the step passed over its work while the schema version moved
+// past it for good. Each lookup here stops the start when it cannot be read,
+// and each change is one that leaves what the earlier step did as it is: a
+// session or step-up still named by its cookie is named by the cookie's
+// SHA-256 (33), users gains suspended and an account suspended by its status
+// is active and suspended (34), a minted password is kept under no app (37),
+// and tokens are indexed by when they expire (42). db_create lays the same
+// for new installs.
+func db_upgrade_67() {
+	lookup := func(db *DB, what string, query string, values ...any) bool {
+		found, err := db.exists(query, values...)
+		if err != nil {
+			panic(fmt.Sprintf("Schema upgrade 67: %s lookup: %v", what, err))
+		}
+		return found
+	}
+
+	sessions := db_open("db/sessions.db")
+	hashed := func(value string) bool {
+		if len(value) != 64 {
+			return false
+		}
+		_, err := hex.DecodeString(value)
+		return err == nil && strings.ToLower(value) == value
+	}
+	digest := func(value string) string {
+		sum := sha256.Sum256([]byte(value))
+		return hex.EncodeToString(sum[:])
+	}
+	for _, table := range []struct{ name, column string }{{"sessions", "code"}, {"reauthentication", "session"}} {
+		if !lookup(sessions, table.name+" table", "select 1 from sqlite_master where type='table' and name=?", table.name) {
+			continue
+		}
+		rows, err := sessions.rows("select distinct " + table.column + " as value from " + table.name)
+		if err != nil {
+			panic(fmt.Sprintf("Schema upgrade 67: %s read: %v", table.name, err))
+		}
+		for _, row := range rows {
+			value := row_string(row, "value")
+			if value == "" || hashed(value) {
+				continue
+			}
+			sessions.exec("update "+table.name+" set "+table.column+"=? where "+table.column+"=?", digest(value), value)
+		}
+	}
+
+	users := db_open("db/users.db")
+	if lookup(users, "users table", "select 1 from sqlite_master where type='table' and name='users'") {
+		if !lookup(users, "users suspended column", "select 1 from pragma_table_info('users') where name='suspended'") {
+			users.exec("alter table users add column suspended integer not null default 0")
+		}
+		if lookup(users, "users status column", "select 1 from pragma_table_info('users') where name='status'") {
+			users.exec("update users set status='active', suspended=1 where status='suspended'")
+		}
+	}
+	if lookup(users, "tokens table", "select 1 from sqlite_master where type='table' and name='tokens'") {
+		users.exec("update tokens set app='' where kind='password' and app!=''")
+		users.exec("create index if not exists tokens_expires on tokens(expires)")
+	}
 }
 
 // db_upgrade_12 adds the handle registry to users.db; db_create carries the

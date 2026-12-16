@@ -2155,7 +2155,7 @@ func api_domain_verify(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	return sl.False, nil
 }
 
-// mochi.domain.lookup(host) -> dict or None: Find domain entry for host. Any host for an administrator; for anyone else a host of a domain they run or hold a delegation on
+// mochi.domain.lookup(host) -> dict or None: Find domain entry for host, shaped as mochi.domain.get answers it: automatic (bool), certificate (bool: a hand-installed certificate) and https (bool: the server could present a certificate today). Any host for an administrator; for anyone else a host of a domain they run or hold a delegation on
 func api_domain_lookup(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "domains/read"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -2187,7 +2187,10 @@ func api_domain_lookup(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 
 	db := db_open("db/domains.db")
 	row, _ := db.row("select * from domains where domain=?", d.Domain)
-	return sl_encode(row), nil
+	if row == nil {
+		return sl.None, nil
+	}
+	return sl_encode(domain_certificate(row)), nil
 }
 
 // mochi.domain.route.get(domain, path) -> dict or None: Get a specific route. Any route for an administrator or on a domain the caller runs; for anyone else their own, or one at a path a delegation of theirs covers

@@ -194,6 +194,45 @@ func TestAccountKeys(t *testing.T) {
 	}
 }
 
+// TestKeyWritesAnswerTheirError: a write of an account's keys that fails is
+// answered as its error, never a panic, which on a goroutine with no guard of
+// its own would end the server.
+func TestKeyWritesAnswerTheirError(t *testing.T) {
+	alice, _ := create_handles_test_env(t)
+	db := db_user(alice, "user")
+	defer db.close()
+	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('b1', 'bluesky', '', 'alice.example.com', '{\"hosted\":true,\"handle\":\"alice\",\"domain\":\"example.com\"}', 1, 1)")
+	if err := keypairs_create(alice, "b1", "bluesky"); err != nil {
+		t.Fatal(err)
+	}
+	key, err := keypair_next(alice, "b1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, _, _ := keypair_recovery()
+	db.exec("alter table keys rename to keys_away")
+	defer db.exec("alter table keys_away rename to keys")
+	for name, write := range map[string]func() error{
+		"keypair_keep":               func() error { return keypair_keep(alice, key) },
+		"keypair_pending_keep":       func() error { return keypair_pending_keep(alice, key) },
+		"keypair_pending_forget":     func() error { return keypair_pending_forget(alice, "b1") },
+		"keypair_recovery_keep":      func() error { return keypair_recovery_keep(alice, "b1", public) },
+		"keypair_unconfirmed_keep":   func() error { return keypair_unconfirmed_keep(alice, "b1", public) },
+		"keypair_unconfirmed_forget": func() error { return keypair_unconfirmed_forget(alice, "b1") },
+	} {
+		func() {
+			defer func() {
+				if fault := recover(); fault != nil {
+					t.Errorf("THE POINT: %s panicked on a write that failed: %v", name, fault)
+				}
+			}()
+			if err := write(); err == nil {
+				t.Errorf("THE POINT: %s answered no error for a write that failed", name)
+			}
+		}()
+	}
+}
+
 // TestKeysExportRestore: private keys leave the staged user.db for the secrets
 // and come back on restore.
 func TestKeysExportRestore(t *testing.T) {

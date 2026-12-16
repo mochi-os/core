@@ -1646,16 +1646,6 @@ func TestMastodonStreaming(t *testing.T) {
 		}
 	}
 	mastodon_request(t, token, "POST", "/api/v1/statuses", map[string]any{"status": "live"})
-	// With the networks switched off, an app's write tells no stream.
-	networks_development = false
-	mastodon_heard(alice, apps["feeds1"], "fp1", map[string]any{"type": "post/create", "feed": "feed1", "post": "p1"})
-	networks_development = true
-	quiet, stop := context.WithTimeout(ctx, 500*time.Millisecond)
-	_, early, err := ws.Read(quiet)
-	stop()
-	if err == nil {
-		t.Fatalf("THE POINT: a write with the networks off reached the stream: %s", early)
-	}
 	ws, _, err = websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/api/v1/streaming?access_token="+url.QueryEscape(token), nil)
 	if err != nil {
 		t.Fatal(err)

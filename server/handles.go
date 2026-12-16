@@ -989,9 +989,6 @@ func api_handle_give(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	if err != nil {
 		return sl_error(fn, "%v", err)
 	}
-	if !networks_development {
-		return sl_error(fn, "networks are not available on this server")
-	}
 	user := handle_recipient(recipient)
 	h, reason, err := handle_give(administrator, user, domain, name)
 	if err != nil {
@@ -1089,9 +1086,6 @@ func api_handle_reserve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	user := principal_caller(t)
 	if user == nil {
 		return sl_error(fn, "no user")
-	}
-	if !networks_development {
-		return sl_error(fn, "networks are not available on this server")
 	}
 	name, domain, kind, err := handle_arguments(fn, args, kwargs)
 	if err != nil {

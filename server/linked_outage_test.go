@@ -162,9 +162,6 @@ func mastodon_stream_link(user *User, id string, server *httptest.Server, refres
 // someone suspended, and activating them again starts the sessions, where
 // before only a restart did.
 func TestLinkedSessionsFollowSuspension(t *testing.T) {
-	saved := networks_development
-	t.Cleanup(func() { networks_development = saved })
-	networks_development = true
 	alice := create_linked_test_env(t)
 	server, _ := mastodon_stream_stub(t, 500)
 	mastodon_stream_link(alice, "d1", server, now())
@@ -198,9 +195,6 @@ func TestLinkedSessionsFollowSuspension(t *testing.T) {
 // no second beside it; and a cancel that finds the account no longer closing
 // starts none.
 func TestLinkedSessionsAfterClosureCancelled(t *testing.T) {
-	saved := networks_development
-	t.Cleanup(func() { networks_development = saved })
-	networks_development = true
 	alice := create_linked_test_env(t)
 	// The test's users table predates the purge timestamp a closing sets.
 	db_open("db/users.db").exec("alter table users add column purge integer not null default 0")
@@ -313,9 +307,6 @@ func TestLinkedSessionsAfterClosureCancelled(t *testing.T) {
 // account's server they are offline, though the ending cancels the session's
 // own requests, the telling of the closing's among them.
 func TestLinkedMatrixOfflineAsSessionEnds(t *testing.T) {
-	saved := networks_development
-	t.Cleanup(func() { networks_development = saved })
-	networks_development = true
 	alice := create_linked_test_env(t)
 	// The test's users table predates the purge timestamp a closing sets.
 	db_open("db/users.db").exec("alter table users add column purge integer not null default 0")
@@ -403,9 +394,9 @@ func TestLinkedMatrixOfflineAsSessionEnds(t *testing.T) {
 // at connect; and the manager starts the sessions and returns, with no hourly
 // walk over every user to find the accounts due.
 func TestMastodonLimitsKeptBySession(t *testing.T) {
-	saved_age, saved_switch := mastodon_limits_age, networks_development
-	t.Cleanup(func() { mastodon_limits_age, networks_development = saved_age, saved_switch })
-	mastodon_limits_age, networks_development = 2*time.Second, true
+	saved_age := mastodon_limits_age
+	t.Cleanup(func() { mastodon_limits_age = saved_age })
+	mastodon_limits_age = 2 * time.Second
 	alice := create_linked_test_env(t)
 	old, old_reads := mastodon_stream_stub(t, 777)
 	recent, recent_reads := mastodon_stream_stub(t, 888)

@@ -790,12 +790,8 @@ func api_account_providers(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 	}
 
 	for _, p := range list {
-		// A sign-in provider needs its client configured; a network provider
-		// is offered only while the development switch is on.
+		// A sign-in provider needs its client configured.
 		if p.Flow == "oauth" && !oauth_enabled(p.Type) {
-			continue
-		}
-		if provider_network(p.Type) && !networks_development {
 			continue
 		}
 		pm := map[string]any{

@@ -1050,11 +1050,6 @@ func TestSigninDocuments(t *testing.T) {
 	if rec.Code != 204 || rec.Header().Get("Access-Control-Allow-Methods") == "" {
 		t.Errorf("preflight: %d", rec.Code)
 	}
-	networks_development = false
-	if w, _ := signin_call("GET", "/.well-known/oauth-authorization-server", "", nil); w.Code != 404 {
-		t.Errorf("with the switch off: %d", w.Code)
-	}
-	networks_development = true
 	db_open("db/domains.db").exec("update domains set verified=0 where domain='example.com'")
 	if w, _ := signin_call("POST", "/oauth/token", "grant_type=client_credentials", nil); w.Code != 404 {
 		t.Errorf("THE POINT: on a domain not verified: %d", w.Code)

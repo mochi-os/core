@@ -68,13 +68,8 @@ func webmention_engine() *engine {
 	return &engine{name: "webmention", prefixes: []string{"/webmention/"}, handler: webmention_route}
 }
 
-// webmention_route answers /webmention/<entity>. Like every engine of the
-// federation work it answers nothing while the development switch is off.
+// webmention_route answers /webmention/<entity>.
 func webmention_route(c *gin.Context) bool {
-	if !networks_development {
-		respond_error(c, http.StatusNotFound, "not_found", "errors.not_found", nil)
-		return true
-	}
 	entity := strings.TrimPrefix(c.Request.URL.Path, "/webmention/")
 	if entity == "" || strings.Contains(entity, "/") {
 		c.AbortWithStatus(http.StatusNotFound)
@@ -191,9 +186,6 @@ var webmention_working sync.Mutex
 // tried again later. A mention that fails for a reason that may pass waits
 // twice as long each time, up to webmention_attempts; any other is done with.
 func webmention_work() {
-	if !networks_development {
-		return
-	}
 	webmention_working.Lock()
 	defer webmention_working.Unlock()
 	db := networks_database()
@@ -776,7 +768,7 @@ func api_webmention_endpoint(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs
 		return sl_error(fn, "the app declares no webmention/receive function")
 	}
 	base := server_public_url(thread_served_host(t))
-	if !networks_development || base == "" {
+	if base == "" {
 		return sl.String(""), nil
 	}
 	e := entity_by_any(id)
@@ -803,9 +795,6 @@ func api_webmention_send(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 	}
 	if !websub_web(source) || !webmention_here(source) {
 		return sl_error(fn, "the source is not a page on this server")
-	}
-	if !networks_development {
-		return sl.MakeInt(0), nil
 	}
 	seen := map[string]bool{webmention_bare(source): true}
 	count := 0

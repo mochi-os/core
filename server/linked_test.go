@@ -315,18 +315,6 @@ func TestLinkedProviders(t *testing.T) {
 	}
 	thread.Local("action").(*Action).web.Request = httptest.NewRequest("POST", "https://example.com/settings/-/networks/link", nil)
 
-	networks_development = false
-	off := providers()
-	networks_development = true
-	for _, kind := range []string{"mastodon", "lemmy", "bluesky", "matrix", "xmpp", "fediverse"} {
-		if _, found := off[kind]; found {
-			t.Errorf("%s offered with the development switch off", kind)
-		}
-	}
-	if _, found := off["email"]; !found {
-		t.Error("email missing with the development switch off")
-	}
-
 	hosted := map[string]any{"type": "bluesky", "data": `{"hosted":true}`}
 	linked := map[string]any{"type": "bluesky", "data": `{"did":"did:plc:x"}`}
 	if got := account_capabilities(hosted); len(got) != 1 || got[0] != "network" {
@@ -829,18 +817,6 @@ func TestLinkedGuards(t *testing.T) {
 		t.Errorf("invalid server: %v", err)
 	}
 
-	networks_development = false
-	defer func() { networks_development = true }()
-	if _, err := api_account_timeline(thread, fn, sl.Tuple{sl.String("m1")}, nil); err == nil || !strings.Contains(err.Error(), "not available") {
-		t.Errorf("timeline with the switch off: %v", err)
-	}
-	if _, err := api_account_link(thread, fn, sl.Tuple{sl.String("lemmy")}, linked_kwargs("server", "x", "username", "a", "password", "b")); !refused(err, "errors.linking_unavailable", "") {
-		t.Errorf("link with the switch off: %v", err)
-	}
-	linked_start(linked_get(alice, "m1"))
-	if _, running := linked_sessions[linked_session_key(alice.UID, "m1")]; running {
-		t.Error("a session started with the switch off")
-	}
 }
 
 // TestLinkedRequestLimiter: a linked account's requests are counted against

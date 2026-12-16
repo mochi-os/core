@@ -357,15 +357,6 @@ func TestWebsubSubscriber(t *testing.T) {
 		defer hub.lock.Unlock()
 		return len(hub.forms) >= 5
 	})
-	fresh := strings.TrimPrefix(hub.form(4).Get("hub.callback"), "https://example.com")
-	networks_development = false
-	if w := websub_request("GET", fresh+"?hub.mode=subscribe&hub.topic="+url.QueryEscape(topic)+"&hub.challenge=c9", nil, nil, ""); w.Code != http.StatusNotFound {
-		t.Errorf("THE POINT: the callback answered with the networks off: %d", w.Code)
-	}
-	if subscribe("s4") != sl.False {
-		t.Error("THE POINT: a source subscribed with the networks off")
-	}
-	networks_development = true
 }
 
 // TestWebsubCallbackDomain: a user's subscriptions have their callbacks on the

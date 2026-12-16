@@ -205,11 +205,6 @@ func TestWebmentionReceive(t *testing.T) {
 	if code := websub_request("GET", "/webmention/wmfeed1", nil, nil, "").Code; code != http.StatusMethodNotAllowed {
 		t.Errorf("a GET of the endpoint = %d", code)
 	}
-	networks_development = false
-	if code := webmention_mention(source, target); code != http.StatusNotFound {
-		t.Errorf("THE POINT: a mention with the networks off = %d", code)
-	}
-	networks_development = true
 }
 
 // TestWebmentionSend: a page here names the pages it links to; each target's

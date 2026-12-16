@@ -6,11 +6,9 @@
 
 // The networks Mochi can host accounts on - the fediverse (ActivityPub, which
 // Mastodon and Lemmy speak), Bluesky, XMPP and Matrix - each behind a system
-// setting the owner may switch off, and all of them behind the development
-// switch in mochi.conf that keeps the code dormant until every part is ready.
-// A protocol's engine, the Networks page and the apps all ask here whether a
-// network is on; with the switch off, or a setting off, nothing of that network
-// is offered or answered and Mochi behaves as it did before any of it existed.
+// setting the owner may switch off. A protocol's engine, the Networks page and
+// the apps all ask here whether a network is on; with its setting off, nothing
+// of that network is offered or answered.
 
 package main
 
@@ -39,11 +37,6 @@ import (
 // Matrix, XMPP). Each is also the name of its system setting.
 var network_names = []string{"fediverse", "bluesky", "matrix", "xmpp"}
 
-// networks_development is the [development] networks switch in mochi.conf. Off
-// by default: every engine, page and provider for the networks stays dormant
-// until the whole of the federation work is ready, when the switch is removed.
-var networks_development bool
-
 // network_known reports whether a name is one of the networks.
 func network_known(name string) bool {
 	for _, n := range network_names {
@@ -54,10 +47,10 @@ func network_known(name string) bool {
 	return false
 }
 
-// network_enabled reports whether a network is on: the development switch is
-// on and the owner has not switched the network's setting off.
+// network_enabled reports whether a network is on: the owner has not switched
+// its setting off.
 func network_enabled(name string) bool {
-	return networks_development && network_known(name) && setting_effective(name) == "true"
+	return network_known(name) && setting_effective(name) == "true"
 }
 
 // networks_enabled lists the networks that are on, in their standard order.
@@ -255,13 +248,6 @@ func hosted_identifier(user *User, row map[string]any) string {
 	return row_string(row, "identifier")
 }
 
-// networks_setting reports whether a system setting belongs to the networks:
-// the handle limit, the server description and the four protocol switches,
-// which exist for the owner only once the development switch is on.
-func networks_setting(name string) bool {
-	return name == "handles" || name == "description" || name == "labelers" || network_known(name)
-}
-
 // network_state is an enabled network's state for the owner: unavailable with
 // the reason "domain" while the server has no domain, since a hosted account
 // needs a public address; otherwise working. Each engine adds its own checks
@@ -279,15 +265,15 @@ func network_state(name string) (string, string) {
 }
 
 // mochi.server.networks() -> dict: Each network's state for the owner's Status
-// page: "working", "unavailable" with a reason, or "disabled" (the setting or
-// the development switch off); for Bluesky how many certificates the server
+// page: "working", "unavailable" with a reason, or "disabled" (the setting
+// off); for Bluesky how many certificates the server
 // has had issued this week against the authority's allowance and how much of
 // the relay's hourly and daily budget of events, which is each host's, the
 // busiest host has used in each, and each host's standing with the relay
 // (relays, and relay where there is one host); for Matrix each domain's signing key; for
 // XMPP each domain's room service, as {host, state, reason}, unavailable
-// ("dns") where its name does not lead to this server; and whether the
-// development switch is on.
+// ("dns") where its name does not lead to this server; and "development",
+// always true, for the settings app and Android client of the release before.
 func api_server_networks(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "server/read"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -335,7 +321,9 @@ func api_server_networks(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 		networks[n] = state
 	}
 	return sl_encode(map[string]any{
-		"development": networks_development,
+		// Always true: the settings app and the Android client of the release
+		// before hide their network sections without it.
+		"development": true,
 		"networks":    networks,
 	}), nil
 }
@@ -364,8 +352,8 @@ func certificates_recent() int {
 }
 
 // mochi.account.networks() -> list: The networks a user may host accounts on,
-// in their standard order: those the owner has on, when the development switch
-// is on. Empty when networks are not offered on this server.
+// in their standard order: those the owner has on. Empty when the owner has
+// switched every network off.
 func api_account_networks(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if principal_caller(t) == nil {
 		return sl_error(fn, "no user")

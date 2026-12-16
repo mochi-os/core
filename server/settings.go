@@ -544,11 +544,6 @@ func api_setting_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 
 	var settings []map[string]any
 	for _, def := range system_settings {
-		// The networks' settings exist only once the development switch is on;
-		// until then the owner's page shows nothing of them.
-		if !networks_development && networks_setting(def.Name) {
-			continue
-		}
 		value := setting_get(def.Name, def.Default)
 		// Credentials are write-only: report only whether a value is set, never
 		// the value itself, so it can't be read back through the admin UI.

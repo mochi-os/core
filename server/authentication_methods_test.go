@@ -26,9 +26,6 @@ func TestOauthAvailableNeedsAVerifiableIdentity(t *testing.T) {
 	settings := db_open("db/settings.db")
 	settings.exec("create table settings (name text primary key, value text not null)")
 	users.exec("insert into users (uid, username, methods) values ('u1', 'a@example.com', 'email')")
-	saved := networks_development
-	t.Cleanup(func() { networks_development = saved })
-	networks_development = false
 
 	load := func() *User {
 		var u User
@@ -57,16 +54,12 @@ func TestOauthAvailableNeedsAVerifiableIdentity(t *testing.T) {
 		t.Errorf("require oauth on a verifiable identity = %q, want ok", code)
 	}
 
-	// A network identity alone counts only while networks are offered.
+	// A network identity alone counts, as its provider is always offered.
 	users.exec("update users set methods='email' where uid='u1'")
 	users.exec("delete from oauth")
 	users.exec("insert into oauth (user, provider, subject, created) values ('u1', 'mastodon', 's2', 1)")
-	if user_method_available(load(), "oauth") {
-		t.Error("a Mastodon identity counted while networks are off")
-	}
-	networks_development = true
 	if !user_method_available(load(), "oauth") {
-		t.Error("a Mastodon identity did not count while networks are on")
+		t.Error("a Mastodon identity did not count")
 	}
 }
 

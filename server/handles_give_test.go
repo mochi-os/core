@@ -113,7 +113,7 @@ func TestHandleGive(t *testing.T) {
 }
 
 // Only an administrator gives a handle, through an app holding accounts/write
-// and server/read, on a server with networks.
+// and server/read.
 func TestHandleGiveRefusesCaller(t *testing.T) {
 	alice, root, app := create_give_test_env(t)
 
@@ -134,12 +134,7 @@ func TestHandleGiveRefusesCaller(t *testing.T) {
 	if _, err := handle_give_call(t, root, other, "second", "example.com", "frank@example.com"); err == nil {
 		t.Error("a handle was given through an app without server/read")
 	}
-
-	networks_development = false
-	if _, err := handle_give_call(t, root, app, "third", "example.com", "frank@example.com"); err == nil {
-		t.Error("a handle was given on a server without networks")
-	}
-	for _, name := range []string{"first", "second", "third"} {
+	for _, name := range []string{"first", "second"} {
 		if handle_get("example.com", name) != nil {
 			t.Errorf("the refused gift %s was made", name)
 		}

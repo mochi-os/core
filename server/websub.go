@@ -129,13 +129,8 @@ func websub_engine() *engine {
 }
 
 // websub_route answers /websub, the hub, and /websub/<id>, a subscription's
-// callback. Like every engine of the federation work it answers nothing while
-// the development switch is off.
+// callback.
 func websub_route(c *gin.Context) bool {
-	if !networks_development {
-		respond_error(c, http.StatusNotFound, "not_found", "errors.not_found", nil)
-		return true
-	}
 	rest := strings.TrimPrefix(c.Request.URL.Path, "/websub")
 	switch {
 	case rest == "" || rest == "/":
@@ -672,9 +667,6 @@ var websub_working sync.Mutex
 // what is queued meanwhile; the round answers once nothing is being sent and
 // nothing may be sent now.
 func websub_work() {
-	if !networks_development {
-		return
-	}
 	websub_working.Lock()
 	defer websub_working.Unlock()
 	lock := websub_signal.L
@@ -913,9 +905,6 @@ func websub_run(ctx context.Context) {
 // ago is given up, as is an edition no delivery has waited for since an hour;
 // a failing one a publish queued again keeps the day of its first.
 func websub_tend() {
-	if !networks_development {
-		return
-	}
 	db := networks_database()
 	t := now()
 	db.exec("delete from subscribers where expires<?", t)
@@ -970,7 +959,7 @@ func api_websub_subscribe(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 	if source == "" || !websub_web(topic) || !websub_web(hub) {
 		return sl_error(fn, "invalid source, topic or hub")
 	}
-	if !networks_development || websub_base(user) == "" {
+	if websub_base(user) == "" {
 		return sl.False, nil
 	}
 	db := networks_database()
@@ -1049,8 +1038,7 @@ func api_websub_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 // mochi.websub.hub(topic, key) -> string: Name a web feed the app serves as a
 // topic this server's hub publishes, under a key of the app's own, and answer
 // the hub's address for the feed to name, on the topic's own domain, or on
-// the public URL the owner set where it names that domain; "" while the
-// development switch is off. The topic must be an address on a domain this
+// the public URL the owner set where it names that domain. The topic must be an address on a domain this
 // server serves, or on the host of the public URL the owner set. The hub asks
 // the app's websub/topic function whether the topic is still published before
 // it takes a subscription, and its websub/content function for the document
@@ -1068,9 +1056,6 @@ func api_websub_hub(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 	}
 	if !websub_web(topic) || key == "" {
 		return sl_error(fn, "invalid topic or key")
-	}
-	if !networks_development {
-		return sl.String(""), nil
 	}
 	u, _ := url.Parse(topic)
 	host := strings.ToLower(u.Hostname())
@@ -1098,9 +1083,6 @@ func api_websub_publish(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	user, a := websub_calling(t)
 	if user == nil || a == nil {
 		return sl_error(fn, "no user")
-	}
-	if !networks_development {
-		return sl.MakeInt(0), nil
 	}
 	rows, _ := networks_database().rows("select topic from topics where user=? and app=? and key=?", user.UID, a.id, key)
 	for _, row := range rows {

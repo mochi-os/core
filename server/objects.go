@@ -91,8 +91,8 @@ func networks_tables(db *DB) {
 // permission, the user whose account it is, the account row with its data
 // decoded, and for a hosted account its actor id. A hosted account acts only
 // while its network is on, and only a fediverse or Bluesky one can publish
-// through the functions that take it; a linked account acts while the
-// development switch is on, since it only makes requests as the user.
+// through the functions that take it; a linked account always acts, since it
+// only makes requests as the user.
 func account_acting(t *sl.Thread, fn *sl.Builtin, id string) (*User, map[string]any, string, error) {
 	return account_acting_on(t, fn, id, "fediverse", "bluesky")
 }
@@ -125,9 +125,6 @@ func account_held(user *User, id string, networks ...string) (*User, map[string]
 		return nil, nil, "", fmt.Errorf("no such account")
 	}
 	if !account_hosted_flag(row) {
-		if !networks_development {
-			return nil, nil, "", fmt.Errorf("linked accounts are not available on this server")
-		}
 		return user, row, "", nil
 	}
 	network, _ := row["type"].(string)

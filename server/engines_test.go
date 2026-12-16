@@ -119,8 +119,6 @@ func TestEngineSetting(t *testing.T) {
 	create_domains_test_env(t)
 	engines_test_reset(t)
 	gin.SetMode(gin.TestMode)
-	saved := networks_development
-	t.Cleanup(func() { networks_development = saved })
 
 	called := 0
 	engine_register(&engine{
@@ -143,13 +141,8 @@ func TestEngineSetting(t *testing.T) {
 		return w.Code
 	}
 
-	networks_development = false
-	if code := probe(); code != http.StatusNotFound || called != 0 {
-		t.Errorf("with the development switch off: status %d, handler calls %d", code, called)
-	}
-	networks_development = true
 	if code := probe(); code != http.StatusOK || called != 1 {
-		t.Errorf("with the switch on and the setting at its default: status %d, handler calls %d", code, called)
+		t.Errorf("with the setting at its default: status %d, handler calls %d", code, called)
 	}
 	setting_set("bluesky", "false")
 	if code := probe(); code != http.StatusNotFound || called != 1 {
@@ -378,23 +371,18 @@ func TestAppForFunctionFollowsTheBinding(t *testing.T) {
 	}
 }
 
-// TestNetworksDormant: with the development switch off, every path the
-// networks' engines answer is not found, as before any of them existed, its
-// preflight too; and with the switch on, a network the owner has switched off
-// answers nothing on its paths while the others still do.
-func TestNetworksDormant(t *testing.T) {
+// TestNetworksSwitchedOff: a network the owner has switched off answers
+// nothing on its paths while the others still do.
+func TestNetworksSwitchedOff(t *testing.T) {
 	create_domains_test_env(t)
 	engines_test_reset(t)
 	gin.SetMode(gin.TestMode)
-	saved := networks_development
-	t.Cleanup(func() { networks_development = saved })
 	engines_start()
 	paths := map[string][]string{
 		"fediverse": {"/.well-known/nodeinfo", "/.well-known/webfinger?resource=acct:alice@example.com", "/nodeinfo/2.1", "/@alice", "/api/v1/instance", "/api/v3/site"},
 		"bluesky":   {"/xrpc/com.atproto.server.describeServer", "/.well-known/atproto-did"},
 		"matrix":    {"/_matrix/federation/v1/version", "/.well-known/matrix/server", "/_matrix/client/versions", "/.well-known/matrix/client"},
 		"xmpp":      {"/xmpp/websocket"},
-		"":          {"/oauth/authorize", "/.well-known/oauth-authorization-server", "/api/v1/apps", "/oauth/client-metadata.json", "/websub", "/webmention/x", "/.well-known/host-meta"},
 	}
 	probe := func(method string, path string) int {
 		w := httptest.NewRecorder()
@@ -406,17 +394,6 @@ func TestNetworksDormant(t *testing.T) {
 		}
 		return w.Code
 	}
-	networks_development = false
-	for _, list := range paths {
-		for _, path := range list {
-			for _, method := range []string{"GET", "OPTIONS"} {
-				if code := probe(method, path); code != 0 && code != http.StatusNotFound {
-					t.Errorf("THE POINT: with the development switch off, %s %s = %d", method, path, code)
-				}
-			}
-		}
-	}
-	networks_development = true
 	for _, network := range network_names {
 		setting_set(network, "false")
 		for _, path := range paths[network] {

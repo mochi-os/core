@@ -531,9 +531,6 @@ func TestMedia(t *testing.T) {
 // charged for the file kept and nothing else.
 func TestAccountDownload(t *testing.T) {
 	alice := create_linked_test_env(t)
-	saved := networks_development
-	networks_development = true
-	t.Cleanup(func() { networks_development = saved })
 	db_user(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('l1', 'bluesky', 'Alice', 'alice.example', '{\"server\":\"127.0.0.1\",\"did\":\"did:plc:alice\"}', 1, 1)")
 	app := create_external_app("app1")
 	permission_grant(alice, app.id, "account:l1")
@@ -635,9 +632,6 @@ func TestAccountDownload(t *testing.T) {
 // measure, or it stores whatever the far end sends for as long as it is let.
 func TestAccountDownloadHeldToTheQuotaUnmeasured(t *testing.T) {
 	alice := create_linked_test_env(t)
-	saved := networks_development
-	networks_development = true
-	t.Cleanup(func() { networks_development = saved })
 	db_user(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('l1', 'bluesky', 'Alice', 'alice.example', '{\"server\":\"127.0.0.1\",\"did\":\"did:plc:alice\"}', 1, 1)")
 	app := create_external_app("app1")
 	permission_grant(alice, app.id, "account:l1")

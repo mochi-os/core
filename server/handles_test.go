@@ -32,11 +32,6 @@ func create_handles_test_env(t *testing.T) (*User, *User) {
 	users.exec("insert into entities (id, fingerprint, user, class, name) values ('e-root', 'fp-root12', 'u-root', 'person', 'Root')")
 
 	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('example.com', 1, 1, 1)")
-	saved_development := networks_development
-	networks_development = true
-	t.Cleanup(func() {
-		networks_development = saved_development
-	})
 	alice, root := user_by_uid("u-alice"), user_by_uid("u-root")
 	if alice == nil || root == nil {
 		t.Fatal("test users did not load")
@@ -500,7 +495,7 @@ func TestHandleHostCertified(t *testing.T) {
 			t.Errorf("%s certified under %s", host, d.Domain)
 		}
 	}
-	networks_development = false
+	setting_set("bluesky", "false")
 	if d := domain_certified("alice.example.com"); d != nil {
 		t.Errorf("with Bluesky off, the handle's host certified under %s", d.Domain)
 	}

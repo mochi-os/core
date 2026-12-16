@@ -297,12 +297,6 @@ func TestNetworkLoginMastodon(t *testing.T) {
 		t.Errorf("%d registrations on the server, want 1", registrations)
 	}
 
-	// Without the development switch the provider is unknown to the sign-in.
-	networks_development = false
-	if w := network_login_begin_request("mastodon", `{"server":"`+host+`"}`); w.Code != http.StatusNotFound {
-		t.Errorf("begin with the switch off: %d", w.Code)
-	}
-	networks_development = true
 	// A link is not begun here.
 	if w := network_login_begin_request("mastodon", `{"server":"`+host+`","link":true}`); w.Code != http.StatusNotFound {
 		t.Errorf("begin as a link: %d", w.Code)

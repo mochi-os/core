@@ -1346,9 +1346,6 @@ func (federation_log) Write(line []byte) (int, error) {
 func federation_manager() {
 	logrus.SetOutput(federation_log{})
 	logrus.SetLevel(logrus.WarnLevel)
-	if !networks_development {
-		return
-	}
 	rows, _ := networks_database().rows("select distinct destination from outbox")
 	for _, row := range rows {
 		federation_worker_start(row_string(row, "destination"))

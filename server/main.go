@@ -311,7 +311,6 @@ func main_serve() int {
 	dev_apps_dir = ini_string("development", "apps", "")
 	dev_reload = ini_bool("development", "reload", false)
 	development_values = ini_bool("development", "values", dev_apps_dir != "")
-	networks_development = ini_bool("development", "networks", false)
 	// A development server whose Matrix client interface takes registrations,
 	// for a test suite that registers its people (clients.go).
 	clients_registration = ini_bool("development", "registration", false)

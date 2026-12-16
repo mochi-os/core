@@ -388,14 +388,14 @@ func bluesky_kid(public *ecdsa.PublicKey) string {
 // bluesky_client_engine serves the client document and the keys the remote
 // server fetches: at /oauth/client-metadata.json and /oauth/jwks.json, on each
 // domain the server serves over HTTPS, naming that domain
-// (bluesky_client_base), while the development switch is on.
+// (bluesky_client_base).
 func bluesky_client_engine() *engine {
 	return &engine{
 		name:     "bluesky-client",
 		prefixes: []string{"/oauth/client-metadata.json", "/oauth/jwks.json"},
 		handler: func(c *gin.Context) bool {
 			base := bluesky_client_base(c)
-			if !networks_development || base == "" {
+			if base == "" {
 				respond_error(c, http.StatusNotFound, "not_found", "errors.not_found", nil)
 				return true
 			}

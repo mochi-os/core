@@ -1950,9 +1950,6 @@ func TestRestoreSuspendedUser(t *testing.T) {
 // Their activation then applies the blocks, telling the blocked person's
 // server, and starts the sessions.
 func TestRestoreSuspendedWhileSettling(t *testing.T) {
-	saved := networks_development
-	t.Cleanup(func() { networks_development = saved })
-	networks_development = true
 	alice := create_linked_test_env(t)
 	if _, err := handle_reserve(alice, "example.com", "alice", "handle"); err != nil {
 		t.Fatal(err)

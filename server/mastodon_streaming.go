@@ -1703,7 +1703,7 @@ func mastodon_streaming(c *gin.Context, parts []string) {
 // failure in one is logged and the server goes on.
 func mastodon_heard(user *User, a *App, key string, content any) {
 	message, _ := content.(map[string]any)
-	if !networks_development || message == nil || user == nil || a == nil {
+	if message == nil || user == nil || a == nil {
 		return
 	}
 	kind := mastodon_string(message, "type")

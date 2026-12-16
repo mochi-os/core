@@ -86,14 +86,15 @@ func TestServerNetworksStates(t *testing.T) {
 	}
 	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('example.com', 1, 1, 1)")
 
-	networks_development = false
-	states = networks_states(t, thread)
-	for _, n := range network_names {
-		if states[n]["state"] != "disabled" {
-			t.Errorf("%s with the switch off = %v, want disabled", n, states[n])
-		}
+	// The settings app and the Android client of the release before hide their
+	// network sections without "development", so it is always sent.
+	value, err := api_server_networks(thread, fn, nil, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	networks_development = true
+	if answer, _ := sl_decode(value).(map[string]any); answer["development"] != true {
+		t.Errorf("THE POINT: development = %v, want true", answer["development"])
+	}
 }
 
 // TestCertificateCacheRecordsNewNames: the certificate cache counts a
@@ -132,10 +133,9 @@ func TestCertificateCacheRecordsNewNames(t *testing.T) {
 	}
 }
 
-// TestNetworksSettingsHiddenUntilSwitch: the handle limit, the protocol
-// switches and the server description are listed for the owner only while the
-// development switch is on.
-func TestNetworksSettingsHiddenUntilSwitch(t *testing.T) {
+// TestNetworksSettingsListed: the handle limit, the protocol switches and the
+// server description are listed for the owner.
+func TestNetworksSettingsListed(t *testing.T) {
 	_, root := create_handles_test_env(t)
 	thread := create_test_thread(root, create_external_app("app1"))
 	fn := sl.NewBuiltin("mochi.setting.list", api_setting_list)
@@ -150,22 +150,12 @@ func TestNetworksSettingsHiddenUntilSwitch(t *testing.T) {
 		}
 		return names
 	}
-	for _, name := range []string{"handles", "description", "fediverse", "bluesky", "matrix", "xmpp"} {
-		if !listed()[name] {
-			t.Errorf("%s not listed with the switch on", name)
-		}
-	}
-	networks_development = false
 	names := listed()
-	for _, name := range []string{"handles", "description", "fediverse", "bluesky", "matrix", "xmpp"} {
-		if names[name] {
-			t.Errorf("%s listed with the switch off", name)
+	for _, name := range []string{"handles", "description", "fediverse", "bluesky", "matrix", "xmpp", "operator_name"} {
+		if !names[name] {
+			t.Errorf("THE POINT: %s not listed", name)
 		}
 	}
-	if !names["operator_name"] {
-		t.Error("the other settings should still be listed")
-	}
-	networks_development = true
 }
 
 // TestServerURLInACallForADomain: a function core calls for something on a

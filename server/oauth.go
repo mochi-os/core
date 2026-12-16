@@ -204,11 +204,10 @@ func oauth_providers() map[string]*oauth_provider {
 // oauth_enabled reports whether a provider is configured and allowed. A
 // provider is considered enabled iff auth_oauth is not "disabled" (the
 // server-wide kill switch) and both a client ID and client secret are set. A
-// network provider needs no client of its own and is offered while the
-// development switch is on.
+// network provider needs no client of its own and is always offered.
 func oauth_enabled(name string) bool {
 	if p := oauth_providers()[name]; p != nil && p.network != "" {
-		return networks_development
+		return true
 	}
 	if !auth_method_allowed("oauth") {
 		return false

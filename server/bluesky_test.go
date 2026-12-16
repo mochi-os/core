@@ -882,12 +882,6 @@ func TestBlueskyClientDocument(t *testing.T) {
 			t.Errorf("THE POINT: at %s: %d, want none", host, status)
 		}
 	}
-	host = "https://example.com"
-	networks_development = false
-	if status, _ := fetch("/oauth/jwks.json"); status != 404 {
-		t.Errorf("with the switch off: %d", status)
-	}
-	networks_development = true
 }
 
 // TestBlueskyClientPublicURL: the public URL the owner set names the client

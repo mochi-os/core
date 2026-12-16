@@ -445,9 +445,6 @@ func api_account_link(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	if provider == nil || !linked_kind(kind) {
 		return sl_error(fn, "unknown provider type %q", kind)
 	}
-	if !networks_development {
-		return sl_error(fn, "%v", refuse(http.StatusForbidden, "errors.linking_unavailable", nil))
-	}
 	fields := map[string]string{}
 	var target, scheme, challenge string
 	for _, kv := range kwargs {
@@ -2262,12 +2259,9 @@ func linked_session_key(uid string, id string) string {
 }
 
 // linked_manager starts a session for every linked account that holds one at
-// startup. With the development switch off nothing runs. A Mastodon account's
+// startup. A Mastodon account's
 // session keeps its server's limits fresh itself (mastodon_limits_kept).
 func linked_manager() {
-	if !networks_development {
-		return
-	}
 	linked_resume()
 }
 
@@ -2323,7 +2317,7 @@ func linked_user_each(user *User, fn func(user *User, l *linked)) {
 // an activation, a sign-in with the account (linked_store), or a request
 // either overtook.
 func linked_start(l *linked) {
-	if !networks_development || !linked_held(l.kind) {
+	if !linked_held(l.kind) {
 		return
 	}
 	key := linked_session_key(l.user.UID, l.id)

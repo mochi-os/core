@@ -129,9 +129,8 @@ var api_oauth = sls.FromStringDict(sl.String("mochi.oauth"), sl.StringDict{
 // signin_engine answers the sign-in server's paths: the server's documents,
 // registration, the pushed request, the authorisation, the token and the
 // revocation endpoints. Open to browsers from anywhere, since the clients are
-// often web pages; nothing here takes the session cookie. Served while the
-// development switch is on, on each verified domain of the server's
-// (signin_issuer).
+// often web pages; nothing here takes the session cookie. Served on each
+// verified domain of the server's (signin_issuer).
 func signin_engine() *engine {
 	return &engine{
 		name:     "signin",
@@ -142,9 +141,8 @@ func signin_engine() *engine {
 
 // signin_route dispatches one request.
 func signin_route(c *gin.Context) bool {
-	// Dormant, nothing is answered, a preflight neither, as before the
-	// engine existed.
-	if !networks_development || signin_issuer(c) == "" {
+	// Off a verified domain nothing is answered, a preflight neither.
+	if signin_issuer(c) == "" {
 		respond_error(c, http.StatusNotFound, "not_found", "errors.not_found", nil)
 		return true
 	}

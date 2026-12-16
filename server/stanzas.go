@@ -106,13 +106,9 @@ var xmpp_certificate = domains_get_certificate
 // against; nil for the system's. A variable so tests can trust their own.
 var xmpp_roots *x509.CertPool
 
-// xmpp_start opens the listeners where the development switch is on, and
-// starts the managers of the server links and of the rooms Mochi's own
+// xmpp_start opens the listeners, and starts the managers of the server links and of the rooms Mochi's own
 // sessions are in.
 func xmpp_start() {
-	if !networks_development {
-		return
-	}
 	// The room service's host under a wildcard domain is one this server
 	// answers for, so its certificate may be asked for on demand.
 	certificate_answer(func(host string) bool { return xmpp_room_base(host) != "" })

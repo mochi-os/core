@@ -1196,12 +1196,22 @@ func matrix_wrap(inner string, level int, href string, before string, after stri
 		if (lead == "" && matrix_word(before)) || (trail == "" && matrix_word(after)) {
 			return inner
 		}
-		// A _ closes only after something other than a _, so italics ending
-		// in an escaped one take *.
-		if strings.HasSuffix(core, "_") {
-			return lead + "*" + core + "*" + trail
+		// A _ closes only after something other than a _, so escaped ones
+		// the italics end in go just outside them. A * would read with a
+		// bold beside it as one run.
+		outside := ""
+		for strings.HasSuffix(core, "\\_") {
+			core = strings.TrimSuffix(core, "\\_")
+			outside = "\\_" + outside
 		}
-		return lead + "_" + core + "_" + trail
+		if stripped := strings.TrimRightFunc(core, unicode.IsSpace); stripped != core {
+			outside = core[len(stripped):] + outside
+			core = stripped
+		}
+		if core == "" {
+			return inner
+		}
+		return lead + "_" + core + "_" + outside + trail
 	}
 	return lead + "~~" + core + "~~" + trail
 }
@@ -1261,7 +1271,19 @@ func matrix_href(href string) string {
 	default:
 		return ""
 	}
-	return strings.NewReplacer(" ", "%20", "(", "%28", ")", "%29", "<", "%3C", ">", "%3E").Replace(href)
+	// The reader's address ends at any white space or an unbalanced
+	// parenthesis, so those are written percent-encoded.
+	var b strings.Builder
+	for _, r := range href {
+		if unicode.IsSpace(r) || strings.ContainsRune("()<>", r) {
+			for _, c := range []byte(string(r)) {
+				fmt.Fprintf(&b, "%%%02X", c)
+			}
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 func matrix_attribute(n *html.Node, name string) string {

@@ -875,11 +875,16 @@ type matrix_fake struct {
 	answered string
 	// rotate spends each refresh token once, as a real server does: a
 	// refresh answers the next token pair and the last refresh token is
-	// refused after. refusing refuses every refresh; pause holds each one.
-	rotate   bool
-	refresh  string
-	refusing bool
-	pause    time.Duration
+	// refused after. refusing refuses every refresh; pause holds each one;
+	// failing, where set, is the status every refresh fails with. relinked,
+	// where set, is the token of the account linked again, good beside token.
+	rotate        bool
+	refresh       string
+	refusing      bool
+	pause         time.Duration
+	failing       int
+	relinked      string
+	whoami_status int
 }
 
 func create_matrix_fake(t *testing.T) *matrix_fake {
@@ -892,6 +897,9 @@ func create_matrix_fake(t *testing.T) *matrix_fake {
 		if token == "" {
 			answer(w, 401, map[string]any{"errcode": "M_MISSING_TOKEN", "error": "Missing access token"})
 			return false
+		}
+		if f.relinked != "" && token == f.relinked {
+			return true
 		}
 		if f.expired && token == "mt1" {
 			answer(w, 401, map[string]any{"errcode": "M_UNKNOWN_TOKEN", "error": "expired", "soft_logout": true})
@@ -948,9 +956,13 @@ func create_matrix_fake(t *testing.T) *matrix_fake {
 	mux.HandleFunc("POST /_matrix/client/v3/refresh", func(w http.ResponseWriter, r *http.Request) {
 		spent := json_body(r)["refresh_token"]
 		f.lock.Lock()
-		rotate, refusing, pause := f.rotate, f.refusing, f.pause
+		rotate, refusing, pause, failing := f.rotate, f.refusing, f.pause, f.failing
 		f.lock.Unlock()
 		time.Sleep(pause)
+		if failing != 0 {
+			answer(w, failing, map[string]any{"errcode": "M_UNKNOWN", "error": "try again"})
+			return
+		}
 		if rotate || refusing {
 			f.lock.Lock()
 			defer f.lock.Unlock()
@@ -976,6 +988,13 @@ func create_matrix_fake(t *testing.T) *matrix_fake {
 	})
 	mux.HandleFunc("GET /_matrix/client/v3/account/whoami", func(w http.ResponseWriter, r *http.Request) {
 		if !authorized(w, r) {
+			return
+		}
+		f.lock.Lock()
+		status := f.whoami_status
+		f.lock.Unlock()
+		if status != 0 {
+			answer(w, status, map[string]any{"errcode": "M_UNKNOWN", "error": "try again"})
 			return
 		}
 		answer(w, 200, map[string]any{"user_id": "@alice:" + fake_host(f.server), "device_id": "DEV1"})

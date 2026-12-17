@@ -244,10 +244,10 @@ func matrix_renewal_hold(l *linked) func() {
 // another request on this one, renewed since the token was refused: the row's
 // access token is not the refused one, so l goes on with it and spends
 // nothing. What is taken is not marked changed, the row holding it already.
-func matrix_renewed(l *linked, refused string) bool {
-	row, _ := db_user_brief(l.user, "user").row("select data from accounts where id=?", l.id)
+func matrix_renewed(l *linked, refused string) (bool, error) {
+	row, err := db_user_brief(l.user, "user").row("select data from accounts where id=?", l.id)
 	if row == nil {
-		return false
+		return false, err
 	}
 	stored := account_data(row)
 	l.lock.Lock()
@@ -257,28 +257,114 @@ func matrix_renewed(l *linked, refused string) bool {
 	}
 	token, _ := stored["token"].(string)
 	if token == "" || token == refused {
-		return false
+		return false, nil
 	}
 	l.data["token"] = token
-	if expires, found := stored["expires"]; found {
-		l.data["expires"] = expires
+	for _, key := range []string{"refresh", "expires", "error"} {
+		if value, found := stored[key]; found {
+			l.data[key] = value
+		} else {
+			delete(l.data, key)
+		}
 	}
-	return true
+	return true, nil
+}
+
+// matrix_settle sets keys of a linked Matrix account's data, and removes those
+// given nil, only where its row still holds the credentials they come from:
+// the refresh token given, and the access token given or none. It answers
+// whether it did. The account linked again meanwhile holds others, and what
+// became of the old ones is nothing to it. The check and the write are one
+// statement, so linking again (linked_store) need not wait for a renewal's
+// hold, nor for the server the renewal waits on.
+func matrix_settle(l *linked, token string, refresh string, changes map[string]any) (bool, error) {
+	row, err := db_user_brief(l.user, "user").row("update accounts set data=json_patch(data, ?) where id=? and coalesce(json_extract(data, '$.refresh'), '')=? and coalesce(json_extract(data, '$.token'), '') in ('', ?) returning id", json_encode(changes), l.id, refresh, token)
+	if err != nil {
+		warn("Linked matrix account %s: saving its data failed: %v", l.id, err)
+	}
+	return row != nil, err
+}
+
+// A matrix_renewal keeps a renewal whose write failed, with the credentials
+// the row must still hold when the write is tried again.
+type matrix_renewal struct {
+	token   string
+	refresh string
+	changes map[string]any
+}
+
+// matrix_save_pending tries a renewal's guarded write again. l.lock is held.
+// A row with other credentials has moved on and the old write is dropped.
+func (l *linked) matrix_save_pending() error {
+	pending := l.matrix_pending
+	if pending == nil {
+		return nil
+	}
+	_, err := matrix_settle(l, pending.token, pending.refresh, pending.changes)
+	if err == nil {
+		l.matrix_pending = nil
+	}
+	return err
+}
+
+// matrix_checks_token reports whether a usual Matrix session or verification
+// request requires authentication. A public request can succeed on its own.
+func matrix_checks_token(path string) bool {
+	return strings.HasSuffix(path, "/_matrix/client/v3/sync") || strings.HasSuffix(path, "/_matrix/client/v3/account/whoami")
+}
+
+// matrix_confirmed clears the warning after the server accepted the token
+// sent in a request. A relinked account has its own warning and keeps it.
+func (l *linked) matrix_confirmed(token string) {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	if pending := l.matrix_pending; pending != nil && pending.changes["token"] == token {
+		pending.changes["error"] = nil
+		if l.matrix_save_pending() == nil {
+			delete(l.data, "error")
+		}
+		return
+	}
+	_, err := db_user_brief(l.user, "user").row("update accounts set data=json_remove(data, '$.error') where id=? and json_extract(data, '$.token')=? and json_type(data, '$.error') is not null returning id", l.id, token)
+	if err != nil {
+		warn("Linked matrix account %s: clearing its sign-in error failed: %v", l.id, err)
+	} else if l.data["token"] == token {
+		delete(l.data, "error")
+	}
 }
 
 // matrix_renew renews the access token with the refresh token, one copy of
-// the account at a time, taking up instead a renewal another copy made.
-func matrix_renew(ctx context.Context, l *linked) error {
-	// The token refused is read before the hold, which a renewal on this same
-	// copy may hold meanwhile and leave the copy a new token.
-	refused := l.get("token")
-	defer matrix_renewal_hold(l)()
-	if matrix_renewed(l, refused) {
-		return nil
+// the account at a time, taking up instead a renewal another copy made, or
+// the tokens of the account linked again. It answers linked_signed_out, with
+// the error kept on the account, only where the server refuses the refresh
+// token: any other failure may pass, and is answered as it is.
+func matrix_renew(ctx context.Context, l *linked, refused string) error {
+	release := matrix_renewal_hold(l)
+	defer release()
+	l.lock.Lock()
+	err := l.matrix_save_pending()
+	l.lock.Unlock()
+	if err != nil {
+		return err
+	}
+	if renewed, err := matrix_renewed(l, refused); err != nil || renewed {
+		return err
 	}
 	refresh := l.get("refresh")
-	if refresh == "" {
+	signed_out := func() error {
+		kept, err := matrix_settle(l, refused, refresh, map[string]any{"error": linked_signed_out.Error()})
+		if err != nil {
+			return err
+		}
+		if !kept {
+			if renewed, err := matrix_renewed(l, refused); err != nil || renewed {
+				return err
+			}
+		}
 		return linked_signed_out
+	}
+	if refresh == "" {
+		return signed_out()
 	}
 	var session struct {
 		Token   string `json:"access_token"`
@@ -288,24 +374,41 @@ func matrix_renew(ctx context.Context, l *linked) error {
 	// The refresh goes without the access token, which stays as it is, in
 	// memory and in the row, until a new one comes: a refresh refused or
 	// failed never leaves the account without the credential it had.
-	status, _, err := l.json(context.WithValue(ctx, linked_unsigned{}, true), "POST", matrix_api(l, "client/v3/refresh", nil), map[string]any{"refresh_token": refresh}, &session)
+	status, body, err := l.json(context.WithValue(ctx, linked_unsigned{}, true), "POST", matrix_api(l, "client/v3/refresh", nil), map[string]any{"refresh_token": refresh}, &session)
 	if err != nil {
 		return err
 	}
 	if status == 401 || status == 403 {
-		return linked_signed_out
+		return signed_out()
 	}
-	if status != 200 || session.Token == "" {
-		return fmt.Errorf("the token refresh failed with status %d", status)
+	if status != 200 {
+		return linked_failure(status, body)
 	}
-	l.set("token", session.Token)
+	if session.Token == "" {
+		return fmt.Errorf("the token refresh answered no token")
+	}
+	changes := map[string]any{"token": session.Token}
 	if session.Refresh != "" {
-		l.set("refresh", session.Refresh)
+		changes["refresh"] = session.Refresh
 	}
 	if session.Expires > 0 {
-		l.set("expires", now()+session.Expires/1000)
+		changes["expires"] = now() + session.Expires/1000
 	}
-	l.save()
+	kept, err := matrix_settle(l, refused, refresh, changes)
+	if err == nil && !kept {
+		if renewed, err := matrix_renewed(l, refused); err != nil || renewed {
+			return err
+		}
+		return fmt.Errorf("the account changed during token renewal")
+	}
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	for key, value := range changes {
+		l.data[key] = value
+	}
+	if err != nil {
+		l.matrix_pending = &matrix_renewal{token: refused, refresh: refresh, changes: changes}
+	}
 	return nil
 }
 

@@ -116,14 +116,15 @@ type linked_unsigned struct{}
 // app's call may each hold one for the same account, so what changes is
 // written key by key (save).
 type linked struct {
-	user       *User
-	id         string
-	kind       string
-	label      string
-	identifier string
-	data       map[string]any
-	lock       sync.Mutex
-	changed    map[string]bool
+	user           *User
+	id             string
+	kind           string
+	label          string
+	identifier     string
+	data           map[string]any
+	lock           sync.Mutex
+	changed        map[string]bool
+	matrix_pending *matrix_renewal
 }
 
 // A linked_profile is what a server says about the account linked on it.
@@ -257,6 +258,10 @@ func (l *linked) set(key string, value any) {
 // is answered: the keys stay changed, for the next save to write.
 func (l *linked) save() error {
 	l.lock.Lock()
+	if err := l.matrix_save_pending(); err != nil {
+		l.lock.Unlock()
+		return err
+	}
 	changed := l.changed
 	changes := map[string]any{}
 	for key := range changed {
@@ -1027,11 +1032,18 @@ func network_login_join(user *User, id string) {
 // headers, and a body; the account's credential is added by its protocol, and
 // every request goes through the host policy for the user with the limiter
 // keyed by the host and the account, since that is how the server limits the
-// account. A credential the server says has expired is renewed once and the
-// request sent again; a nonce a server demands is taken up the same way. It
-// answers the status, the body up to linked_body_maximum and the headers.
+// account. A credential the server says has expired is renewed and the
+// request sent again, once, or twice for a Matrix account, whose first renewal
+// may take up a token that has itself run out since; a nonce a server demands
+// is taken up the same way. A Matrix renewal that failed for a reason that may
+// pass is answered as the request's error, since the refusal alone reads as
+// the account signed out. It answers the status, the body up to
+// linked_body_maximum and the headers.
 func (l *linked) request(ctx context.Context, method string, address string, headers map[string]string, body []byte) (int, []byte, http.Header, error) {
-	renewed, nonced := false, false
+	renewals, nonced := 1, false
+	if l.kind == "matrix" {
+		renewals = 2
+	}
 	for {
 		request, err := http.NewRequestWithContext(ctx, method, address, bytes.NewReader(body))
 		if err != nil {
@@ -1043,7 +1055,8 @@ func (l *linked) request(ctx context.Context, method string, address string, hea
 		if request.Header.Get("Accept") == "" {
 			request.Header.Set("Accept", "application/json")
 		}
-		if err := l.authorize(request, body); err != nil {
+		token, err := l.authorize(request, body)
+		if err != nil {
 			return 0, nil, nil, err
 		}
 		key := strings.ToLower(request.URL.Hostname()) + "|" + l.id
@@ -1075,10 +1088,22 @@ func (l *linked) request(ctx context.Context, method string, address string, hea
 		// with a token has one to renew, or one for a Matrix account whose
 		// token was lost while its refresh token was kept. A refresh is never
 		// renewed itself.
-		if !renewed && ctx.Value(linked_unsigned{}) == nil && (l.get("token") != "" || (l.kind == "matrix" && l.get("refresh") != "")) && l.expired(response.StatusCode, data) {
-			renewed = true
-			if err := l.renew(ctx); err == nil {
+		signed := l.get("token") != ""
+		if l.kind == "matrix" {
+			signed = token != "" || (l.home(request.URL) && l.get("refresh") != "")
+			if token != "" && response.StatusCode >= 200 && response.StatusCode < 300 {
+				if renewals < 2 || (l.get("error") != "" && matrix_checks_token(request.URL.Path)) {
+					l.matrix_confirmed(token)
+				}
+			}
+		}
+		if renewals > 0 && ctx.Value(linked_unsigned{}) == nil && signed && l.expired(response.StatusCode, data, token) {
+			renewals--
+			if err := l.renew(ctx, token); err == nil {
 				continue
+			} else if l.kind == "matrix" {
+				// matrix_renew has kept the error of a sign-in refused.
+				return response.StatusCode, data, response.Header, err
 			} else if errors.Is(err, linked_signed_out) {
 				l.set("error", err.Error())
 				l.save()
@@ -1161,24 +1186,25 @@ func (l *linked) multipart(ctx context.Context, address string, field string, na
 
 // authorize adds the account's credential to a request to the account's own
 // server. A request anywhere else, such as for a file whose address a message
-// gave, goes without it.
-func (l *linked) authorize(request *http.Request, body []byte) error {
+// gave, goes without it. It answers the bearer token it sent, if any.
+func (l *linked) authorize(request *http.Request, body []byte) (string, error) {
 	switch l.kind {
 	case "mastodon", "lemmy", "matrix":
 		// No token yet, as at the sign-in: the request goes plain.
 		token := l.get("token")
 		if token == "" || !l.home(request.URL) || request.Context().Value(linked_unsigned{}) != nil {
-			return nil
+			return "", nil
 		}
 		request.Header.Set("Authorization", "Bearer "+token)
 		if l.kind == "lemmy" {
 			// The image store reads the sign-in from the cookie.
 			request.AddCookie(&http.Cookie{Name: "jwt", Value: token})
 		}
+		return token, nil
 	case "bluesky":
-		return bluesky_authorize(l, request, body)
+		return "", bluesky_authorize(l, request, body)
 	}
-	return nil
+	return "", nil
 }
 
 // home reports whether an address is on the account's own server: the server
@@ -1197,13 +1223,13 @@ func (l *linked) home(address *url.URL) bool {
 
 // expired reports whether an answer says the credential has run out, so that
 // renew should be tried.
-func (l *linked) expired(status int, body []byte) bool {
+func (l *linked) expired(status int, body []byte, token string) bool {
 	switch l.kind {
 	case "matrix":
 		// A request sent with no token, the account having lost it, is
 		// answered missing rather than unknown.
 		code := matrix_error_code(body)
-		return status == http.StatusUnauthorized && (code == "M_UNKNOWN_TOKEN" || (code == "M_MISSING_TOKEN" && l.get("token") == ""))
+		return status == http.StatusUnauthorized && (code == "M_UNKNOWN_TOKEN" || (code == "M_MISSING_TOKEN" && token == ""))
 	case "bluesky":
 		return bluesky_expired(status, body)
 	}
@@ -1214,10 +1240,10 @@ func (l *linked) expired(status int, body []byte) bool {
 // refresh token, a Bluesky refresh, or the app password again. It answers
 // linked_signed_out when nothing works, which marks the account for the user
 // to link again.
-func (l *linked) renew(ctx context.Context) error {
+func (l *linked) renew(ctx context.Context, token string) error {
 	switch l.kind {
 	case "matrix":
-		return matrix_renew(ctx, l)
+		return matrix_renew(ctx, l, token)
 	case "bluesky":
 		return bluesky_renew(ctx, l)
 	}
@@ -2223,6 +2249,19 @@ func linked_refresh(user *User, id string) {
 	linked_start(l)
 }
 
+// linked_refused keeps on the account that its server no longer accepts its
+// sign-in, and answers whether it is so: not where a Matrix account's row holds
+// other tokens by now, renewed by another copy or linked again, nor where the
+// error could not be kept: its session is then to try again.
+func linked_refused(l *linked, err error) bool {
+	if l.kind != "matrix" {
+		l.store("error", err.Error())
+		return true
+	}
+	kept, failed := matrix_settle(l, l.get("token"), l.get("refresh"), map[string]any{"error": err.Error()})
+	return failed == nil && kept
+}
+
 // linked_retry is how long a session waits before its first retry. A variable
 // so tests can lower it.
 var linked_retry = time.Minute
@@ -2267,8 +2306,7 @@ func linked_run(ctx context.Context, l *linked, s *linked_session) {
 		if err != nil {
 			debug("Linked %s account %s: %v", fresh.kind, fresh.id, err)
 		}
-		if errors.Is(err, linked_signed_out) {
-			fresh.store("error", err.Error())
+		if errors.Is(err, linked_signed_out) && linked_refused(fresh, err) {
 			linked_stop(l.user.UID, l.id)
 			return
 		}

@@ -966,9 +966,14 @@ func lemmy_post_of(s *lemmy_session, post map[string]any) map[string]any {
 	key := mastodon_string(post, "id")
 	community, _ := post["community"].(map[string]any)
 	creator, _ := post["creator"].(map[string]any)
+	// Its id elsewhere, else its page, else, with no page on the account's
+	// domain, the permanent id minted there for it (mastodon_permanent).
 	ap := mastodon_string(post, "remote")
 	if ap == "" {
 		ap = mastodon_string(post, "link")
+	}
+	if ap == "" {
+		ap = mastodon_permanent(s.domain, "post", key)
 	}
 	return map[string]any{
 		"id":                 lemmy_number(s, "post", key),
@@ -1122,7 +1127,7 @@ func lemmy_comment_of(s *lemmy_session, comment map[string]any) map[string]any {
 	path = append(path, strconv.FormatInt(number, 10))
 	ap := mastodon_string(comment, "remote")
 	if ap == "" {
-		ap = mastodon_string(post, "link") + "#" + key
+		ap = mastodon_comment_uri(s.domain, comment, post)
 	}
 	community, _ := post["community"].(map[string]any)
 	return map[string]any{
@@ -1726,9 +1731,12 @@ func lemmy_message_view(s *lemmy_session, message map[string]any) map[string]any
 		creator = lemmy_person_of(s, map[string]any{"id": mastodon_string(message, "member"), "url": mastodon_string(message, "member"), "display": mastodon_string(message, "name"), "name": mastodon_slug(mastodon_string(message, "name"))})
 		recipient = self
 	}
+	// A message with no copy elsewhere names its conversation where the chat
+	// service's app answers on the account's domain, and where it does not,
+	// the id minted there for it (mastodon_message_uri).
 	ap := mastodon_string(message, "remote")
 	if ap == "" {
-		ap = "https://" + s.domain + "/chat/" + mastodon_string(message, "chat")
+		ap = mastodon_message_uri(s.user, s.domain, message)
 	}
 	return map[string]any{
 		"private_message": map[string]any{

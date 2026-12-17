@@ -271,7 +271,7 @@ func stage_stalled_stream(t *testing.T, uid, app, peer, key string, last, minimu
 	if db == nil {
 		t.Fatal("db_open")
 	}
-	db.exec("insert into received (sender, entity, key, last) values (?, ?, ?, ?)", peer, key, key, last)
+	db.exec("insert into received (sender, entity, key, last, seen) values (?, ?, ?, ?, ?)", peer, key, key, last, now())
 	for i := int64(0); i < count; i++ {
 		db.exec(`insert into pending
 			(peer, key, sequence, source, target, service, event, content, received)

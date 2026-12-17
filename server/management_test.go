@@ -472,3 +472,59 @@ func TestXMPPArrivalPaced(t *testing.T) {
 		t.Error("THE POINT: the client ended")
 	}
 }
+
+// TestXMPPReappearPanicLeavesClient: a client put back where its user's quiet
+// took it from, where that panics under its hold - as a failed database's
+// must() raises making the room it joins again - can still send: its ping to
+// the server is answered.
+func TestXMPPReappearPanicLeavesClient(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	alice := env.raw(t, "alice@example.com", env.mint(t, env.alice, "x1", "Phone"), "phone")
+	room := "quiet@rooms.example.com"
+	alice.send(`<presence xmlns="jabber:client" to="` + room + `/Alice"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+	alice.expect(t, "the room made", `from="`+room+`/Alice"`, `code="110"`)
+	clients := xmpp_resources_of("alice@example.com")
+	if len(clients) != 1 {
+		t.Fatalf("CONTROL: alice has %d clients, want 1", len(clients))
+	}
+	r := clients[0]
+	// The client leaves the room as its user goes quiet, and the room, kept
+	// by nothing, goes.
+	xmpp_quiet(env.alice.UID)
+	alice.expect(t, "CONTROL: the room left", `from="`+room+`/Alice"`, `type="unavailable"`)
+	wait(t, "CONTROL: the room gone", func() bool { return conference_of(room) == nil })
+
+	// The room is made again as the client is put back, and its write fails.
+	// The table is laid again, and a hold left taken let go, as the test
+	// ends.
+	networks_database().exec("drop table conferences")
+	wedged := false
+	t.Cleanup(func() {
+		xmpp_tables(networks_database())
+		if wedged {
+			r.taking.Unlock()
+		}
+	})
+	panicked := false
+	guard("reappear", func() { panicked = true }, func() { xmpp_reappear(env.alice.UID) })
+	if !panicked {
+		t.Fatal("CONTROL: putting the client back did not panic")
+	}
+	if !r.taking.TryLock() {
+		wedged = true
+		t.Fatal("THE POINT: the client's hold taken for good after a panic under it")
+	}
+	r.taking.Unlock()
+	alice.send(`<iq xmlns="jabber:client" type="get" id="p1" to="example.com"><ping xmlns="urn:xmpp:ping"/></iq>`)
+	alice.expect(t, "THE POINT: the client's ping answered", `id="p1"`, `type="result"`)
+
+	// The room whose making failed is not left standing unsaved and
+	// ownerless: once its table is back, a join makes it afresh.
+	if c := conference_of(room); c != nil {
+		t.Fatalf("THE POINT: the room whose save failed stands among the rooms (persistent %v, %d affiliations)", c.config.persistent, len(c.affiliations))
+	}
+	xmpp_tables(networks_database())
+	alice.send(`<presence xmlns="jabber:client" to="` + room + `/Alice"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+	alice.expect(t, "THE POINT: a join makes the room afresh", `from="`+room+`/Alice"`, `code="110"`)
+}

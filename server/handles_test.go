@@ -372,6 +372,76 @@ func TestHandleRelease(t *testing.T) {
 	}
 }
 
+// TestHandlePurgeFreesTheNamesUnderIt: deleting a user freed only the names
+// they held, so one an administrator had added under a handle of theirs for
+// someone else stayed, under no handle, with its holder's account on it, kept
+// under whoever took the handle next. The names under the deleted user's
+// handles go with them now, as a release takes them, and the accounts others
+// had on those; the deleted user's own accounts are left to the deletion,
+// which ends them first or, for a restore that did not finish, has none here
+// to end.
+func TestHandlePurgeFreesTheNamesUnderIt(t *testing.T) {
+	alice, _ := create_activitypub_test_env(t)
+	root := user_by_uid("u-root")
+	if _, err := handle_reserve(alice, "example.com", "alice_news", "handle"); err != nil {
+		t.Fatal(err)
+	}
+	h, err := handle_reserve(root, "example.com", "alice_root", "handle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := account_hosted_add(root, "fediverse", h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := handle_reserve(root, "example.com", "rooty", "handle"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := handles_purge(alice.UID); err != nil {
+		t.Fatalf("the purge failed: %v", err)
+	}
+	for _, name := range []string{"alice", "alice_news", "alice_root"} {
+		if held := handle_get("example.com", name); held != nil {
+			t.Errorf("THE POINT: %s is still held once the user it is or sits under was deleted: %+v", name, *held)
+		}
+	}
+	if handle_get("example.com", "rooty") == nil {
+		t.Error("another user's handle went with the deleted user's")
+	}
+	if account := account_hosted(root, "fediverse", "example.com", "alice_root"); account != nil {
+		t.Errorf("THE POINT: an account on a name under the deleted user's handle was kept: %v", account)
+	}
+	if a := actor_get(id); a == nil || a.Deleted == 0 {
+		t.Errorf("THE POINT: the account's actor on a name under the deleted user's handle is still live: %v", a)
+	}
+	if account_hosted_get(alice, "f1") == nil {
+		t.Error("the purge ended the deleted user's own account, the deletion's to end")
+	}
+}
+
+// TestHandlePurgeLeavesAHandleTakenSince: a handle of a deleted user's that
+// was released and reserved by someone else after the purge listed it is
+// the new holder's, and the purge leaves it and the names under it.
+func TestHandlePurgeLeavesAHandleTakenSince(t *testing.T) {
+	test_data_directory(t)
+	db_create()
+	users := db_open("db/users.db")
+	users.exec("insert into users (uid, username, methods) values ('u-gone', 'gone@example.com', 'email')")
+	users.exec("insert into users (uid, username, methods) values ('u-new', 'new@example.com', 'email')")
+	listed := handle{Domain: "example.com", Name: "alice", User: "u-gone", Kind: "handle", Created: 1}
+	users.exec("insert into handles (domain, name, user, parent, kind, created) values ('example.com', 'alice', 'u-new', '', 'handle', 2)")
+	users.exec("insert into handles (domain, name, user, parent, kind, created) values ('example.com', 'alice_x', 'u-new', 'alice', 'handle', 2)")
+	if err := handle_purge(listed); err != nil {
+		t.Fatalf("the purge failed: %v", err)
+	}
+	for _, name := range []string{"alice", "alice_x"} {
+		if held := handle_get("example.com", name); held == nil || held.User != "u-new" {
+			t.Errorf("THE POINT: purging u-gone's alice as listed took u-new's %s: %v", name, held)
+		}
+	}
+}
+
 // TestHandleHostAnswers: a certificate under a wildcard domain is answered for
 // a handle's host only once its holder has a Bluesky account on it.
 func TestHandleHostAnswers(t *testing.T) {

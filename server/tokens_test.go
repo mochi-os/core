@@ -615,7 +615,7 @@ func TestTokensSuspensionHeld(t *testing.T) {
 		return hash
 	}
 	near := sign("near", now()-refresh+day)
-	rested := token_idle(near, created)
+	rested, _ := token_idle(near, created)
 
 	user_suspend(alice.UID)
 	for _, row := range token_list_kind(alice, token_signin) {
@@ -628,7 +628,7 @@ func TestTokensSuspensionHeld(t *testing.T) {
 	// most between them.
 	time.Sleep(3100 * time.Millisecond)
 	user_activate(alice.UID)
-	if idle := token_idle(near, created); idle < rested || idle > rested+2 {
+	if idle, _ := token_idle(near, created); idle < rested || idle > rested+2 {
 		t.Errorf("THE POINT: a sign-in rested %d seconds before the suspension has rested %d after it", rested, idle)
 	}
 	tokens_sweep()
@@ -654,7 +654,7 @@ func TestTokensSuspensionHeld(t *testing.T) {
 	old := sign("old", now()-refresh-day)
 	users.exec("update users set suspended=1 where uid=?", alice.UID)
 	user_activate(alice.UID)
-	if idle := token_idle(old, created); idle <= refresh {
+	if idle, _ := token_idle(old, created); idle <= refresh {
 		t.Errorf("THE POINT: a sign-in rested past its life through an earlier core's suspension rested %d seconds once it was lifted", idle)
 	}
 	tokens_sweep()
@@ -682,6 +682,56 @@ func TestXrpcDeleteSession(t *testing.T) {
 		}
 		if found, _ := sessions.exists("select 1 from accesses where hash=?", token_hash(access)); found {
 			t.Errorf("THE POINT: deleted by its %s token, the session's record of use is kept", by)
+		}
+	}
+}
+
+// TestTokensUseUnread: the sweep, and a suspension's holding of each
+// sign-in's rest, keep a sign-in whose last use cannot be read rather than
+// judge its rest from when it was made, which may be long before it was last
+// used: one whose suspension has been lifted, say, its rest held through it.
+func TestTokensUseUnread(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	users, sessions := db_open("db/users.db"), db_open("db/sessions.db")
+	day := int64(86400)
+	// A sign-in made long ago, its access token expired long ago, and used a
+	// day ago.
+	sign := func(name string) string {
+		hash := token_hash(name)
+		users.exec("insert into tokens (hash, user, app, name, scopes, created, expires, kind, account, network, refresh) values (?, ?, '', ?, '[]', ?, ?, ?, 'b1', 'bluesky', ?)", hash, alice.UID, name, now()-200*day, now()-150*day, token_signin, token_hash("refresh-"+name))
+		sessions.exec("insert into accesses (hash, user, used) values (?, ?, ?)", hash, alice.UID, now()-day)
+		return hash
+	}
+	kept := func(hash string) bool {
+		found, _ := users.exists("select 1 from tokens where hash=?", hash)
+		return found
+	}
+	// A panic, as a write that fails raises, is the step's own end.
+	run := func(step func()) {
+		defer func() { recover() }()
+		step()
+	}
+	var signed []string
+	for _, step := range []struct {
+		what string
+		run  func()
+	}{
+		{"the sweep", tokens_sweep},
+		{"a suspension's holding of its rest", func() { tokens_lapsed(alice.UID) }},
+	} {
+		hash := sign(step.what)
+		signed = append(signed, hash)
+		sessions.exec("alter table accesses rename to accesses_held")
+		run(step.run)
+		sessions.exec("alter table accesses_held rename to accesses")
+		if !kept(hash) {
+			t.Errorf("THE POINT: %s ended a sign-in whose last use could not be read", step.what)
+		}
+	}
+	tokens_sweep()
+	for _, hash := range signed {
+		if !kept(hash) {
+			t.Error("CONTROL: the sweep ended a sign-in used a day ago")
 		}
 	}
 }

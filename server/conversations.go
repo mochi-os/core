@@ -17,8 +17,10 @@
 //	          a conversation, and a hosted XMPP account's encrypted message
 //	          carries its content as it came (payload), which the app keeps
 //	          for the account's archive; a Matrix message decrypted from a
-//	          device the user distrusted, or one whose keys are not those it
-//	          was sent with, carries warning: distrusted or mismatched; an
+//	          device the user distrusted, one whose keys are not those it
+//	          was sent with, one from no device known as its sender's, or
+//	          one decrypted with a key another device forwarded, carries
+//	          warning: distrusted, mismatched, unknown or forwarded; an
 //	          XMPP message that could not be read says why (unreadable):
 //	          before or excluded where it was not encrypted for the
 //	          account's device, distrusted or changed where the user's word
@@ -91,10 +93,18 @@ import (
 // afresh, as a long-running session holds the user as it was when it began. A
 // suspended user's is: suspending them ends their sessions, so what comes is
 // what was heard before, queued, or waiting for its key (user_quiet_status).
-// A variable so tests can watch it.
-var linked_inbound = func(user *User, account string, network string, events []map[string]any) {
-	if user == nil || len(events) == 0 || user_quiet_status(user.UID) {
-		return
+// Answers whether the apps took the events: false for a quiet user and for a
+// call the app failed, so a caller that holds the events, as the encrypted
+// ones waiting for their keys are held (received) and the changes to a
+// device's verifications (announce), keeps them to tell again;
+// true where nothing was left to tell or no app keeps conversations. A
+// variable so tests can watch it.
+var linked_inbound = func(user *User, account string, network string, events []map[string]any) bool {
+	if user == nil || len(events) == 0 {
+		return true
+	}
+	if user_quiet_status(user.UID) {
+		return false
 	}
 	list := make([]any, 0, len(events))
 	for _, event := range events {
@@ -103,16 +113,18 @@ var linked_inbound = func(user *User, account string, network string, events []m
 		}
 	}
 	if len(list) == 0 {
-		return
+		return true
 	}
 	// Only the app the user keeps their conversations in hears them.
 	a := app_for_function(user, "linked/receive")
 	if a == nil {
-		return
+		return true
 	}
 	if _, err := activitypub_call(user, a, "linked/receive", Map{"account": account, "network": network, "events": list}); err != nil {
 		info("Linked %s account %s: %s did not take %d events: %v", network, account, a.id, len(events), err)
+		return false
 	}
+	return true
 }
 
 // === Presence ===
@@ -232,14 +244,21 @@ type matrix_hosted struct {
 // its handle makes (hosted_address), or nil, as for one on no handle its user
 // holds.
 func matrix_hosted_of(user *User, row map[string]any) *matrix_hosted {
+	h, _ := matrix_hosted_read(user, row)
+	return h
+}
+
+// matrix_hosted_read is matrix_hosted_of answering a failed read of the
+// account's handle as its error (hosted_address_read), not as no account.
+func matrix_hosted_read(user *User, row map[string]any) (*matrix_hosted, error) {
 	if row == nil || !account_hosted_flag(row) || row["type"] != "matrix" {
-		return nil
+		return nil, nil
 	}
-	address := hosted_address(user, row)
+	address, err := hosted_address_read(user, row)
 	if address == "" {
-		return nil
+		return nil, err
 	}
-	return &matrix_hosted{user: user, id: row_string(row, "id"), address: address}
+	return &matrix_hosted{user: user, id: row_string(row, "id"), address: address}, nil
 }
 
 // hosted_failed is a hosted Matrix account's failure as the app sees it: None,

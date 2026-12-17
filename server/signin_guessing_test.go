@@ -73,6 +73,17 @@ func guessing_right(t *testing.T) string {
 	return code
 }
 
+// guessing_step is the authenticator's code steps periods from now, which a
+// verifier takes within a step either side.
+func guessing_step(t *testing.T, steps int) string {
+	t.Helper()
+	code, err := totp.GenerateCode(guessing_secret, time.Unix(now()+int64(steps)*totp_period, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return code
+}
+
 // TestGuessesTripTheAuthenticator: wrong codes from any address count against
 // the account, and once account_failures_maximum have been made the
 // authenticator no longer opens a sign-in on its own, even with the right
@@ -358,8 +369,8 @@ func guessing_begin(t *testing.T, address string) (methods []string, allowed []s
 // TestTrippedSigninAsksForTheEmailedCode: past the run of wrong authenticator
 // codes, an account whose only factor is the authenticator is asked for the
 // emailed code first, so the right code still opens the account once the
-// emailed one has begun the sign-in. An account that turned email off is not
-// offered it.
+// emailed one has begun the sign-in. So is one that turned email off, which
+// nothing else could open; one with a passkey to open it is not.
 func TestTrippedSigninAsksForTheEmailedCode(t *testing.T) {
 	guessing_env(t, "u-ask", "ask@example.com")
 	methods, allowed := guessing_begin(t, "ask@example.com")
@@ -378,8 +389,211 @@ func TestTrippedSigninAsksForTheEmailedCode(t *testing.T) {
 	}
 
 	db_open("db/users.db").exec("update users set disabled='email' where uid='u-ask'")
+	methods, allowed = guessing_begin(t, "ask@example.com")
+	if strings.Join(methods, ",") != "email,totp" || len(allowed) == 0 || allowed[0] != "email" {
+		t.Errorf("THE POINT: an account that turned email off, with nothing else to open it, is not asked for the emailed code: methods %v allowed %v", methods, allowed)
+	}
+	// Nothing required: the code opens, and the authenticator completes.
+	db_open("db/users.db").exec("update users set methods='' where uid='u-ask'")
+	if methods, _ = guessing_begin(t, "ask@example.com"); strings.Join(methods, ",") != "email,totp" {
+		t.Errorf("THE POINT: an account requiring nothing that turned email off is not asked for the code then the authenticator: methods %v", methods)
+	}
+
+	db_open("db/users.db").exec("update users set methods='totp' where uid='u-ask'")
+	guessing_passkey("u-ask")
 	if methods, _ = guessing_begin(t, "ask@example.com"); strings.Join(methods, ",") != "totp" {
-		t.Errorf("an account that turned email off was asked for it: methods %v", methods)
+		t.Errorf("an account that turned email off with a passkey to open it was asked for the code: methods %v", methods)
+	}
+}
+
+// guessing_passkey gives an account a passkey, an unguessable factor that
+// opens a sign-in.
+func guessing_passkey(uid string) {
+	db_open("db/users.db").exec("insert into credentials (id, user, public_key, created) values (?, ?, x'00', 1)", []byte("credential-"+uid), uid)
+}
+
+// guessing_verify posts an emailed code to /_/auth/verify for the address,
+// carrying the cookies given, and answers the response.
+func guessing_verify(t *testing.T, address string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+	t.Helper()
+	code := random_alphanumeric(10)
+	db_open("db/sessions.db").exec("insert into codes (code, username, expires) values (?, ?, ?)", code, address, now()+3600)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "/_/auth/verify", strings.NewReader(`{"code":"`+code+`"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	for _, cookie := range cookies {
+		c.Request.AddCookie(cookie)
+	}
+	web_login_verify(c)
+	return w
+}
+
+// guessing_partial is the login_partial cookie a response set, or nil.
+func guessing_partial(w *httptest.ResponseRecorder) *http.Cookie {
+	for _, cookie := range w.Result().Cookies() {
+		if cookie.Name == "login_partial" && cookie.Value != "" {
+			return cookie
+		}
+	}
+	return nil
+}
+
+// TestTrippedOpenerWhereEmailIsOff: an account whose factors are the
+// authenticator and recovery codes, its owner having turned email codes off,
+// had no way in past the run of wrong guesses - the authenticator and every
+// recovery code refused, the emailed code refused as turned off - so a stranger's
+// ten wrong codes a day kept its owner out. The emailed code now opens the
+// sign-in, and only opens it: the authenticator or a recovery code completes
+// it, whether the authenticator is required or nothing is.
+func TestTrippedOpenerWhereEmailIsOff(t *testing.T) {
+	guessing_env(t, "u-off", "off@example.com")
+	users := db_open("db/users.db")
+	users.exec("update users set disabled='email' where uid='u-off'")
+	hash, _ := bcrypt.GenerateFromPassword([]byte("abcdabcdabcd"), bcrypt.DefaultCost)
+	users.exec("insert into recovery (user, hash, created) values ('u-off', ?, 1)", string(hash))
+	trip := func() {
+		for i := 0; i < account_failures_maximum; i++ {
+			account_failures_add("u-off")
+		}
+	}
+
+	// Not tripped, the turned-off code opens nothing.
+	if w := guessing_verify(t, "off@example.com"); w.Code != http.StatusUnauthorized {
+		t.Errorf("CONTROL: an emailed code the user turned off, the account not tripped: %d %s", w.Code, w.Body.String())
+	}
+
+	// Each pass a later step's code, as a step's code is taken once.
+	for step, methods := range []string{"totp", ""} {
+		users.exec("update users set methods=? where uid='u-off'", methods)
+		trip()
+		if w := guessing_totp("off@example.com", guessing_right(t)); w.Code != http.StatusForbidden {
+			t.Fatalf("CONTROL: requiring %q, the authenticator alone after the run: %d %s", methods, w.Code, w.Body.String())
+		}
+		if w, _ := recovery_attempt(t, "off@example.com", "abcd-abcd-abcd", ""); w.Code != http.StatusForbidden {
+			t.Fatalf("CONTROL: requiring %q, a recovery code alone after the run: %d %s", methods, w.Code, w.Body.String())
+		}
+		w := guessing_verify(t, "off@example.com")
+		var answer struct {
+			Remaining []string `json:"remaining"`
+		}
+		json.Unmarshal(w.Body.Bytes(), &answer)
+		if w.Code != http.StatusOK || strings.Join(answer.Remaining, ",") != "totp" {
+			t.Errorf("THE POINT: requiring %q, the emailed code did not open the sign-in for the authenticator to complete: %d %s", methods, w.Code, w.Body.String())
+			continue
+		}
+		partial := guessing_partial(w)
+		if partial == nil {
+			t.Fatalf("requiring %q, the opened sign-in set no partial", methods)
+		}
+		if w := guessing_totp("off@example.com", guessing_step(t, step), partial); w.Code != http.StatusOK || strings.Contains(w.Body.String(), "mfa") {
+			t.Errorf("THE POINT: requiring %q, the authenticator did not complete the opened sign-in: %d %s", methods, w.Code, w.Body.String())
+		}
+	}
+
+	// A recovery code completes an opened sign-in too.
+	trip()
+	w := guessing_verify(t, "off@example.com")
+	partial := guessing_partial(w)
+	if partial == nil {
+		t.Fatalf("CONTROL: the emailed code opened nothing: %d %s", w.Code, w.Body.String())
+	}
+	trip()
+	recovery := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recovery)
+	c.Request = httptest.NewRequest("POST", "/_/auth/recovery", strings.NewReader(`{"username":"off@example.com","code":"abcd-abcd-abcd"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Request.AddCookie(partial)
+	web_recovery_login(c)
+	if recovery.Code != http.StatusOK {
+		t.Errorf("THE POINT: a recovery code did not complete a sign-in the emailed code opened: %d %s", recovery.Code, recovery.Body.String())
+	}
+
+	// With a passkey to open it the user's choice stands.
+	guessing_passkey("u-off")
+	trip()
+	if w := guessing_verify(t, "off@example.com"); w.Code != http.StatusUnauthorized {
+		t.Errorf("an emailed code the user turned off was taken where a passkey opens the account: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// TestTrippedTripNeedsAnOpener: where the operator has switched email codes
+// off and the account has no passkey or provider, nothing unguessable could
+// open its sign-in, so the run is not applied and the gates' spacing stands
+// alone: the right authenticator code signs in.
+func TestTrippedTripNeedsAnOpener(t *testing.T) {
+	guessing_env(t, "u-noemail", "noemail@example.com")
+	setting_set("auth_email", "disabled")
+	t.Cleanup(func() { setting_set("auth_email", "allowed") })
+	for i := 0; i < account_failures_maximum; i++ {
+		account_failures_add("u-noemail")
+	}
+	if w := guessing_totp("noemail@example.com", guessing_right(t)); w.Code != http.StatusOK || strings.Contains(w.Body.String(), "mfa") {
+		t.Errorf("THE POINT: an account nothing could open was kept out past the run: %d %s", w.Code, w.Body.String())
+	}
+	if !account_failures_tripped("u-noemail") {
+		t.Error("CONTROL: the count did not hold")
+	}
+	hash, _ := bcrypt.GenerateFromPassword([]byte("abcdabcdabcd"), bcrypt.DefaultCost)
+	db_open("db/users.db").exec("insert into recovery (user, hash, created) values ('u-noemail', ?, 1)", string(hash))
+	if w, _ := recovery_attempt(t, "noemail@example.com", "abcd-abcd-abcd", ""); w.Code != http.StatusOK {
+		t.Errorf("THE POINT: a recovery code was refused for an account nothing could open: %d %s", w.Code, w.Body.String())
+	}
+	thread := create_test_thread(user_by_uid("u-noemail"), create_internal_app("settings"))
+	verify := sl.NewBuiltin("mochi.user.totp.verify", api_user_totp_verify)
+	if result, err := api_user_totp_verify(thread, verify, sl.Tuple{sl.String(guessing_step(t, 1))}, nil); err != nil || result == sl.None {
+		t.Errorf("THE POINT: the step-up of an account nothing could open took no authenticator code: %v %v", result, err)
+	}
+
+	guessing_passkey("u-noemail")
+	if w := guessing_totp("noemail@example.com", guessing_step(t, 1)); w.Code != http.StatusForbidden {
+		t.Errorf("CONTROL: an account a passkey opens took the authenticator alone past the run: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// TestTrippedStepupOpenerWhereEmailIsOff: the step-up of an account that
+// turned email codes off, with nothing else to open it, takes the emailed code
+// past the run, and only as the opener: the authenticator completes it,
+// whether required or not.
+func TestTrippedStepupOpenerWhereEmailIsOff(t *testing.T) {
+	guessing_env(t, "u-stepoff", "stepoff@example.com")
+	users := db_open("db/users.db")
+	users.exec("update users set disabled='email' where uid='u-stepoff'")
+	sessions := db_open("db/sessions.db")
+	code := sl.NewBuiltin("mochi.user.code.verify", api_user_code_verify)
+	verify := sl.NewBuiltin("mochi.user.totp.verify", api_user_totp_verify)
+	for step, methods := range []string{"totp", ""} {
+		users.exec("update users set methods=? where uid='u-stepoff'", methods)
+		thread := create_test_thread(user_by_uid("u-stepoff"), create_internal_app("settings"))
+		session := "s-stepoff-" + methods
+		thread.SetLocal("session", session)
+		for i := 0; i < account_failures_maximum; i++ {
+			account_failures_add("u-stepoff")
+		}
+		sessions.exec("insert into codes (code, username, expires) values (?, 'stepoff@example.com', ?)", "STEPCODE"+methods, now()+3600)
+		result, err := api_user_code_verify(thread, code, sl.Tuple{sl.String("STEPCODE" + methods)}, nil)
+		answer, _ := result.(*sl.Dict)
+		if err != nil || answer == nil {
+			t.Errorf("THE POINT: requiring %q, the emailed code was refused as the step-up's opener: %v %v", methods, result, err)
+			continue
+		}
+		if remaining, _, _ := answer.Get(sl.String("remaining")); remaining == nil || remaining.String() != `("totp",)` {
+			t.Errorf("THE POINT: requiring %q, the emailed code did not leave the authenticator to complete the step-up: %v", methods, answer)
+		}
+		// The run forgotten between the two steps, the code still completes
+		// nothing.
+		sessions.exec("delete from failures where user='u-stepoff'")
+		if remaining := reauthentication_remaining(user_by_uid("u-stepoff"), "email"); strings.Join(remaining, ",") != "totp" {
+			t.Errorf("THE POINT: requiring %q, the opener alone completed the step-up once the run was forgotten: remaining %v", methods, remaining)
+		}
+		for i := 0; i < account_failures_maximum; i++ {
+			account_failures_add("u-stepoff")
+		}
+		result, err = api_user_totp_verify(thread, verify, sl.Tuple{sl.String(guessing_step(t, step))}, nil)
+		answer, _ = result.(*sl.Dict)
+		if token, _, _ := answer.Get(sl.String("token")); err != nil || answer == nil || token == nil {
+			t.Errorf("THE POINT: requiring %q, the authenticator did not complete the opened step-up: %v %v", methods, result, err)
+		}
 	}
 }
 

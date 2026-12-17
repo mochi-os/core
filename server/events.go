@@ -393,6 +393,10 @@ func (e *Event) route() error {
 	// Tracking lives in the per-app system DB; the handler runs against e.db.
 	bkey, _ := e.content[broadcast_content_key].(string)
 	bseq := event_int64(e.content[broadcast_content_sequence])
+	if len(bkey) > broadcast_key_maximum {
+		info("Event dropping %q to app %q: its broadcast key is over %d bytes", e.event, a.id, broadcast_key_maximum)
+		return event_refuse(fail_unsupported, "broadcast key over %d bytes", broadcast_key_maximum)
+	}
 	broadcast_check := bkey != "" && bseq > 0 && e.peer != "" && e.from != "" && e.user != nil
 	var bdb *DB
 	if broadcast_check {

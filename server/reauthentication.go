@@ -97,6 +97,11 @@ func reauthentication_remaining(user *User, completed string) []string {
 			remaining = append(remaining, m)
 		}
 	}
+	// The opener of a tripped account completes nothing (auth_opened), even
+	// once the run that let it in is forgotten.
+	if len(remaining) == 0 && auth_opened(user, done) {
+		remaining = []string{"totp"}
+	}
 	return remaining
 }
 
@@ -170,6 +175,37 @@ func reauthentication_consume(user *User, session string, token string) bool {
 	return true
 }
 
+// reauthentication_permission is what an app needs to check a factor for a
+// step-up: user/authentication/sign, which a passkey's assertion asks
+// (api_user_passkey_verify_begin), or user/authentication/write, which the app
+// managing the factors holds. A check proves the user is there and changes no
+// factor, so an app that only asks for a step-up before removing what it
+// published needs no power over them.
+func reauthentication_permission(t *sl.Thread, fn *sl.Builtin) error {
+	err := require_permission(t, fn, "user/authentication/sign")
+	if err != nil && require_permission(t, fn, "user/authentication/write") == nil {
+		return nil
+	}
+	return err
+}
+
+// reauthentication_mark records on the thread that the request's caller has
+// spent a step-up proof (mochi.user.session.reauthenticate). A builtin whose
+// harm signing in again does not undo, removing a hosted account, asks for it
+// itself (reauthenticated), so no app and no path through one can leave the
+// step-up out, and an app needs no new argument to pass it on. A service call
+// carries it into the function it runs, as the same request's work.
+func reauthentication_mark(t *sl.Thread) {
+	t.SetLocal("reauthenticated", true)
+}
+
+// reauthenticated reports whether the request has passed a step-up
+// (reauthentication_mark).
+func reauthenticated(t *sl.Thread) bool {
+	marked, _ := t.Local("reauthenticated").(bool)
+	return marked
+}
+
 // reauthentication_contains reports whether factor is already present in
 // the comma-separated completed set.
 func reauthentication_contains(completed, factor string) bool {
@@ -188,7 +224,7 @@ func reauthentication_contains(completed, factor string) bool {
 // turned off accrues nothing and answers None, the verify builtins' refusal,
 // whichever of them reached here.
 func reauthentication_result(user *User, session string, factor string) sl.Value {
-	if !user_method_allowed(user, factor) {
+	if !user_method_allowed(user, factor) && (factor != "email" || !auth_tripped_opener(user)) {
 		return sl.None
 	}
 	token, remaining := reauthentication_advance(user, session, factor)

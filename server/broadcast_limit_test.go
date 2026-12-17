@@ -119,6 +119,38 @@ func TestBroadcastChargesOnePerRecipient(t *testing.T) {
 	broadcast_limit_await(t, recipients)
 }
 
+// TestBroadcastSendRefusesAnOverlongKey is #67: every subscriber keeps a
+// position under the key, so mochi.broadcast.send refuses one over
+// broadcast_key_maximum before anything is logged.
+func TestBroadcastSendRefusesAnOverlongKey(t *testing.T) {
+	setup_replication_test(t)
+	thread, feed, _ := broadcast_limit_setup(t)
+	long := strings.Repeat("k", broadcast_key_maximum+1)
+	builtin := sl.NewBuiltin("mochi.broadcast.send", api_broadcast_send)
+	if _, err := api_broadcast_send(thread, builtin, sl.Tuple{
+		sl.String(feed), sl.String(long), sl.NewList(nil),
+		sl.String("feeds"), sl.String("post/create"), sl.NewDict(0),
+	}, nil); err == nil {
+		t.Error("THE POINT: a send with an over-long key was taken")
+	}
+	if n := broadcast_limit_sequences(t, thread, long); n != 0 {
+		t.Errorf("a send with an over-long key logged %d row(s)", n)
+	}
+	if _, err := api_broadcast_send(thread, builtin, sl.Tuple{
+		sl.String(feed), sl.String(long[:broadcast_key_maximum]), sl.NewList(nil),
+		sl.String("feeds"), sl.String("post/create"), sl.NewDict(0),
+	}, nil); err != nil {
+		t.Errorf("a send with a key at the bound was refused: %v", err)
+	}
+	// The app's own writes of a position take the same bound.
+	if _, err := api_broadcast_advance(thread, sl.NewBuiltin("mochi.broadcast.advance", api_broadcast_advance), sl.Tuple{sl.String("peer-x"), sl.String(long), sl.MakeInt(1)}, nil); err == nil {
+		t.Error("mochi.broadcast.advance took an over-long key")
+	}
+	if _, err := api_broadcast_touch(thread, sl.NewBuiltin("mochi.broadcast.touch", api_broadcast_touch), sl.Tuple{sl.String(long)}, nil); err == nil {
+		t.Error("mochi.broadcast.touch took an over-long key")
+	}
+}
+
 // broadcast_limit_await blocks until each recipient has its queued row.
 func broadcast_limit_await(t *testing.T, recipients []string) {
 	t.Helper()

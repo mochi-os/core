@@ -58,7 +58,7 @@ func presence_notify(uid string) {
 	presence_pending.Add(1)
 	go func() {
 		defer presence_pending.Done()
-		linked_presence_notify(uid)
+		guard("presence notify", nil, func() { linked_presence_notify(uid) })
 	}()
 }
 

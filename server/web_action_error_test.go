@@ -344,7 +344,7 @@ func TestActionErrorRefusalDoesNotMailTheOperator(t *testing.T) {
 // worded in every locale core carries, read back as written.
 func TestRefusalLabelsInEveryLocale(t *testing.T) {
 	load_core_labels()
-	keys := []string{"errors.network_unavailable", "errors.handle_not_held", "errors.handle_not_community", "errors.account_exists", "errors.host_unresolved", "errors.domain_unresolved", "errors.host_elsewhere", "errors.directory_unreachable", "errors.directory_refused", "errors.linking_unavailable", "errors.link_failed", "errors.move_unresolved", "errors.move_to_itself", "errors.move_not_named", "errors.account_no_keys", "errors.key_not_announced", "errors.recovery_not_listed"}
+	keys := []string{"errors.network_unavailable", "errors.handle_not_held", "errors.handle_not_community", "errors.account_exists", "errors.host_unresolved", "errors.domain_unresolved", "errors.host_elsewhere", "errors.directory_unreachable", "errors.directory_refused", "errors.linking_unavailable", "errors.link_failed", "errors.move_unresolved", "errors.move_to_itself", "errors.move_not_named", "errors.account_no_keys", "errors.key_not_announced", "errors.recovery_not_listed", "errors.app_update_required"}
 	for _, key := range keys {
 		if core_labels["en"][key] == "" {
 			t.Errorf("%s has no English", key)

@@ -119,7 +119,9 @@ func (d *DomainInfo) String() string        { return "DomainInfo" }
 func (d *DomainInfo) Truth() sl.Bool        { return sl.True }
 func (d *DomainInfo) Type() string          { return "DomainInfo" }
 
-// route_match contains the result of matching a request to a route
+// route_match contains the result of matching a request to a route: the route,
+// and the rest of the request's path after the route's own, as the client
+// escaped it (domain_match).
 type route_match struct {
 	route     *route
 	remaining string
@@ -218,11 +220,21 @@ func domains_init_acme() {
 // see how much of the authority's weekly allowance is used. A renewal rewrites
 // an existing entry and is exempt from the allowance; the account key and the
 // challenge entries, whose names carry a "+", are not certificates.
+//
+// A certificate is stored only for a name a row covers (domain_certified) or
+// one automatic HTTPS took up in the window, whose row comes once its
+// certificate is presented (domains_automatic_settle): the manager renews
+// every certificate it has loaded for as long as the server runs, whatever
+// the policy says, so one for a domain deleted since (domain_delete) is not
+// stored again by a renewal under way as it was deleted.
 type domains_cache struct {
 	autocert.DirCache
 }
 
 func (c domains_cache) Put(ctx context.Context, name string, data []byte) error {
+	if host, certificate := domains_certificate_entry(name); certificate && domain_certified(host) == nil && !domains_automatic_taken(host) {
+		return fmt.Errorf("no domain for a certificate for %s", host)
+	}
 	fresh := false
 	if !strings.Contains(name, "+") {
 		_, err := os.Stat(filepath.Join(string(c.DirCache), name))
@@ -235,6 +247,72 @@ func (c domains_cache) Put(ctx context.Context, name string, data []byte) error 
 		certificates_record(name)
 	}
 	return nil
+}
+
+// domains_certificate_entry reads the name of an entry in the certificate
+// cache as autocert writes it: a certificate under its host name, "+rsa"
+// after it for an RSA one, and a TLS-ALPN challenge's under "+token". host is
+// the name the entry is kept for, "" for one kept for none (the account key,
+// "acme_account+key", and an HTTP challenge's, under its token and
+// "+http-01"); certificate is whether it is a certificate rather than a
+// challenge's.
+func domains_certificate_entry(entry string) (host string, certificate bool) {
+	if name, found := strings.CutSuffix(entry, "+rsa"); found {
+		return name, true
+	}
+	if name, found := strings.CutSuffix(entry, "+token"); found {
+		return name, false
+	}
+	if strings.Contains(entry, "+") {
+		return "", false
+	}
+	return entry, true
+}
+
+// domains_certificates_kept is the directory the manager keeps its
+// certificates in: its own cache's, or with none running, the configured
+// one.
+func domains_certificates_kept() string {
+	if domains_acme_manager != nil {
+		if cache, ok := domains_acme_manager.Cache.(domains_cache); ok {
+			return string(cache.DirCache)
+		}
+	}
+	return domains_certificates()
+}
+
+// domains_certificates_forget removes from the certificate cache what is kept
+// for a deleted domain's name and for each name under it that no row covers
+// now (domain_certified) - its rooms host and its handles' hosts among them -
+// and that automatic HTTPS has not taken up in the window: its certificates
+// and a challenge's (domains_certificate_entry). The manager renews a
+// certificate it has loaded until the server stops, and a renewal finding the
+// cache empty orders anew; the order's TLS-ALPN challenge for a name with no
+// row is not answered (domains_get_certificate), nor its HTTP challenge for
+// one automatic HTTPS refuses, so nothing is issued for the name again.
+func domains_certificates_forget(name string) {
+	base := strings.TrimPrefix(domain_normalise(name), "*.")
+	if base == "" {
+		return
+	}
+	directory := domains_certificates_kept()
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return
+	}
+	cache := autocert.DirCache(directory)
+	for _, entry := range entries {
+		host, _ := domains_certificate_entry(entry.Name())
+		if entry.IsDir() || host == "" || (host != base && !strings.HasSuffix(host, "."+base)) {
+			continue
+		}
+		if domain_certified(host) != nil || domains_automatic_taken(host) {
+			continue
+		}
+		if err := cache.Delete(context.Background(), entry.Name()); err != nil {
+			warn("Certificates: unable to remove %s, kept for the deleted domain %s: %v", entry.Name(), name, err)
+		}
+	}
 }
 
 // domains_certificates_migrate copies an existing autocert cache from its old
@@ -681,6 +759,17 @@ func domains_automatic_guard(name string, take bool) error {
 	return nil
 }
 
+// domains_automatic_taken says whether automatic HTTPS took up a name in the
+// window: one whose certificate is ordered, its challenge answered and the
+// certificate stored before its row is registered (domains_automatic_settle).
+func domains_automatic_taken(host string) bool {
+	name := domains_automatic_name(host)
+	domains_automatic_lock.Lock()
+	defer domains_automatic_lock.Unlock()
+	entry, held := domains_automatic_names[name]
+	return held && domains_automatic_now().Sub(entry.taken) < domains_automatic_window
+}
+
 // domains_automatic_settle follows a handshake for a name with no row to its
 // end: a certificate presented registers the name, verified, as a domain
 // (domains_automatic_register); an error marks a name taken up as failed for
@@ -847,7 +936,10 @@ func domains_load_certs() error {
 // with no row that automatic HTTPS takes up takes its place here, at a
 // handshake that is not the authority's TLS-ALPN validation, and goes to the
 // manager as well; its handshake's end registers or refuses it
-// (domains_automatic_settle).
+// (domains_automatic_settle). The authority's validation of a name with no
+// row is answered only for one taken up in the window, whose order it is: the
+// manager renews a certificate it has loaded whatever the policy says, so a
+// domain deleted since would otherwise have one issued again at its renewal.
 func domains_get_certificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	host := hello.ServerName
 
@@ -863,7 +955,11 @@ func domains_get_certificate(hello *tls.ClientHelloInfo) (*tls.Certificate, erro
 	if domains_acme_manager == nil {
 		return nil, fmt.Errorf("no certificate for %s", host)
 	}
-	if d == nil && !(len(hello.SupportedProtos) == 1 && hello.SupportedProtos[0] == acme.ALPNProto) {
+	challenge := len(hello.SupportedProtos) == 1 && hello.SupportedProtos[0] == acme.ALPNProto
+	if d == nil && challenge && !domains_automatic_taken(host) {
+		return nil, fmt.Errorf("no certificate ordered for %s", host)
+	}
+	if d == nil && !challenge {
 		ctx := context.Background()
 		if c := hello.Context(); c != nil {
 			ctx = c
@@ -1011,11 +1107,13 @@ func domain_certified(host string) *domain {
 	return nil
 }
 
-// domain_served says whether the server itself answers for a host: a
-// verified domain of its own, exactly or by wildcard.
+// domain_served says whether the server itself answers for a host: a domain
+// of its own, exactly or by wildcard, served as domain_match serves it -
+// verified, or merely registered where the owner has switched
+// domains_verification off.
 func domain_served(host string) bool {
 	d := domain_lookup(host)
-	return d != nil && d.Verified == 1
+	return d != nil && (d.Verified == 1 || setting_effective("domains_verification") != "true")
 }
 
 // domain_hosted says whether the server serves a host by a row of its own,
@@ -1071,9 +1169,6 @@ func domain_register(name string) (*domain, error) {
 
 	db.exec("insert into domains (domain, verified, token, tls, created, updated) values (?, 0, ?, 1, ?, ?)", name, token, n, n)
 
-	// Served domains are part of the peers/publish announcement.
-	peers_publish_request()
-
 	return domain_get(name), nil
 }
 
@@ -1104,14 +1199,19 @@ func domain_update(name string, updates map[string]any) error {
 	return nil
 }
 
-// domain_delete removes a domain and its routes.
+// domain_delete removes a domain and its routes, and the certificates kept
+// for its names (domains_certificates_forget). The name is found as
+// domain_register stores it, whatever its case or trailing dot, and the row
+// as domain_stored finds it; none is the not-found error.
 func domain_delete(name string) error {
+	d := domain_stored(domain_normalise(name))
+	if d == nil {
+		return fmt.Errorf("domain not found")
+	}
 	db := db_open("db/domains.db")
-	db.exec("delete from routes where domain=?", name)
-	db.exec("delete from domains where domain=?", name)
-
-	// Served domains are part of the peers/publish announcement.
-	peers_publish_request()
+	db.exec("delete from routes where domain=?", d.Domain)
+	db.exec("delete from domains where domain=?", d.Domain)
+	domains_certificates_forget(d.Domain)
 	return nil
 }
 
@@ -1159,6 +1259,11 @@ func domain_verify(name string) (bool, error) {
 // then "y", served by neither "/blog" nor "/blog/x", where the decoded path
 // "/blog/x/y" picked whichever of the two came first and routed the rest of the
 // id as an action.
+//
+// The remainder handed on is the rest of the path as the client escaped it
+// (url_kept), after the route's own segments, so a redirect route appends
+// "/a%3Fb%23c%2Fd" to its target as the one segment it was, where the decoded
+// "/a?b#c/d" gave the target a query, a fragment and another segment.
 func domain_match(host string, address *url.URL) *route_match {
 	d := domain_lookup(host)
 	if d == nil {
@@ -1174,6 +1279,7 @@ func domain_match(host string, address *url.URL) *route_match {
 	db.scans(&routes, "select * from routes where domain=? and enabled=1 order by priority desc, length(path) desc", d.Domain)
 
 	path := address.Path
+	escaped := url_kept(address).EscapedPath()
 	segments := web_segments(address)
 	for _, r := range routes {
 		// The whole-domain route is a zero-length prefix, so the remainder is the
@@ -1192,12 +1298,29 @@ func domain_match(host string, address *url.URL) *route_match {
 		if strings.HasPrefix(path, prefix) {
 			remaining := strings.TrimPrefix(path, prefix)
 			if prefix == "" || remaining == "" || strings.HasPrefix(remaining, "/") {
-				return &route_match{route: &r, remaining: remaining}
+				return &route_match{route: &r, remaining: route_remaining(prefix, escaped)}
 			}
 		}
 	}
 
 	return nil
+}
+
+// route_remaining is the rest of an escaped request path after the segments of
+// a route's path, which domain_match has found it to begin with: "" where
+// nothing follows them, otherwise beginning "/". The decoded path began with
+// the route's path, so the escaped one begins with a single "/".
+func route_remaining(prefix string, escaped string) string {
+	trimmed := strings.Trim(prefix, "/")
+	if trimmed == "" {
+		return escaped
+	}
+	depth := len(strings.Split(trimmed, "/"))
+	parts := strings.SplitN(strings.TrimPrefix(escaped, "/"), "/", depth+1)
+	if len(parts) <= depth {
+		return ""
+	}
+	return "/" + parts[depth]
 }
 
 // route_segments_begin reports whether a request's segments, as routing reads
@@ -1329,6 +1452,13 @@ func route_create(domain_name, path, method, target, context string, owner strin
 	db.exec("insert into routes (domain, path, method, target, context, owner, priority, enabled, created, updated) values (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)", domain_name, path, method, target, context, owner, priority, n, n)
 
 	return route_get(domain_name, path), nil
+}
+
+// route_entity_owned says whether an entity route's target, an entity's id or
+// fingerprint, names an entity the user owner holds here.
+func route_entity_owned(target string, owner string) bool {
+	e := entity_by_any(target)
+	return e != nil && owner != "" && e.User == owner
 }
 
 // Valid routing methods, matching the switch domains_middleware dispatches on.
@@ -1594,6 +1724,39 @@ func domain_can_manage_route(user *User, d *domain, path string) bool {
 	return false
 }
 
+// domain_readable says whether a user may read a domain's row and the
+// delegations on it: an administrator any, anyone else one they run
+// (domain_owned) or hold a delegation on. The row carries the domain's DNS
+// verification token.
+func domain_readable(user *User, name string) bool {
+	if user == nil || name == "" {
+		return false
+	}
+	if user.administrator() || domain_owned(user, name) {
+		return true
+	}
+	delegated, _ := db_open("db/domains.db").exists("select 1 from delegations where domain=? and owner=?", name, user.UID)
+	return delegated
+}
+
+// route_readable says whether a user may read a route: any on a domain they
+// read whole (an administrator's, or one they run), their own, and one at a
+// path a delegation of theirs covers, as any of the spellings given.
+func route_readable(user *User, domain_name string, owner string, paths ...string) bool {
+	if user == nil {
+		return false
+	}
+	if user.administrator() || domain_owned(user, domain_name) || (owner != "" && owner == user.UID) {
+		return true
+	}
+	for _, path := range paths {
+		if delegation_check(domain_name, path, user.UID) {
+			return true
+		}
+	}
+	return false
+}
+
 // mochi.domain.register(domain) -> dict: Register a new domain. Automatic HTTPS, which a deletion stopped setting up names under the domain's registrable domain, may set them up again. Administrators only
 func api_domain_register(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "domains/write"); err != nil {
@@ -1634,7 +1797,7 @@ func api_domain_register(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 	return sl_encode(domain_automatic(row)), nil
 }
 
-// mochi.domain.get(domain) -> dict or None: Get domain by name, with automatic (bool): set up by automatic HTTPS, offering no handles until an administrator routes it to an owner or opens it to everyone
+// mochi.domain.get(domain) -> dict or None: Get domain by name, with automatic (bool): set up by automatic HTTPS, offering no handles until an administrator routes it to an owner or opens it to everyone. Any domain for an administrator; for anyone else one they run or hold a delegation on
 func api_domain_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "domains/read"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -1649,6 +1812,15 @@ func api_domain_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 		return sl_error(fn, "invalid domain name")
 	}
 
+	user := principal_caller(t)
+	if user == nil {
+		return sl_error(fn, "no user")
+	}
+
+	if !domain_readable(user, name) {
+		return sl_error(fn, "not administrator")
+	}
+
 	db := db_open("db/domains.db")
 	row, _ := db.row("select * from domains where domain=?", name)
 	if row == nil {
@@ -1657,10 +1829,19 @@ func api_domain_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 	return sl_encode(domain_certificate(row)), nil
 }
 
-// mochi.domain.list() -> list: List all domains, each with automatic (bool) as mochi.domain.get answers it
+// mochi.domain.list() -> list: List all domains, each with automatic (bool) as mochi.domain.get answers it. Administrators only
 func api_domain_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "domains/read"); err != nil {
 		return sl_error(fn, "%v", err)
+	}
+
+	user := principal_caller(t)
+	if user == nil {
+		return sl_error(fn, "no user")
+	}
+
+	if !user.administrator() {
+		return sl_error(fn, "not administrator")
 	}
 
 	db := db_open("db/domains.db")
@@ -1773,7 +1954,7 @@ func api_domain_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	return sl_encode(domain_automatic(row)), nil
 }
 
-// mochi.domain.delete(domain) -> bool: Delete domain and all its routes. Automatic HTTPS sets up no name under the domain's registrable domain again until one is registered by hand. Administrators only
+// mochi.domain.delete(domain) -> bool: Delete domain and all its routes, whatever the case or trailing dot of the name given; False if no such domain is registered. Automatic HTTPS sets up no name under the domain's registrable domain again until one is registered by hand. Administrators only
 func api_domain_delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "domains/write"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -1797,15 +1978,24 @@ func api_domain_delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 		return sl_error(fn, "not administrator")
 	}
 
+	// The row the name is stored as, whatever the caller's case or trailing
+	// dot (domain_stored). A name with no row of its own deletes nothing,
+	// answers False and records no refusal, so a cleanup of a name that may
+	// be absent need not ask first.
+	d := domain_stored(domain_normalise(name))
+	if d == nil {
+		return sl.False, nil
+	}
+
 	// A name still resolving here, or a sibling under the same registrable
 	// domain, would otherwise be set up by the next handshake naming it
 	// (domains_automatic_refused): refused before the row goes, so no
 	// handshake between the two registers it.
-	if refused := domain_normalise(name); domain_name_valid(refused) {
+	if refused := domain_normalise(d.Domain); domain_name_valid(refused) {
 		db_open("db/domains.db").exec("insert or replace into refusals (domain, created) values (?, ?)", domains_automatic_site(refused), now())
 	}
 
-	err := domain_delete(name)
+	err := domain_delete(d.Domain)
 	if err != nil {
 		return sl_error(fn, "%v", err)
 	}
@@ -1855,7 +2045,7 @@ func api_domain_verify(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	return sl.False, nil
 }
 
-// mochi.domain.lookup(host) -> dict or None: Find domain entry for host
+// mochi.domain.lookup(host) -> dict or None: Find domain entry for host. Any host for an administrator; for anyone else a host of a domain they run or hold a delegation on
 func api_domain_lookup(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "domains/read"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -1870,8 +2060,18 @@ func api_domain_lookup(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 		return sl_error(fn, "invalid host")
 	}
 
+	user := principal_caller(t)
+	if user == nil {
+		return sl_error(fn, "no user")
+	}
+
+	// Anyone but an administrator is refused alike for a host no domain
+	// answers and for one whose domain they do not manage.
 	d := domain_lookup(host)
-	if d == nil {
+	if d == nil || !domain_readable(user, d.Domain) {
+		if !user.administrator() {
+			return sl_error(fn, "not administrator")
+		}
 		return sl.None, nil
 	}
 
@@ -1880,7 +2080,7 @@ func api_domain_lookup(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	return sl_encode(row), nil
 }
 
-// mochi.domain.route.get(domain, path) -> dict or None: Get a specific route
+// mochi.domain.route.get(domain, path) -> dict or None: Get a specific route. Any route for an administrator or on a domain the caller runs; for anyone else their own, or one at a path a delegation of theirs covers
 func api_domain_route_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "domains/read"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -1900,15 +2100,24 @@ func api_domain_route_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 		return sl_error(fn, "invalid path")
 	}
 
+	user := principal_caller(t)
+	if user == nil {
+		return sl_error(fn, "no user")
+	}
+
+	stored := route_stored(domain_name, path)
 	db := db_open("db/domains.db")
-	row, _ := db.row("select * from routes where domain=? and path=?", domain_name, route_stored(domain_name, path))
+	row, _ := db.row("select * from routes where domain=? and path=?", domain_name, stored)
+	if !route_readable(user, domain_name, row_string(row, "owner"), path, stored) {
+		return sl_error(fn, "not administrator")
+	}
 	if row == nil {
 		return sl.None, nil
 	}
 	return sl_encode(row), nil
 }
 
-// mochi.domain.route.list(domain) -> list: List all routes for a domain
+// mochi.domain.route.list(domain) -> list: List the routes for a domain: every one for an administrator or on a domain the caller runs; for anyone else their own, and those at paths their delegations cover
 func api_domain_route_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "domains/read"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -1923,9 +2132,33 @@ func api_domain_route_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 		return sl_error(fn, "invalid domain")
 	}
 
+	user := principal_caller(t)
+	if user == nil {
+		return sl_error(fn, "no user")
+	}
+
 	db := db_open("db/domains.db")
 	rows, _ := db.rows("select * from routes where domain=? order by path asc, priority desc", domain_name)
-	return sl_encode(rows), nil
+	if user.administrator() || domain_owned(user, domain_name) {
+		return sl_encode(rows), nil
+	}
+
+	var delegations []delegation
+	db.scans(&delegations, "select * from delegations where domain=? and owner=?", domain_name, user.UID)
+	readable := []map[string]any{}
+	for _, row := range rows {
+		covered := row_string(row, "owner") == user.UID
+		for _, d := range delegations {
+			covered = covered || delegation_covers(d.Path, row_string(row, "path"))
+		}
+		if covered {
+			readable = append(readable, row)
+		}
+	}
+	if len(delegations) == 0 && len(readable) == 0 {
+		return sl_error(fn, "not administrator")
+	}
+	return sl_encode(readable), nil
 }
 
 // mochi.domain.route.create(domain, path, method, target, priority=0, context="") -> dict: Create route
@@ -2003,6 +2236,14 @@ func api_domain_route_create(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs
 			return sl_error(fn, "unknown owner")
 		}
 		owner = owner_override
+	}
+
+	// An entity route serves the entity it names on the route owner's
+	// domain: one naming someone else's entity would publish it there
+	// unasked, so only an administrator routes to an entity the route's
+	// owner does not hold.
+	if method == "entity" && !user.administrator() && !route_entity_owned(target, owner) {
+		return sl_error(fn, "entity not owned")
 	}
 
 	_, err := route_create(domain, path, method, target, context, owner, priority)
@@ -2100,6 +2341,23 @@ func api_domain_route_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs
 		}
 	}
 
+	// As on creation, an entity route names an entity its owner holds, but
+	// for an administrator's: checked where the update makes the route an
+	// entity route or changes the entity it names.
+	if !user.administrator() {
+		method, remethod := updates["method"].(string)
+		if !remethod {
+			method = existing.Method
+		}
+		target, retarget := updates["target"].(string)
+		if !retarget {
+			target = existing.Target
+		}
+		if method == "entity" && (remethod || retarget) && !route_entity_owned(target, existing.Owner) {
+			return sl_error(fn, "entity not owned")
+		}
+	}
+
 	err := route_update(domain, path, updates)
 	if err != nil {
 		return sl_error(fn, "%v", err)
@@ -2172,7 +2430,7 @@ func api_domain_route_delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs
 	return sl.True, nil
 }
 
-// mochi.domain.delegation.list(domain="", owner="") -> list: List delegations
+// mochi.domain.delegation.list(domain="", owner="") -> list: List delegations: every one for an administrator; for anyone else their own and those on domains they run, any other owner's on a domain named only where they run it or hold a delegation on it
 func api_domain_delegation_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "domains/read"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -2186,6 +2444,17 @@ func api_domain_delegation_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwa
 	}
 	if len(args) > 1 {
 		owner, _ = sl.AsString(args[1])
+	}
+
+	user := principal_caller(t)
+	if user == nil {
+		return sl_error(fn, "no user")
+	}
+
+	// A caller's own delegations are theirs to list anywhere: settings asks
+	// for them on a domain before deciding whether the caller may see it.
+	if domain_name != "" && owner != user.UID && !domain_readable(user, domain_name) {
+		return sl_error(fn, "not administrator")
 	}
 
 	db := db_open("db/domains.db")
@@ -2203,7 +2472,22 @@ func api_domain_delegation_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwa
 	if err != nil {
 		return sl_error(fn, "%v", err)
 	}
-	return sl_encode(rows), nil
+	if user.administrator() {
+		return sl_encode(rows), nil
+	}
+
+	owned := map[string]bool{}
+	readable := []map[string]any{}
+	for _, row := range rows {
+		name := row_string(row, "domain")
+		if _, found := owned[name]; !found {
+			owned[name] = domain_owned(user, name)
+		}
+		if row_string(row, "owner") == user.UID || owned[name] {
+			readable = append(readable, row)
+		}
+	}
+	return sl_encode(readable), nil
 }
 
 // mochi.domain.delegation.create(domain, path, owner) -> dict: Create a path delegation

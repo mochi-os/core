@@ -198,7 +198,12 @@ type conference struct {
 	nicks        map[string]string
 	occupants    map[string]*conference_occupant
 	relay        string
-	created      bool
+	// maker is the address that made the room, folded (xmpp_folded): the
+	// account whose join made it (conference_open), or the owner it was
+	// made for (conference_make); "" for one of a relayed group, and for
+	// every room made before the room's maker was kept.
+	maker   string
+	created bool
 	// kept is the seats saved, by session, so a stanza writes only the
 	// seats it changes.
 	kept map[string]conference_seat
@@ -279,7 +284,7 @@ func conference_of(address string) *conference {
 	if row == nil {
 		return nil
 	}
-	c := &conference{address: address, affiliations: map[string]string{}, nicks: map[string]string{}, occupants: map[string]*conference_occupant{}}
+	c := &conference{address: address, affiliations: map[string]string{}, nicks: map[string]string{}, occupants: map[string]*conference_occupant{}, maker: row_string(row, "maker")}
 	c.config = conference_config{
 		name:        row_string(row, "name"),
 		description: row_string(row, "description"),
@@ -338,7 +343,8 @@ func conference_of(address string) *conference {
 	return c
 }
 
-// save keeps the room's configuration.
+// save keeps the room's configuration, and its maker as it was made: a
+// room's maker never changes once kept.
 func (c *conference) save() {
 	flag := func(value bool) int {
 		if value {
@@ -347,7 +353,7 @@ func (c *conference) save() {
 		return 0
 	}
 	g := c.config
-	networks_database().exec("insert into conferences (address, name, description, subject, subjector, persistent, members, public, moderated, open, invite, whois, history, locked, created, updated) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict(address) do update set name=excluded.name, description=excluded.description, subject=excluded.subject, subjector=excluded.subjector, persistent=excluded.persistent, members=excluded.members, public=excluded.public, moderated=excluded.moderated, open=excluded.open, invite=excluded.invite, whois=excluded.whois, history=excluded.history, locked=excluded.locked, updated=excluded.updated", c.address, g.name, g.description, g.subject, g.subjector, flag(g.persistent), flag(g.members), flag(g.public), flag(g.moderated), flag(g.open), flag(g.invite), g.whois, g.history, flag(g.locked), now(), now())
+	networks_database().exec("insert into conferences (address, name, description, subject, subjector, persistent, members, public, moderated, open, invite, whois, history, locked, maker, created, updated) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict(address) do update set name=excluded.name, description=excluded.description, subject=excluded.subject, subjector=excluded.subjector, persistent=excluded.persistent, members=excluded.members, public=excluded.public, moderated=excluded.moderated, open=excluded.open, invite=excluded.invite, whois=excluded.whois, history=excluded.history, locked=excluded.locked, updated=excluded.updated", c.address, g.name, g.description, g.subject, g.subjector, flag(g.persistent), flag(g.members), flag(g.public), flag(g.moderated), flag(g.open), flag(g.invite), g.whois, g.history, flag(g.locked), c.maker, now(), now())
 }
 
 // affiliate gives someone an affiliation with the room, or "none" to take it
@@ -422,7 +428,7 @@ func conference_open(address string, by jid.JID) *conference {
 	if err != nil || room.Localpart() == "" || room.Resourcepart() != "" {
 		return nil
 	}
-	c := &conference{address: strings.ToLower(address), affiliations: map[string]string{}, nicks: map[string]string{}, occupants: map[string]*conference_occupant{}, created: true}
+	c := &conference{address: strings.ToLower(address), affiliations: map[string]string{}, nicks: map[string]string{}, occupants: map[string]*conference_occupant{}, maker: xmpp_folded(by.Bare().String()), created: true}
 	c.config = conference_config{name: room.Localpart(), public: true, whois: "moderators", history: conference_history, locked: true}
 	c.lock.Lock()
 	defer c.lock.Unlock()
@@ -434,9 +440,30 @@ func conference_open(address string, by jid.JID) *conference {
 	conferences[c.address] = c
 	conference_entered(c)
 	conferences_lock.Unlock()
+	made := false
+	defer conference_unmade(c, &made)
 	c.save()
 	c.affiliate(by.Bare().String(), "owner", "")
+	made = true
 	return c
+}
+
+// conference_unmade takes a room out of the rooms again where making it ended
+// before it was kept and owned: a panic in its save or in giving it its
+// owner, which the goroutine's guard recovers. Left in, or its saved row left
+// to be read back, it would stand ownerless, refusing every join to its
+// address until the server restarts. The room was made only where none was
+// at the address, so the rows forget drops are its own.
+func conference_unmade(c *conference, made *bool) {
+	if *made {
+		return
+	}
+	conferences_lock.Lock()
+	if conferences[c.address] == c {
+		delete(conferences, c.address)
+	}
+	conferences_lock.Unlock()
+	c.forget()
 }
 
 // conference_entered is told of each room made here as it is entered among
@@ -450,6 +477,9 @@ var conference_entered = func(c *conference) {}
 // rooms until it is kept and has its owner.
 func conference_make(address string, name string, owner jid.JID) *conference {
 	c := &conference{address: strings.ToLower(address), affiliations: map[string]string{}, nicks: map[string]string{}, occupants: map[string]*conference_occupant{}}
+	if owner.Localpart() != "" {
+		c.maker = xmpp_folded(owner.Bare().String())
+	}
 	c.config = conference_config{name: name, persistent: true, members: true, whois: "anyone", history: conference_history}
 	c.lock.Lock()
 	defer c.lock.Unlock()
@@ -457,10 +487,13 @@ func conference_make(address string, name string, owner jid.JID) *conference {
 	conferences[c.address] = c
 	conference_entered(c)
 	conferences_lock.Unlock()
+	made := false
+	defer conference_unmade(c, &made)
 	c.save()
 	if owner.Localpart() != "" {
 		c.affiliate(owner.Bare().String(), "owner", "")
 	}
+	made = true
 	return c
 }
 
@@ -472,10 +505,16 @@ func conference_invite(address string, inviter jid.JID, person jid.JID, reason s
 		return
 	}
 	var out conference_outbox
-	c.lock.Lock()
-	c.invite_send(inviter.Bare().String(), person, reason, &out)
-	c.lock.Unlock()
+	c.locked(func() { c.invite_send(inviter.Bare().String(), person, reason, &out) })
 	out.flush()
+}
+
+// locked runs f under the room's lock, released however f ends: a panic
+// under guard, as a failed database's must() raises, leaves no room held.
+func (c *conference) locked(f func()) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	f()
 }
 
 // conferences_gone takes an address that is no one's any more, a hosted
@@ -498,13 +537,13 @@ func conferences_gone(address string) {
 	}
 	conferences_lock.Unlock()
 	for _, c := range held {
-		c.lock.Lock()
-		for _, o := range c.occupants {
-			if o.bare == address {
-				rooms[c.address] = true
+		c.locked(func() {
+			for _, o := range c.occupants {
+				if o.bare == address {
+					rooms[c.address] = true
+				}
 			}
-		}
-		c.lock.Unlock()
+		})
 	}
 	for room := range rooms {
 		c := conference_of(room)
@@ -512,38 +551,39 @@ func conferences_gone(address string) {
 			continue
 		}
 		out := &conference_outbox{relay: c.relay, room: "xmpp:" + c.address}
-		c.lock.Lock()
-		for _, o := range c.sorted() {
-			if o.bare == address {
-				c.remove(o, out, "321")
-			}
-		}
-		delete(c.invited, address)
-		owner := c.affiliation(address) == "owner"
-		c.affiliate(address, "none", "")
-		ended := false
-		if owner && c.owners() == 0 {
-			var admins []string
-			for who, affiliation := range c.affiliations {
-				if affiliation == "admin" && !strings.HasPrefix(who, "mochi:") {
-					admins = append(admins, who)
+		gone := false
+		c.locked(func() {
+			for _, o := range c.sorted() {
+				if o.bare == address {
+					c.remove(o, out, "321")
 				}
 			}
-			sort.Strings(admins)
-			switch {
-			case len(admins) > 0:
-				c.affiliate(admins[0], "owner", "")
-				c.affiliated(admins[0], "owner", out)
-			case c.relay == "":
-				c.destroy("", out)
-				ended = true
+			delete(c.invited, address)
+			owner := c.affiliation(address) == "owner"
+			c.affiliate(address, "none", "")
+			ended := false
+			if owner && c.owners() == 0 {
+				var admins []string
+				for who, affiliation := range c.affiliations {
+					if affiliation == "admin" && !strings.HasPrefix(who, "mochi:") {
+						admins = append(admins, who)
+					}
+				}
+				sort.Strings(admins)
+				switch {
+				case len(admins) > 0:
+					c.affiliate(admins[0], "owner", "")
+					c.affiliated(admins[0], "owner", out)
+				case c.relay == "":
+					c.destroy("", out)
+					ended = true
+				}
 			}
-		}
-		if !ended {
-			c.keep()
-		}
-		gone := !ended && !c.config.persistent && len(c.occupants) == 0 && !c.created
-		c.lock.Unlock()
+			if !ended {
+				c.keep()
+			}
+			gone = !ended && !c.config.persistent && len(c.occupants) == 0 && !c.created
+		})
 		if gone {
 			c.forget()
 		}
@@ -793,20 +833,21 @@ func xmpp_conference_deliver(s *xmpp_stanza, from jid.JID, to jid.JID) {
 		return
 	}
 	out := &conference_outbox{relay: c.relay, room: "xmpp:" + c.address}
-	c.lock.Lock()
-	switch s.name {
-	case "presence":
-		c.presence_in(s, from, to, out)
-	case "message":
-		c.message_in(s, from, to, out)
-	case "iq":
-		c.iq_in(s, from, to, out)
-	}
-	c.keep()
-	// A room that does not persist goes once the last has left.
-	gone := !c.config.persistent && len(c.occupants) == 0 && !c.created
-	c.created = false
-	c.lock.Unlock()
+	gone := false
+	c.locked(func() {
+		switch s.name {
+		case "presence":
+			c.presence_in(s, from, to, out)
+		case "message":
+			c.message_in(s, from, to, out)
+		case "iq":
+			c.iq_in(s, from, to, out)
+		}
+		c.keep()
+		// A room that does not persist goes once the last has left.
+		gone = !c.config.persistent && len(c.occupants) == 0 && !c.created
+		c.created = false
+	})
 	if gone {
 		c.forget()
 	}
@@ -1600,27 +1641,117 @@ func (c *conference) form() string {
 }
 
 // conference_endings are the rooms ended whose accounts here are being let go
-// of them (xmpp_room_ended), for a test to wait on.
+// of them (xmpp_rooms_ended), for a test to wait on.
 var conference_endings sync.WaitGroup
 
+// A conference_end is who a room that ended was of, the accounts here let go
+// of it (xmpp_rooms_ended) being those alone: anyone may make a room at an
+// address no room is at and end it, and the accounts that kept or bookmarked
+// the address for a room that was there before are not its. They are those
+// in it as it ended and those whose clients were kept to be put back in it
+// (xmpp_unkept), by address, and those Mochi's own sessions joined it for
+// between its making and its end - the periods, as a room made and ended
+// again at the address before its turn adds its own. An affiliation alone
+// makes no one of it, as its owner gives one to whom they like. Nor is an
+// account whose own sessions joined a room made at the address since it
+// ended (later), whoever it was: that room is not the one that ended.
+type conference_end struct {
+	addresses map[string]bool
+	periods   []conference_period
+}
+
+// A conference_period is from when a room was made to when it ended.
+type conference_period struct {
+	start int64
+	end   int64
+}
+
+// includes reports whether an account here was of the room that ended, given
+// the rooms Mochi's own sessions on it keep, each with when they began
+// keeping it (xmpp_kept_since): its address among those, or its own sessions
+// keeping the room since a join made while it was there; never its own
+// sessions keeping a room made at the address since (later).
+func (e *conference_end) includes(a *xmpp_account, room string, kept map[string]int64) bool {
+	created, keeps := kept[room]
+	if keeps && e.later(room, created) {
+		return false
+	}
+	if e.addresses[xmpp_folded(a.address.String())] {
+		return true
+	}
+	if !keeps {
+		return false
+	}
+	for _, p := range e.periods {
+		if created >= p.start && created <= p.end {
+			return true
+		}
+	}
+	return false
+}
+
+// bookmarks are an account's bookmarks of the room that ended
+// (xmpp_bookmarks), to go with it, each as it was read: not one made since a
+// room was made at the address after it ended (later), which is of that
+// room, as a client that joined it bookmarks it, whatever Mochi's own
+// sessions keep.
+func (e *conference_end) bookmarks(a *xmpp_account, room string) []xmpp_published {
+	var bookmarks []xmpp_published
+	for _, b := range xmpp_bookmarks(a, room) {
+		if !e.later(room, b.updated) {
+			bookmarks = append(bookmarks, b)
+		}
+	}
+	return bookmarks
+}
+
+// later reports whether a keeping of a room's address since a moment - Mochi's
+// own sessions keeping it, or a bookmark of it made - is of a room made there
+// after those that ended: since the making of the room there now, which a
+// join of it keeps it from (xmpp_room_keep), or since after each ended. A
+// room ended is forgotten before its accounts are let go of it, so a room
+// there now was made since. A moment within an ending's second is taken for
+// the room there now where there is one, as the time is kept in seconds.
+func (e *conference_end) later(room string, created int64) bool {
+	if made := conference_made(room); made > 0 && created >= made {
+		return true
+	}
+	if len(e.periods) == 0 {
+		return false
+	}
+	for _, p := range e.periods {
+		if created <= p.end {
+			return false
+		}
+	}
+	return true
+}
+
 // conference_ended are the rooms ended whose accounts here are still to be
-// let go of them (xmpp_room_ended), each once however often it ended
+// let go of them (xmpp_rooms_ended), each once however often it ended
 // meanwhile, and conference_ending whether a goroutine is letting them go
-// (conferences_release). One does, a room at a time, so rooms made and ended
-// over and over neither start a goroutine each nor go over every account side
-// by side.
+// (conferences_release). One does, every room ended since its last pass in
+// one pass over the accounts, so rooms made and ended over and over, or many
+// ended at once, neither start a goroutine each nor go over every account
+// for each.
 var (
-	conference_ended      = map[string]bool{}
+	conference_ended      = map[string]*conference_end{}
 	conference_ended_lock sync.Mutex
 	conference_ending     bool
 )
 
-// conference_release has the accounts here let go of a room ended, in turn
-// (conference_ended), starting the goroutine that lets them go where none is.
-func conference_release(address string) {
+// conference_release has the accounts here that were of a room ended let go
+// of it, in turn (conference_ended), starting the goroutine that lets them go
+// where none is. A room ended again before its turn adds who it was of.
+func conference_release(address string, ending *conference_end) {
 	conference_ended_lock.Lock()
-	if !conference_ended[address] {
-		conference_ended[address] = true
+	if held := conference_ended[address]; held != nil {
+		for who := range ending.addresses {
+			held.addresses[who] = true
+		}
+		held.periods = append(held.periods, ending.periods...)
+	} else {
+		conference_ended[address] = ending
 		conference_endings.Add(1)
 	}
 	start := !conference_ending
@@ -1633,42 +1764,90 @@ func conference_release(address string) {
 }
 
 // conferences_release lets the accounts here go of each room ended
-// (conference_release), one room at a time, until none is left.
+// (conference_release), those ended since its last pass in one pass, until
+// none is left.
 func conferences_release() {
 	defer xmpp_running.Done()
 	for {
 		conference_ended_lock.Lock()
-		address := ""
-		for ended := range conference_ended {
-			address = ended
-			break
-		}
-		if address == "" {
+		ended := conference_ended
+		if len(ended) == 0 {
 			conference_ending = false
 			conference_ended_lock.Unlock()
 			return
 		}
-		delete(conference_ended, address)
+		conference_ended = map[string]*conference_end{}
 		conference_ended_lock.Unlock()
 		func() {
-			defer conference_endings.Done()
-			guard("room ended", nil, func() { xmpp_room_ended(address) })
+			defer conference_endings.Add(-len(ended))
+			guard("rooms ended", nil, func() { xmpp_rooms_ended(ended) })
 		}()
 	}
 }
 
-// destroy ends the room: everyone in it is told, and it goes, from every
-// account here that kept or bookmarked it too (xmpp_room_ended), apart from
-// the caller's hold of the room, as that goes over every account. A client
-// kept to be put back in it as its user's quiet is lifted is let go of it
-// here, before the room goes (xmpp_unkept), so a quiet lifted meanwhile puts
-// it back in no room made anew. A room that does not persist and goes once
-// empty (forget) has not ended so: a client that bookmarked it makes it again
-// by joining, as it is meant to. Nor, for the accounts' bookmarks and joins,
-// has one never configured (conference_open), which none but its owners can
-// join, each told here: anyone may make one at any address and end it, and an
-// account here that bookmarked the address keeps its bookmark.
+// ending is who the room is of as it ends (conference_end): those in it, and
+// the period from its making until now.
+func (c *conference) ending() *conference_end {
+	e := &conference_end{addresses: map[string]bool{}}
+	for _, o := range c.occupants {
+		if o.bare != "" {
+			e.addresses[xmpp_folded(o.bare)] = true
+		}
+	}
+	end := now()
+	start := conference_made(c.address)
+	if start == 0 {
+		start = end
+	}
+	e.periods = []conference_period{{start: start, end: end}}
+	return e
+}
+
+// conference_made is when the room at an address was made here, or 0 where
+// none is.
+func conference_made(address string) int64 {
+	row, _ := networks_database().row("select created from conferences where address=?", strings.ToLower(address))
+	if row == nil {
+		return 0
+	}
+	return row_int(row, "created")
+}
+
+// conference_belongs reports whether an address belongs to a room of this
+// server's by an act of its own: it made the room and owns it still, or is
+// in it. An affiliation given counts for nothing, an owner's no more than an
+// admin's or member's, as anyone who runs a room can give any of them to an
+// address unasked. A room made before its maker was kept (maker "") is
+// no one's by its ownership.
+func conference_belongs(room string, address string) bool {
+	c := conference_of(room)
+	if c == nil {
+		return false
+	}
+	folded := xmpp_folded(address)
+	belongs := false
+	c.locked(func() {
+		belongs = c.maker != "" && c.maker == folded && c.affiliation(folded) == "owner"
+		for _, o := range c.occupants {
+			belongs = belongs || (o.bare != "" && xmpp_folded(o.bare) == folded)
+		}
+	})
+	return belongs
+}
+
+// destroy ends the room: everyone in it is told, and it goes, from each
+// account here that was of it (conference_end) and kept or bookmarked it
+// too (xmpp_rooms_ended), apart from the caller's hold of the room, as that
+// goes over every account; another account's bookmark of the address stays,
+// as it was not of the room. A client kept to be put back in it as its user's
+// quiet is lifted is let go of it here, before the room goes (xmpp_unkept),
+// so a quiet lifted meanwhile puts it back in no room made anew. A room that
+// does not persist and goes once empty (forget) has not ended so: a client
+// that bookmarked it makes it again by joining, as it is meant to. Nor, for
+// the accounts' bookmarks and joins, has one never configured
+// (conference_open), which none but its owners can join, each told here.
 func (c *conference) destroy(reason string, out *conference_outbox) {
+	ending := c.ending()
 	for _, o := range c.sorted() {
 		for session := range o.sessions {
 			x := `<x xmlns="` + xmpp_ns_muc_user + `"><item affiliation="none" role="none"/><destroy>`
@@ -1681,10 +1860,12 @@ func (c *conference) destroy(reason string, out *conference_outbox) {
 	}
 	c.occupants = map[string]*conference_occupant{}
 	c.config.persistent = false
-	xmpp_unkept(c.address)
+	for _, address := range xmpp_unkept(c.address) {
+		ending.addresses[address] = true
+	}
 	c.forget()
 	if !c.config.locked {
-		conference_release(c.address)
+		conference_release(c.address, ending)
 	}
 }
 

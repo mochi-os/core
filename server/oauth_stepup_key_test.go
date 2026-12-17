@@ -35,7 +35,7 @@ func stepup_env(t *testing.T) {
 	sessions.exec("create table if not exists ceremonies (id text primary key, type text not null, user text not null default '', challenge blob not null, data text not null default '', expires integer not null)")
 	sessions.exec("create table if not exists reauthentication (id text primary key, user text not null, session text not null default '', methods text not null default '', expires integer not null)")
 	sessions.exec("create table if not exists verifications (oauth integer primary key, user text not null, last integer not null default 0)")
-	sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
+	sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', host text not null default '', primary key (user, code))")
 
 	for _, account := range []struct{ uid, subject string }{
 		{"u-attacker", "subject-attacker"},
@@ -54,7 +54,7 @@ func stepup_callback(t *testing.T, uid, subject, challenge string) {
 	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest("GET", "/_/auth/oauth/github/callback", nil)
-	cookie := login_create(uid, "", "")
+	cookie := login_create(uid, "", "", "")
 	c.Request.AddCookie(&http.Cookie{Name: "session", Value: cookie})
 
 	user := &User{UID: uid, Username: uid + "@example.com"}

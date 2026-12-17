@@ -38,6 +38,20 @@ const (
 // above any real subscriber count.
 const broadcast_recipients_maximum = 10000
 
+// broadcast_key_maximum bounds a stream's key in bytes, where it is sent and
+// wherever one arrives: a receiver keeps a position row under the key of every
+// stream it is sent, and the key is unsigned. Every app keys a stream on an
+// entity id or one prefixed, far inside it.
+const broadcast_key_maximum = 256
+
+// broadcast_received_streams_maximum bounds how many streams one peer may hold
+// a position for in a user's app: a position is written before any app handler
+// has accepted its sender (a floor, a skipped event, a handler that returns
+// quietly on a sender it ignores), so a peer naming a new key each time would
+// otherwise add a row every time. Far above the streams one server hosts for
+// one subscriber.
+const broadcast_received_streams_maximum = 10000
+
 // broadcast_skip_for reports whether a sequenced broadcast must be acknowledged
 // without running the app handler: the receiver owns `from` (their DB is the
 // canonical copy a subscriber handler would destroy), or is the excluded actor.
@@ -335,6 +349,17 @@ func system_upgrade_5(db *DB) error {
 	return db.exec_e("update subscribed set since=-1 where subscriber<>'' and since=0")
 }
 
+// system_upgrade_6 writes the marker row (subscriber "") of every stream this
+// host has sent, which broadcast_log_append now writes with a stream's first
+// log row: a send to an empty subscriber list wrote none, and the resync gate
+// read a stream with no marker as open to anyone who named its key. The gate
+// now refuses a stream with no marker, so each one sent before must have its
+// own. It and the statement in it are frozen.
+func system_upgrade_6(db *DB) error {
+	moment := now()
+	return db.exec_e("insert or ignore into subscribed (key, peer, subscriber, updated) select key, peer, '', ? from sequence union select key, peer, '', ? from log", moment, moment)
+}
+
 // A subscription record expires on the same clock as the hard log cap: the gate
 // must never refuse a replay the log can still serve. This is garbage
 // collection, not revocation - subscriber.remove is what revokes.
@@ -365,9 +390,9 @@ func broadcast_subscribed_record(db *DB, key, peer string, subscribers []string,
 		}
 	}
 
-	// Marker row, subscriber "": records that this stream HAS a known set,
-	// separately from who is in it, so a member recorded before the stream's first
-	// send cannot gate it early. The gate refuses an empty subscriber.
+	// Marker row, subscriber "": records that this host has sent the stream,
+	// written with its first log row (broadcast_log_append) and refreshed here
+	// so the expiry below never takes it. The gate refuses an empty subscriber.
 	if !fresh[""] {
 		db.exec("insert into subscribed (key, peer, subscriber, updated) values (?, ?, '', ?) on conflict(key, peer, subscriber) do update set updated = excluded.updated", key, peer, now)
 	}
@@ -384,10 +409,11 @@ func broadcast_subscribed_record(db *DB, key, peer string, subscribers []string,
 
 // broadcast_subscribed_add records a subscriber without sending to them: a
 // member/add broadcast goes to the EXISTING members, so the joiner is absent
-// from the event that admits them and would be refused a resync. Deliberately
-// does not write the marker, so a stream with no sends yet stays fail-open. A
-// new subscriber reads the stream from its head now: what was sent before it
-// joined is not replayed to it.
+// from the event that admits them and would be refused a resync. Does not
+// write the marker: a stream that has sent nothing has nothing to replay, and
+// admits its subscribers from its first send. A new subscriber reads the
+// stream from its head now: what was sent before it joined is not replayed to
+// it.
 func broadcast_subscribed_add(db *DB, key, peer, subscriber string) bool {
 	if key == "" || peer == "" || subscriber == "" {
 		return false
@@ -412,16 +438,16 @@ func broadcast_head(db *DB, key, peer string) int64 {
 }
 
 // broadcast_subscribed_allowed reports whether `subscriber` may read the (key,
-// peer) stream. Fails OPEN until this host has fanned the stream out once
-// - refusing every unmarked stream on an upgraded server would wedge them all.
-// Keyed on the marker row, not on any row existing.
+// peer) stream: one this host has sent, which its marker row records, and that
+// fans out to the subscriber. A stream with no marker has sent nothing and
+// admits no one, whoever names its key.
 func broadcast_subscribed_allowed(db *DB, key, peer, subscriber string) bool {
 	if subscriber == "" {
 		return false
 	}
 	marked, _ := db.exists("select 1 from subscribed where key=? and peer=? and subscriber=''", key, peer)
 	if !marked {
-		return true
+		return false
 	}
 	allowed, _ := db.exists("select 1 from subscribed where key=? and peer=? and subscriber=?", key, peer, subscriber)
 	return allowed
@@ -458,7 +484,7 @@ func broadcast_received_inbound(db *DB, peer, entity, key string, sequence int64
 		return row_int(row, "last")
 	}
 	shared := db.integer64("select coalesce(max(last), 0) from received where sender=? and entity=? and key=?", peer, key, key)
-	if shared <= 0 {
+	if shared <= 0 || !broadcast_received_room(db, peer, entity, key) {
 		return 0
 	}
 	last := min(shared, sequence-1)
@@ -506,10 +532,32 @@ func broadcast_advance_local(db *DB, peer, entity, key string, sequence int64) {
 // called by broadcast_pending_drain_chain so its own advance does not re-enter
 // the drain loop. Keep the SQL in sync with the public advance above.
 func broadcast_advance_local_simple(db *DB, peer, entity, key string, sequence int64) {
+	if !broadcast_received_room(db, peer, entity, key) {
+		debug("Broadcast not keeping a position for (peer=%q, entity=%q, key=%q): the peer holds %d streams", peer, entity, key, broadcast_received_streams_maximum)
+		return
+	}
 	// seen = now() stamps the host-local idle-resync (#165) signal on every
 	// applied broadcast - one chokepoint covering every app and event type.
 	// now() computed in Go, not in SQL, so tests can control it.
 	db.exec("insert into received (sender, entity, key, last, seen) values (?, ?, ?, ?, ?) on conflict(sender, entity, key) do update set last = max(received.last, excluded.last), seen = excluded.seen", peer, entity, key, sequence, now())
+}
+
+// broadcast_received_room reports whether the stream from entity on peer under
+// key may hold a position: it holds one already, or the peer holds fewer than
+// broadcast_received_streams_maximum.
+func broadcast_received_room(db *DB, peer, entity, key string) bool {
+	return broadcast_received_anchored(db, peer, entity, key) || db.integer("select count(*) from received where sender=?", peer) < broadcast_received_streams_maximum
+}
+
+// broadcast_received_expire deletes the positions, and the app's own touches,
+// that nothing has stamped for broadcast_log_age_maximum: past it the origin's
+// log no longer holds what came after them, so a stream that returns asks its
+// start afresh (broadcast_resync_point), and nothing else ever deletes a
+// position. Run on the hourly walk of every app.db (broadcast_pending_stalled).
+func broadcast_received_expire(db *DB) {
+	if err := db.exec_e("delete from received where seen < ?", now()-broadcast_log_age_maximum); err != nil {
+		debug("Broadcast positions not expired: %v", err)
+	}
 }
 
 // broadcast_payload_decode reads a stored broadcast-log payload back, keeping
@@ -587,6 +635,12 @@ func broadcast_log_append(db *DB, key, peer, event string, data []byte) (int64, 
 	}
 	if _, err := tx.Exec("insert into log (key, peer, sequence, event, data, created) values (?, ?, ?, ?, ?, ?)", key, peer, sequence, event, string(data), now()); err != nil {
 		return 0, fmt.Errorf("logging sequence %d of (key=%q, peer=%q): %w", sequence, key, peer, err)
+	}
+	// The stream's marker, whatever the send's subscriber list: the resync gate
+	// admits no one to a stream without it (broadcast_subscribed_allowed), a
+	// joiner recorded by subscriber.add included.
+	if _, err := tx.Exec("insert into subscribed (key, peer, subscriber, updated) values (?, ?, '', ?) on conflict(key, peer, subscriber) do nothing", key, peer, now()); err != nil {
+		return 0, fmt.Errorf("marking (key=%q, peer=%q): %w", key, peer, err)
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
@@ -728,8 +782,7 @@ func api_broadcast_subscriber_remove(t *sl.Thread, fn *sl.Builtin, args sl.Tuple
 // Returns whether a record was actually removed, so a caller can tell a real
 // revocation from a no-op.
 func broadcast_subscribed_remove(db *DB, key, peer, subscriber string) bool {
-	// Never the marker row: deleting it would drop a stream whose members have
-	// all been revoked back to fail-open.
+	// Never the marker row, which records the stream, not a subscriber.
 	if subscriber == "" {
 		return false
 	}
@@ -806,6 +859,9 @@ func api_broadcast_touch(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 	if key == "" {
 		return sl_error(fn, "key must be non-empty")
 	}
+	if len(key) > broadcast_key_maximum {
+		return sl_error(fn, "key over %d bytes", broadcast_key_maximum)
+	}
 
 	user, _ := principal_storage(t)
 	app, _ := t.Local("app").(*App)
@@ -835,6 +891,9 @@ func api_broadcast_advance(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 	}
 	if sender == "" || key == "" {
 		return sl_error(fn, "sender and key must be non-empty")
+	}
+	if len(key) > broadcast_key_maximum {
+		return sl_error(fn, "key over %d bytes", broadcast_key_maximum)
 	}
 	if entity == "" {
 		entity = key
@@ -940,6 +999,9 @@ func broadcast_prepare(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	}
 	if key == "" {
 		return refuse("key must be non-empty")
+	}
+	if len(key) > broadcast_key_maximum {
+		return refuse("key over %d bytes", broadcast_key_maximum)
 	}
 	if !valid(service, "constant") {
 		return refuse("invalid service %q", service)
@@ -1210,6 +1272,9 @@ func (e *Event) broadcast_resync(a *App, av *AppVersion) error {
 	if key == "" || peer == "" {
 		return fmt.Errorf("broadcast/resync requires key and peer")
 	}
+	if len(key) > broadcast_key_maximum {
+		return fmt.Errorf("broadcast/resync key over %d bytes", broadcast_key_maximum)
+	}
 
 	// The requester must be someone this stream fans out to. `key` is the object
 	// entity id, known to every former member and anyone with a share link, so
@@ -1447,6 +1512,9 @@ func (e *Event) broadcast_floor(a *App) error {
 	start := min(event_int64(e.content["start"]), floor-1)
 	if key == "" || peer == "" || floor < 1 {
 		return fmt.Errorf("broadcast/floor requires key, peer, and floor")
+	}
+	if len(key) > broadcast_key_maximum {
+		return fmt.Errorf("broadcast/floor key over %d bytes", broadcast_key_maximum)
 	}
 	if peer != e.peer {
 		info("Event dropping broadcast/floor for peer %q arriving from %q", peer, e.peer)

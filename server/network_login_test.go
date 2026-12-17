@@ -53,6 +53,34 @@ func network_login_begin_request(provider string, body string) *httptest.Respons
 	return w
 }
 
+// TestNetworkLoginBeginIsAStrangers: the server a sign-in names is the
+// visitor's choice, with no user signed in, so what the protocol asks of it
+// is a stranger's request, on the budget for the requests strangers cause,
+// never on the budget the server's own requests to the host draw on.
+func TestNetworkLoginBeginIsAStrangers(t *testing.T) {
+	network_login_env(t)
+	fake := create_mastodon_fake(t)
+	saved_host, saved_provoked := rate_limit_host, rate_limit_provoked
+	rate_limit_host = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1, window: 60}
+	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 100, window: 60}
+	t.Cleanup(func() { rate_limit_host, rate_limit_provoked = saved_host, saved_provoked })
+	// A registration is made with no account, under the host's key alone
+	// (linked.request).
+	address, _ := url.Parse(fake.server.URL)
+	if !rate_limit_host.allow(strings.ToLower(address.Hostname()) + "|") {
+		t.Fatal("CONTROL: the server's own budget for the host was spent before the test spent it")
+	}
+	if w := network_login_begin_request("mastodon", `{"server":"`+fake_host(fake.server)+`"}`); w.Code != http.StatusOK {
+		t.Errorf("THE POINT: a sign-in begun with the server's own budget for the host spent = %d %s", w.Code, w.Body.String())
+	}
+	fake.lock.Lock()
+	registrations := fake.registrations
+	fake.lock.Unlock()
+	if registrations != 1 {
+		t.Errorf("CONTROL: the sign-in registered %d times at the server, want once", registrations)
+	}
+}
+
 // network_login_callback drives the callback with the cookies the browser
 // holds and returns the recorder.
 func network_login_callback(provider string, query string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
@@ -187,7 +215,7 @@ func TestNetworkLoginMastodon(t *testing.T) {
 	if cleared := cookie_named(w, network_login_cookie); cleared == nil || cleared.Value != "" {
 		t.Error("the pending cookie was not cleared")
 	}
-	if left, _ := db_open("db/sessions.db").exists("select 1 from ceremonies where type='network_login' and id=?", pending.Value); left {
+	if left, _ := db_open("db/sessions.db").exists("select 1 from ceremonies where type='network_login' and user='' and id=?", pending.Value); left {
 		t.Error("the pending identity was not spent")
 	}
 	// Presenting the spent cookie again changes nothing.
@@ -236,6 +264,123 @@ func TestNetworkLoginMastodon(t *testing.T) {
 	// A link is not begun here.
 	if w := network_login_begin_request("mastodon", `{"server":"`+host+`","link":true}`); w.Code != http.StatusNotFound {
 		t.Errorf("begin as a link: %d", w.Code)
+	}
+}
+
+// TestNetworkLoginRefusesAHostTheServerDoesNotServe: a Mastodon server
+// registers whatever redirect it is handed, so a sign-in begun anonymously
+// with a forged Host would send the code of whoever approved its consent to
+// the host named, and replace the server's registration that sign-ins under
+// way complete with. On a host the server does not serve the methods list
+// offers no Mastodon sign-in, and the begin is refused with nothing
+// registered, no ceremony stored and the registration left as it was; a link
+// and a step-up begun from such a host are refused too, and no ceremony with
+// no callback is stored.
+func TestNetworkLoginRefusesAHostTheServerDoesNotServe(t *testing.T) {
+	alice := network_login_env(t)
+	fake := create_mastodon_fake(t)
+	host := fake_host(fake.server)
+	clients := func() []map[string]any {
+		rows, _ := db_open("db/networks.db").rows("select id, redirect from clients where host=? and network='mastodon'", host)
+		return rows
+	}
+	ceremonies := func() int {
+		rows, _ := db_open("db/sessions.db").rows("select 1 from ceremonies where type='oauth'")
+		return len(rows)
+	}
+	registrations := func() int {
+		fake.lock.Lock()
+		defer fake.lock.Unlock()
+		return fake.registrations
+	}
+
+	// A sign-in under way on a domain the server serves.
+	if w := network_login_begin_request("mastodon", `{"server":"`+host+`"}`); w.Code != http.StatusOK {
+		t.Fatalf("begin on a served domain: %d %s", w.Code, w.Body.String())
+	}
+	before := clients()
+	if len(before) != 1 || row_string(before[0], "redirect") != "http://example.com/_/auth/oauth/mastodon/callback" {
+		t.Fatalf("registration = %v", before)
+	}
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "http://evil.example/_/auth/oauth/mastodon/begin", strings.NewReader(`{"server":"`+host+`"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Params = gin.Params{{Key: "provider", Value: "mastodon"}}
+	web_oauth_begin(c)
+	if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "unknown_provider") {
+		t.Errorf("THE POINT: a sign-in begun with a forged Host: %d %s, want 404 unknown_provider", w.Code, w.Body.String())
+	}
+	if n := registrations(); n != 1 {
+		t.Errorf("THE POINT: %d registrations after a begin with a forged Host, want the 1 before it", n)
+	}
+	if after := clients(); len(after) != 1 || row_string(after[0], "id") != row_string(before[0], "id") || row_string(after[0], "redirect") != row_string(before[0], "redirect") {
+		t.Errorf("THE POINT: the registration after a begin with a forged Host = %v, want %v", after, before)
+	}
+	if n := ceremonies(); n != 1 {
+		t.Errorf("%d ceremonies after a begin with a forged Host, want the 1 before it", n)
+	}
+
+	offered := func(address string) bool {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("GET", address, nil)
+		web_auth_methods(c)
+		var methods struct {
+			OAuth map[string]bool `json:"oauth"`
+		}
+		json.Unmarshal(w.Body.Bytes(), &methods)
+		return methods.OAuth["mastodon"]
+	}
+	if offered("http://evil.example/_/auth/methods") {
+		t.Error("THE POINT: the methods list offers a Mastodon sign-in on a host the server does not serve")
+	}
+	if !offered("http://example.com/_/auth/methods") {
+		t.Error("the methods list offers no Mastodon sign-in on a served domain")
+	}
+
+	fn := sl.NewBuiltin("test", nil)
+	if _, err := api_account_link(linked_thread_at(alice, "https://evil.example/settings/-/networks/link"), fn, sl.Tuple{sl.String("mastodon")}, linked_kwargs("server", host, "target", "/settings/networks")); !refused(err, "errors.unknown_provider", "") {
+		t.Errorf("THE POINT: a link begun from a host the server does not serve: %v, want unknown_provider", err)
+	}
+	if n := registrations(); n != 1 {
+		t.Errorf("THE POINT: %d registrations after a link from a host the server does not serve, want 1", n)
+	}
+
+	// A step-up through a linked Mastodon sign-in, asked from such a host.
+	db_open("db/users.db").exec("insert into oauth (user, provider, subject, email, verified, name, created) values (?, 'mastodon', ?, ?, 1, 'Alice', ?)", alice.UID, fake.server.URL+"/@alice", alice.Username, now())
+	evil := func() *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", "http://evil.example/settings/-/user/account/oauth/verify/begin", nil)
+		return c
+	}
+	thread := &sl.Thread{}
+	thread.SetLocal("app", &App{id: "internal", internal: &AppVersion{}})
+	thread.SetLocal("user", alice)
+	thread.SetLocal("session", session_hash(login_create(alice.UID, "", "", "")))
+	thread.SetLocal("action", &Action{web: evil()})
+	verify := sl.NewBuiltin("mochi.user.oauth.verify.begin", api_user_oauth_verify_begin)
+	if _, err := api_user_oauth_verify_begin(thread, verify, sl.Tuple{sl.String("mastodon"), sl.String(oauth_challenge(random_alphanumeric(64)))}, nil); !refused(err, "errors.unknown_provider", "") {
+		t.Errorf("THE POINT: a step-up begun from a host the server does not serve: %v, want unknown_provider", err)
+	}
+	if n := registrations(); n != 1 {
+		t.Errorf("THE POINT: %d registrations after a step-up from a host the server does not serve, want 1", n)
+	}
+
+	// Every builtin refuses a network provider on such a host before it
+	// stores a ceremony, so the last guard, on storing one with no callback,
+	// is asked directly.
+	state, st := oauth_ceremony_prepare(evil(), "mastodon", alice.UID, "/settings/networks", "account", "", "", "")
+	if st.Redirect != "" {
+		t.Fatalf("a Mastodon ceremony prepared on a host the server does not serve returns to %q", st.Redirect)
+	}
+	st.Consent = "http://" + host + "/oauth/authorize"
+	if _, _, err := oauth_ceremony_begin(evil(), oauth_providers()["mastodon"], "mastodon", alice.UID, state, st); !refused(err, "errors.unknown_provider", "") {
+		t.Errorf("THE POINT: a ceremony with no callback began: %v, want unknown_provider", err)
+	}
+	if n := ceremonies(); n != 1 {
+		t.Errorf("THE POINT: %d ceremonies after the refusals on a host the server does not serve, want the 1 before them", n)
 	}
 }
 
@@ -669,13 +814,13 @@ func TestNetworkStepUpMastodon(t *testing.T) {
 	sessions := db_open("db/sessions.db")
 	sessions.exec("create table if not exists reauthentication (id text primary key, user text not null, session text not null default '', methods text not null default '', expires integer not null)")
 	sessions.exec("create table if not exists verifications (oauth integer not null, user text not null, last integer not null, primary key (oauth, user))")
-	sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
+	sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', host text not null default '', primary key (user, code))")
 	fake := create_mastodon_fake(t)
 	host := fake_host(fake.server)
 	// The browser whose session begins every step-up here, and another live
 	// session of the same user.
-	browser := &http.Cookie{Name: "session", Value: login_create(alice.UID, "", "")}
-	stranger := &http.Cookie{Name: "session", Value: login_create(alice.UID, "", "")}
+	browser := &http.Cookie{Name: "session", Value: login_create(alice.UID, "", "", "")}
+	stranger := &http.Cookie{Name: "session", Value: login_create(alice.UID, "", "", "")}
 	began := session_hash(browser.Value)
 
 	begin := func(challenge string) (string, error) {
@@ -729,6 +874,10 @@ func TestNetworkStepUpMastodon(t *testing.T) {
 		t.Error("a step-up through an unlinked Mastodon account began")
 	}
 	db_open("db/users.db").exec("insert into oauth (user, provider, subject, email, verified, name, created) values (?, 'mastodon', ?, ?, 1, 'Alice', ?)", alice.UID, fake.server.URL+"/@alice", alice.Username, now())
+	// Another domain's registration on the server, read before the one the
+	// step-up makes (its redirect sorts first): the token is revoked with the
+	// registration it was issued to.
+	db_open("db/networks.db").exec("insert into clients (host, network, redirect, id, secret, created) values (?, 'mastodon', 'http://another.example/_/auth/oauth/mastodon/callback', 'cid-other', 'sec-other', 1)", host)
 
 	// The linked account consents on its own server, and its consent, finished
 	// in the browser whose session began the step-up, proves the user there.
@@ -908,8 +1057,9 @@ func network_login_mobile_return(t *testing.T, w *httptest.ResponseRecorder) url
 
 // network_login_mobile_token runs a native app's sign-in with the fake's
 // account through its callback, page and exchange, and answers the exchange's
-// body for an identity nobody holds.
-func network_login_mobile_token(t *testing.T, fake *mastodon_fake) (int, string, string) {
+// body for an identity nobody holds, and the app's verifier, which the token
+// is bound to.
+func network_login_mobile_token(t *testing.T, fake *mastodon_fake) (int, string, string, string) {
 	t.Helper()
 	verifier := random_alphanumeric(64)
 	state, _ := network_login_mobile_begin(t, fake, verifier)
@@ -924,7 +1074,7 @@ func network_login_mobile_token(t *testing.T, fake *mastodon_fake) (int, string,
 	if !answer.Pending {
 		answer.Network = ""
 	}
-	return w.Code, answer.Network, answer.Token
+	return w.Code, answer.Network, answer.Token, verifier
 }
 
 // network_login_post drives a login completion handler with a JSON body, as
@@ -943,11 +1093,11 @@ func network_login_post(handler gin.HandlerFunc, path string, body map[string]an
 }
 
 // network_login_verify signs username in by an emailed code, the login
-// carrying network as a native app's does.
-func network_login_verify(username string, network string) *httptest.ResponseRecorder {
+// carrying network and its proof as a native app's does.
+func network_login_verify(username string, network string, proof string) *httptest.ResponseRecorder {
 	code := random_alphanumeric(16)
 	db_open("db/sessions.db").exec("insert into codes (code, username, expires) values (?, ?, ?)", code, username, now()+600)
-	return network_login_post(web_login_verify, "/_/auth/verify", map[string]any{"code": code, "network": network})
+	return network_login_post(web_login_verify, "/_/auth/verify", map[string]any{"code": code, "network": network, "proof": proof})
 }
 
 // TestNetworkLoginMobileNewIdentity: a native app signs in with a Mastodon
@@ -965,7 +1115,7 @@ func TestNetworkLoginMobileNewIdentity(t *testing.T) {
 	sessions := db_open("db/sessions.db")
 	users := db_open("db/users.db")
 	waiting := func() int {
-		rows, _ := sessions.rows("select 1 from ceremonies where type='network_login'")
+		rows, _ := sessions.rows("select 1 from ceremonies where type='network_login' and user=''")
 		return len(rows)
 	}
 
@@ -1021,15 +1171,16 @@ func TestNetworkLoginMobileNewIdentity(t *testing.T) {
 	}
 
 	// CONTROL: a login without the token joins nothing.
-	if w := network_login_verify(alice.Username, ""); w.Code != http.StatusOK {
+	if w := network_login_verify(alice.Username, "", ""); w.Code != http.StatusOK {
 		t.Fatalf("a login without the token: %d %s", w.Code, w.Body.String())
 	}
 	if has, _ := users.exists("select 1 from oauth where provider='mastodon'"); has || waiting() != 1 {
 		t.Fatal("a login without the token joined the identity")
 	}
 
-	// The login carrying it joins the identity to the user it proves.
-	if w := network_login_verify(alice.Username, answer.Token); w.Code != http.StatusOK {
+	// The login carrying it, with the app's verifier, joins the identity to
+	// the user it proves.
+	if w := network_login_verify(alice.Username, answer.Token, verifier); w.Code != http.StatusOK {
 		t.Fatalf("the login carrying the token: %d %s", w.Code, w.Body.String())
 	}
 	row, _ := users.row("select user, subject, email, verified from oauth where provider='mastodon'")
@@ -1048,7 +1199,7 @@ func TestNetworkLoginMobileNewIdentity(t *testing.T) {
 	// even once alice no longer holds the identity.
 	users.exec("delete from oauth")
 	root := user_by_uid("u-root")
-	if w := network_login_verify(root.Username, answer.Token); w.Code != http.StatusOK {
+	if w := network_login_verify(root.Username, answer.Token, verifier); w.Code != http.StatusOK {
 		t.Fatalf("root's login: %d %s", w.Code, w.Body.String())
 	}
 	if has, _ := users.exists("select 1 from oauth"); has || len(accounts_network(root, "mastodon")) != 0 {
@@ -1057,12 +1208,12 @@ func TestNetworkLoginMobileNewIdentity(t *testing.T) {
 
 	// A token past its lifetime joins nothing.
 	users.exec("delete from oauth")
-	status, network, token := network_login_mobile_token(t, fake)
+	status, network, token, proof := network_login_mobile_token(t, fake)
 	if status != http.StatusOK || network != "mastodon" {
 		t.Fatalf("a second new identity's exchange: %d %q", status, network)
 	}
 	sessions.exec("update ceremonies set expires=? where id=?", now()-1, token)
-	network_login_verify(alice.Username, token)
+	network_login_verify(alice.Username, token, proof)
 	if has, _ := users.exists("select 1 from oauth where provider='mastodon'"); has {
 		t.Error("THE POINT: a token past its lifetime joined the identity")
 	}
@@ -1109,10 +1260,11 @@ func TestNetworkLoginMobileKnownIdentity(t *testing.T) {
 	// With nothing else required the exchange signs her in, and a pending
 	// Bluesky identity the app carries joins her.
 	users.exec("update users set methods='oauth' where uid=?", alice.UID)
-	carried := network_login_keep(map[string]any{"kind": "bluesky", "subject": "did:plc:carried", "profile": linked_profile{ID: "did:plc:carried", Address: "carried.example", Name: "Carried"}, "data": map[string]any{"token": "t"}})
+	earlier := random_alphanumeric(64)
+	carried := network_login_bound_keep("did:plc:carried", earlier)
 	state, _ = network_login_mobile_begin(t, fake, verifier)
 	code := oauth_confirm_code(t, oauth_confirm_request(oauth_confirm_page(t, network_login_callback("mastodon", "state="+state+"&code=code-1"))))
-	w = network_login_post(web_oauth_exchange, "/_/auth/oauth/exchange", map[string]any{"code": code, "verifier": verifier, "network": carried})
+	w = network_login_post(web_oauth_exchange, "/_/auth/oauth/exchange", map[string]any{"code": code, "verifier": verifier, "network": carried, "proof": earlier})
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"has_identity":true`) || signed() != 1 {
 		t.Fatalf("THE POINT: the exchange for a known identity: %d %s, %d sessions", w.Code, w.Body.String(), signed())
 	}
@@ -1289,11 +1441,11 @@ func TestNetworkLoginMobileSignupClosed(t *testing.T) {
 	users := db_open("db/users.db")
 	setting_set("signup_enabled", "false")
 
-	status, network, token := network_login_mobile_token(t, fake)
+	status, network, token, proof := network_login_mobile_token(t, fake)
 	if status != http.StatusOK || network != "mastodon" || token == "" {
 		t.Fatalf("the exchange with sign-up closed: %d %q", status, network)
 	}
-	w := network_login_verify("new@example.com", token)
+	w := network_login_verify("new@example.com", token, proof)
 	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "signup_disabled") {
 		t.Fatalf("THE POINT: a new user's login with sign-up closed: %d %s", w.Code, w.Body.String())
 	}
@@ -1304,7 +1456,7 @@ func TestNetworkLoginMobileSignupClosed(t *testing.T) {
 		t.Fatal("THE POINT: the refused login joined the identity")
 	}
 	// The identity still waits, and an existing user's login adds it.
-	if w := network_login_verify(alice.Username, token); w.Code != http.StatusOK {
+	if w := network_login_verify(alice.Username, token, proof); w.Code != http.StatusOK {
 		t.Fatalf("alice's login: %d %s", w.Code, w.Body.String())
 	}
 	if holder, _ := users.row("select user from oauth where provider='mastodon'"); row_string(holder, "user") != alice.UID {
@@ -1312,62 +1464,664 @@ func TestNetworkLoginMobileSignupClosed(t *testing.T) {
 	}
 }
 
-// TestNetworkLoginCarriedByEveryLogin: the token a native app holds joins its
-// identity whichever factor the login that follows completes with - an emailed
-// code, the authenticator, a recovery code, the factor a partial login still
-// asked for, or another provider's exchange - as the browser's cookie does.
-func TestNetworkLoginCarriedByEveryLogin(t *testing.T) {
+// network_login_bound_keep keeps a pending Bluesky identity for subject bound
+// to the challenge of verifier, as a native app's exchange keeps it, and
+// answers its token.
+func network_login_bound_keep(subject string, verifier string) string {
+	return network_login_keep(map[string]any{"kind": "bluesky", "subject": subject, "profile": linked_profile{ID: subject, Address: "bound.example", Name: "Bound"}, "data": map[string]any{"token": "t"}, "challenge": oauth_challenge(verifier)})
+}
+
+// TestNetworkLoginMobileBoundToken: a native app's exchange, which names
+// nothing but its code and verifier, is answered a token bound to the
+// challenge the verifier proved. A login carrying the token alone, or beside
+// another verifier, is refused and leaves the identity waiting; the token set
+// as a browser's cookie joins nothing and leaves it waiting too; beside the
+// verifier it joins the user the login proves. A browser's own pending
+// identity, which has no verifier, joins by its cookie.
+func TestNetworkLoginMobileBoundToken(t *testing.T) {
 	alice := network_login_env(t)
+	load_core_labels()
+	fake := create_mastodon_fake(t)
+	users := db_open("db/users.db")
+	waiting := func(token string) bool {
+		held, _ := db_open("db/sessions.db").exists("select 1 from ceremonies where type='network_login' and user='' and id=?", token)
+		return held
+	}
+	joined := func() bool {
+		holder, _ := users.row("select user from oauth where provider='mastodon'")
+		return row_string(holder, "user") == alice.UID
+	}
+	attempt := func(token string, proof string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+		code := random_alphanumeric(16)
+		db_open("db/sessions.db").exec("insert into codes (code, username, expires) values (?, ?, ?)", code, alice.Username, now()+600)
+		body := map[string]any{"code": code}
+		if token != "" {
+			body["network"] = token
+			body["proof"] = proof
+		}
+		return network_login_post(web_login_verify, "/_/auth/verify", body, cookies...)
+	}
+	login := func(token string, proof string, cookies ...*http.Cookie) {
+		t.Helper()
+		if w := attempt(token, proof, cookies...); w.Code != http.StatusOK {
+			t.Fatalf("CONTROL: the login: %d %s", w.Code, w.Body.String())
+		}
+	}
+
+	verifier := random_alphanumeric(64)
+	state, _ := network_login_mobile_begin(t, fake, verifier)
+	code := oauth_confirm_code(t, oauth_confirm_request(oauth_confirm_page(t, network_login_callback("mastodon", "state="+state+"&code=code-1"))))
+	w := oauth_exchange_request(code, verifier, "")
+	var answer struct {
+		Pending bool   `json:"pending"`
+		Network string `json:"network"`
+		Token   string `json:"token"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &answer)
+	if w.Code != http.StatusOK || !answer.Pending || answer.Network != "mastodon" || answer.Token == "" {
+		t.Fatalf("the exchange: %d %s", w.Code, w.Body.String())
+	}
+
+	network_login_proof_refused(t, attempt(answer.Token, ""), "Mastodon")
+	if joined() || !waiting(answer.Token) {
+		t.Fatalf("THE POINT: the bound token presented alone: joined %v, waiting %v", joined(), waiting(answer.Token))
+	}
+	network_login_proof_refused(t, attempt(answer.Token, random_alphanumeric(64)), "Mastodon")
+	if joined() || !waiting(answer.Token) {
+		t.Fatalf("THE POINT: the bound token beside another verifier: joined %v, waiting %v", joined(), waiting(answer.Token))
+	}
+	login("", "", &http.Cookie{Name: network_login_cookie, Value: answer.Token})
+	if joined() || !waiting(answer.Token) {
+		t.Fatalf("THE POINT: the bound token set as a browser's cookie: joined %v, waiting %v", joined(), waiting(answer.Token))
+	}
+	login(answer.Token, verifier)
+	if !joined() || waiting(answer.Token) {
+		t.Fatalf("THE POINT: the bound token beside its verifier: joined %v, waiting %v", joined(), waiting(answer.Token))
+	}
+
+	// CONTROL: a browser's own pending identity, kept as the callback keeps
+	// it, with no challenge, joins by its cookie alone.
+	users.exec("delete from oauth")
+	browser := network_login_keep(map[string]any{"kind": "mastodon", "subject": fake.server.URL + "/@alice", "profile": linked_profile{ID: fake.server.URL + "/@alice", Address: "@alice@" + fake_host(fake.server), Name: "Alice"}, "data": map[string]any{"token": "mtok"}, "target": ""})
+	login("", "", &http.Cookie{Name: network_login_cookie, Value: browser})
+	if !joined() || waiting(browser) {
+		t.Errorf("THE POINT: a browser's pending identity by its cookie: joined %v, waiting %v", joined(), waiting(browser))
+	}
+}
+
+// TestNetworkLoginExchangeKeepsNoUnboundToken: an exchange with no challenge
+// to bind the identity to keeps nothing, rather than a token good alone.
+func TestNetworkLoginExchangeKeepsNoUnboundToken(t *testing.T) {
+	network_login_env(t)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "http://example.com/_/auth/oauth/exchange", nil)
+	network_login_exchange(c, map[string]any{"kind": "bluesky", "subject": "did:plc:unbound", "profile": linked_profile{ID: "did:plc:unbound"}, "data": map[string]any{"token": "t"}}, "")
+	kept, _ := db_open("db/sessions.db").exists("select 1 from ceremonies where type='network_login'")
+	if w.Code != http.StatusInternalServerError || kept || strings.Contains(w.Body.String(), "token") {
+		t.Errorf("THE POINT: an exchange with no challenge: %d %s, kept %v", w.Code, w.Body.String(), kept)
+	}
+}
+
+// network_login_proof_refused fails the test unless w refuses a login whose
+// bound token came without its proof, saying in English to update the app to
+// finish signing in with the account on network.
+func network_login_proof_refused(t *testing.T, w *httptest.ResponseRecorder, network string) {
+	t.Helper()
+	var answer struct {
+		Error   string `json:"error"`
+		Message string `json:"message"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &answer)
+	want := "Update the app to finish signing in with your " + network + " account."
+	if w.Code != http.StatusForbidden || answer.Error != "app_update_required" || answer.Message != want {
+		t.Errorf("THE POINT: a login carrying a bound token without its proof: %d %s, want 403 app_update_required %q", w.Code, w.Body.String(), want)
+	}
+}
+
+// network_login_proof_waiting reports whether the pending identity token
+// names is still waiting.
+func network_login_proof_waiting(token string) bool {
+	held, _ := db_open("db/sessions.db").exists("select 1 from ceremonies where type='network_login' and user='' and id=?", token)
+	return held
+}
+
+// TestNetworkLoginProofCarriedByEveryLogin: whichever factor the login that
+// follows completes with - an emailed code, the authenticator, a recovery
+// code, the factor a partial login still asked for, or another provider's
+// exchange - a login carrying a bound token without its proof, or beside
+// another verifier, is refused before anyone is signed in, saying to update
+// the app, and the identity waits on; beside its proof it joins.
+func TestNetworkLoginProofCarriedByEveryLogin(t *testing.T) {
+	alice := network_login_env(t)
+	load_core_labels()
 	users := db_open("db/users.db")
 	sessions := db_open("db/sessions.db")
+	signed := func() int {
+		rows, _ := sessions.rows("select 1 from sessions where user=?", alice.UID)
+		return len(rows)
+	}
 	users.exec("create table if not exists totp (user text primary key, secret text not null, verified integer not null default 0, used integer not null default 0, created integer not null)")
 	users.exec("create table if not exists recovery (id integer primary key, user text not null, hash text not null, created integer not null default 0)")
 	users.exec("update users set methods='' where uid=?", alice.UID)
 	users.exec("insert into totp (user, secret, verified, created) values (?, 'JBSWY3DPEHPK3PXP', 1, 1)", alice.UID)
-	pending := func(subject string) string {
-		return network_login_keep(map[string]any{"kind": "bluesky", "subject": subject, "profile": linked_profile{ID: subject, Address: "carried.example", Name: "Carried"}, "data": map[string]any{"token": "t"}})
-	}
 
 	for _, login := range []struct {
 		name string
-		run  func(token string) *httptest.ResponseRecorder
+		run  func(token string, proof string) *httptest.ResponseRecorder
 	}{
-		{"emailed code", func(token string) *httptest.ResponseRecorder {
-			return network_login_verify(alice.Username, token)
+		{"emailed code", func(token string, proof string) *httptest.ResponseRecorder {
+			code := random_alphanumeric(16)
+			sessions.exec("insert into codes (code, username, expires) values (?, ?, ?)", code, alice.Username, now()+600)
+			return network_login_post(web_login_verify, "/_/auth/verify", map[string]any{"code": code, "network": token, "proof": proof})
 		}},
-		{"authenticator", func(token string) *httptest.ResponseRecorder {
+		{"authenticator", func(token string, proof string) *httptest.ResponseRecorder {
 			users.exec("update totp set used=0 where user=?", alice.UID)
 			code, _ := totp.GenerateCode("JBSWY3DPEHPK3PXP", time.Unix(now(), 0))
-			return network_login_post(web_auth_totp, "/_/auth/totp", map[string]any{"email": alice.Username, "code": code, "network": token})
+			return network_login_post(web_auth_totp, "/_/auth/totp", map[string]any{"email": alice.Username, "code": code, "network": token, "proof": proof})
 		}},
-		{"recovery code", func(token string) *httptest.ResponseRecorder {
+		{"recovery code", func(token string, proof string) *httptest.ResponseRecorder {
 			hash, _ := bcrypt.GenerateFromPassword([]byte("RECOVERY1"), bcrypt.DefaultCost)
 			users.exec("insert into recovery (user, hash, created) values (?, ?, 1)", alice.UID, string(hash))
-			return network_login_post(web_recovery_login, "/_/auth/recovery", map[string]any{"username": alice.Username, "code": "RECOVERY1", "network": token})
+			return network_login_post(web_recovery_login, "/_/auth/recovery", map[string]any{"username": alice.Username, "code": "RECOVERY1", "network": token, "proof": proof})
 		}},
-		{"partial login", func(token string) *httptest.ResponseRecorder {
+		{"partial login", func(token string, proof string) *httptest.ResponseRecorder {
 			partial := random_alphanumeric(32)
 			partial_create(sessions, partial, alice.UID, "passkey", "email", now()+300)
 			code := random_alphanumeric(16)
 			sessions.exec("insert into codes (code, username, expires) values (?, ?, ?)", code, alice.Username, now()+600)
-			return network_login_post(web_auth_mfa, "/_/auth/methods", map[string]any{"partial": partial, "email_code": code, "network": token})
+			return network_login_post(web_auth_mfa, "/_/auth/methods", map[string]any{"partial": partial, "email_code": code, "network": token, "proof": proof})
 		}},
-		{"exchange", func(token string) *httptest.ResponseRecorder {
+		{"exchange", func(token string, proof string) *httptest.ResponseRecorder {
 			verifier := random_alphanumeric(64)
 			code, _ := oauth_mobile_store(oauth_challenge(verifier), map[string]any{"login": alice.UID})
-			return network_login_post(web_oauth_exchange, "/_/auth/oauth/exchange", map[string]any{"code": code, "verifier": verifier, "network": token})
+			return network_login_post(web_oauth_exchange, "/_/auth/oauth/exchange", map[string]any{"code": code, "verifier": verifier, "network": token, "proof": proof})
 		}},
 	} {
 		t.Run(login.name, func(t *testing.T) {
-			subject := "did:plc:" + strings.ReplaceAll(login.name, " ", "")
-			token := pending(subject)
-			w := login.run(token)
-			if w.Code != http.StatusOK || strings.Contains(w.Body.String(), `"mfa"`) {
-				t.Fatalf("CONTROL: the login by %s: %d %s", login.name, w.Code, w.Body.String())
+			subject := "did:plc:bound" + strings.ReplaceAll(login.name, " ", "")
+			verifier := random_alphanumeric(64)
+			token := network_login_bound_keep(subject, verifier)
+			holder := func() string {
+				row, _ := users.row("select user from oauth where provider='bluesky' and subject=?", subject)
+				return row_string(row, "user")
 			}
-			if holder, _ := users.row("select user from oauth where provider='bluesky' and subject=?", subject); row_string(holder, "user") != alice.UID {
-				t.Errorf("THE POINT: the login by %s did not join the identity its token names: %v", login.name, holder)
+			for _, wrong := range []string{"", random_alphanumeric(64)} {
+				before := signed()
+				network_login_proof_refused(t, login.run(token, wrong), "Bluesky")
+				if signed() != before {
+					t.Errorf("THE POINT: the login by %s with proof %q signed alice in", login.name, wrong)
+				}
+				if holder() != "" {
+					t.Fatalf("THE POINT: the login by %s joined the bound token with proof %q", login.name, wrong)
+				}
+				if !network_login_proof_waiting(token) {
+					t.Fatalf("THE POINT: the login by %s with proof %q spent the identity", login.name, wrong)
+				}
+			}
+			before := signed()
+			if w := login.run(token, verifier); w.Code != http.StatusOK || strings.Contains(w.Body.String(), `"mfa"`) || signed() != before+1 {
+				t.Fatalf("CONTROL: the login by %s with the proof: %d %s, %d sessions after %d", login.name, w.Code, w.Body.String(), signed(), before)
+			}
+			if holder() != alice.UID || network_login_proof_waiting(token) {
+				t.Errorf("THE POINT: the login by %s did not join the bound token beside its proof", login.name)
 			}
 		})
+	}
+}
+
+// TestNetworkLoginProofRefusedBeforeSignup: a login by an emailed code for an
+// address with no account, carrying a bound token without its proof or beside
+// another verifier, is refused before the code is spent or the account made,
+// and the identity waits on; beside its proof the account is made and the
+// identity joins it. A carried token naming nothing, or a pending identity
+// bound to no challenge, is no reason to refuse.
+func TestNetworkLoginProofRefusedBeforeSignup(t *testing.T) {
+	network_login_env(t)
+	load_core_labels()
+	users := db_open("db/users.db")
+	sessions := db_open("db/sessions.db")
+	account := func(address string) string {
+		row, _ := users.row("select uid from users where username=?", address)
+		return row_string(row, "uid")
+	}
+	holder := func(subject string) string {
+		row, _ := users.row("select user from oauth where provider='bluesky' and subject=?", subject)
+		return row_string(row, "user")
+	}
+	signup := func(address string, token string, proof string) (*httptest.ResponseRecorder, string) {
+		code := random_alphanumeric(16)
+		sessions.exec("insert into codes (code, username, expires) values (?, ?, ?)", code, address, now()+600)
+		return network_login_post(web_login_verify, "/_/auth/verify", map[string]any{"code": code, "network": token, "proof": proof}), code
+	}
+
+	verifier := random_alphanumeric(64)
+	token := network_login_bound_keep("did:plc:signup", verifier)
+	for _, wrong := range []string{"", random_alphanumeric(64)} {
+		w, code := signup("new@example.com", token, wrong)
+		network_login_proof_refused(t, w, "Bluesky")
+		if account("new@example.com") != "" {
+			t.Fatalf("THE POINT: the refused login with proof %q made the account", wrong)
+		}
+		if kept, _ := sessions.exists("select 1 from codes where code=?", code); !kept {
+			t.Errorf("THE POINT: the refused login with proof %q spent the emailed code", wrong)
+		}
+		if holder("did:plc:signup") != "" || !network_login_proof_waiting(token) {
+			t.Fatalf("THE POINT: the refused login with proof %q joined or spent the identity", wrong)
+		}
+	}
+	if w, _ := signup("new@example.com", token, verifier); w.Code != http.StatusOK || account("new@example.com") == "" {
+		t.Fatalf("CONTROL: the login with the proof: %d %s", w.Code, w.Body.String())
+	}
+	if holder("did:plc:signup") != account("new@example.com") || network_login_proof_waiting(token) {
+		t.Errorf("THE POINT: the login with the proof did not join the identity to the account it made: %q", holder("did:plc:signup"))
+	}
+
+	// CONTROL: a token naming nothing signs up as a login without one does.
+	if w, _ := signup("unknown@example.com", random_alphanumeric(32), ""); w.Code != http.StatusOK || account("unknown@example.com") == "" {
+		t.Errorf("CONTROL: a login carrying a token naming nothing: %d %s", w.Code, w.Body.String())
+	}
+	// CONTROL: an identity bound to no challenge joins with no proof.
+	unbound := network_login_keep(map[string]any{"kind": "bluesky", "subject": "did:plc:unbound", "profile": linked_profile{ID: "did:plc:unbound", Address: "unbound.example", Name: "Unbound"}, "data": map[string]any{"token": "t"}})
+	if w, _ := signup("unbound@example.com", unbound, ""); w.Code != http.StatusOK || account("unbound@example.com") == "" {
+		t.Fatalf("CONTROL: a login carrying an unbound identity: %d %s", w.Code, w.Body.String())
+	}
+	if holder("did:plc:unbound") != account("unbound@example.com") {
+		t.Errorf("CONTROL: the unbound identity did not join: %q", holder("did:plc:unbound"))
+	}
+}
+
+// TestNetworkLoginProofCarriedByPasskey: a passkey sign-in carrying a bound
+// token without its proof, or beside another verifier, is refused before
+// anyone is signed in, and the identity waits on; beside its proof it joins,
+// as every other login does.
+func TestNetworkLoginProofCarriedByPasskey(t *testing.T) {
+	load_core_labels()
+	thread := passkey_test_thread(t)
+	passkey := passkey_test_kept(t, thread)
+	users := db_open("db/users.db")
+	users.exec("update users set methods='passkey' where uid='u-passkey'")
+	signin := func(token string, proof string) *httptest.ResponseRecorder {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest("POST", passkey_test_site+"/_/auth/passkey/begin", nil)
+		web_passkey_login_begin(c)
+		var begun struct {
+			Ceremony string `json:"ceremony"`
+		}
+		if err := json.Unmarshal(recorder.Body.Bytes(), &begun); err != nil || begun.Ceremony == "" {
+			t.Fatalf("sign-in did not begin: %d %s", recorder.Code, recorder.Body.String())
+		}
+		assertion := passkey_test_assertion(t, passkey, passkey_test_challenge(t, begun.Ceremony), passkey_test_android, "mochi.example", "u-passkey")
+		assertion["ceremony"] = begun.Ceremony
+		assertion["network"] = token
+		assertion["proof"] = proof
+		body, _ := json.Marshal(assertion)
+		recorder = httptest.NewRecorder()
+		c, _ = gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest("POST", passkey_test_site+"/_/auth/passkey/finish", strings.NewReader(string(body)))
+		web_passkey_login_finish(c)
+		return recorder
+	}
+	holder := func() string {
+		row, _ := users.row("select user from oauth where provider='bluesky' and subject='did:plc:boundpasskey'")
+		return row_string(row, "user")
+	}
+
+	signed := func() int {
+		rows, _ := db_open("db/sessions.db").rows("select 1 from sessions where user='u-passkey'")
+		return len(rows)
+	}
+
+	verifier := random_alphanumeric(64)
+	token := network_login_bound_keep("did:plc:boundpasskey", verifier)
+	for _, wrong := range []string{"", random_alphanumeric(64)} {
+		before := signed()
+		network_login_proof_refused(t, signin(token, wrong), "Bluesky")
+		if signed() != before {
+			t.Errorf("THE POINT: the passkey sign-in with proof %q signed the user in", wrong)
+		}
+		if holder() != "" || !network_login_proof_waiting(token) {
+			t.Fatalf("THE POINT: the passkey sign-in with proof %q joined or spent the bound token", wrong)
+		}
+	}
+	before := signed()
+	if w := signin(token, verifier); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "has_identity") || signed() != before+1 {
+		t.Fatalf("CONTROL: the passkey sign-in with the proof: %d %s, %d sessions after %d", w.Code, w.Body.String(), signed(), before)
+	}
+	if holder() != "u-passkey" || network_login_proof_waiting(token) {
+		t.Error("THE POINT: the passkey sign-in did not join the bound token beside its proof")
+	}
+}
+
+// TestNetworkLoginAnswersJoined: a login carrying a pending network identity
+// that joins nobody - past its lifetime, already spent, or held by another
+// user - still signs the user in, and its answer says joined false, so a
+// native app can tell them the account was not added; one that joins answers
+// joined true and the account is linked; one carrying none answers no joined
+// at all. An emailed code's login and the exchange answer alike, and so does
+// a browser's login by its cookie.
+func TestNetworkLoginAnswersJoined(t *testing.T) {
+	alice := network_login_env(t)
+	load_core_labels()
+	users := db_open("db/users.db")
+	sessions := db_open("db/sessions.db")
+	signed := func() int {
+		rows, _ := sessions.rows("select 1 from sessions where user=?", alice.UID)
+		return len(rows)
+	}
+	holder := func(subject string) string {
+		row, _ := users.row("select user from oauth where provider='bluesky' and subject=?", subject)
+		return row_string(row, "user")
+	}
+	linked := func(subject string) bool {
+		for _, row := range accounts_network(alice, "bluesky") {
+			if data, _ := row["data"].(map[string]any); data["id"] == subject {
+				return true
+			}
+		}
+		return false
+	}
+	// answer fails the test unless w signed alice in, one session more than
+	// before, and answers its joined key and whether it has one.
+	answer := func(t *testing.T, w *httptest.ResponseRecorder, before int) (any, bool) {
+		t.Helper()
+		var body map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != http.StatusOK || body["has_identity"] != true || signed() != before+1 {
+			t.Fatalf("THE POINT: the login did not sign alice in: %d %s, %d sessions after %d", w.Code, w.Body.String(), signed(), before)
+		}
+		joined, present := body["joined"]
+		return joined, present
+	}
+
+	for _, login := range []struct {
+		name string
+		run  func(body map[string]any, cookies ...*http.Cookie) *httptest.ResponseRecorder
+	}{
+		{"emailed code", func(body map[string]any, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+			code := random_alphanumeric(16)
+			sessions.exec("insert into codes (code, username, expires) values (?, ?, ?)", code, alice.Username, now()+600)
+			body["code"] = code
+			return network_login_post(web_login_verify, "/_/auth/verify", body, cookies...)
+		}},
+		{"exchange", func(body map[string]any, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+			verifier := random_alphanumeric(64)
+			code, _ := oauth_mobile_store(oauth_challenge(verifier), map[string]any{"login": alice.UID})
+			body["code"] = code
+			body["verifier"] = verifier
+			return network_login_post(web_oauth_exchange, "/_/auth/oauth/exchange", body, cookies...)
+		}},
+	} {
+		t.Run(login.name, func(t *testing.T) {
+			name := strings.ReplaceAll(login.name, " ", "")
+			verifier := random_alphanumeric(64)
+			carrying := func(token string) map[string]any {
+				return map[string]any{"network": token, "proof": verifier}
+			}
+
+			// None carried: no joined.
+			before := signed()
+			if joined, present := answer(t, login.run(map[string]any{}), before); present {
+				t.Errorf("THE POINT: the login by %s carrying no identity answered joined %v", login.name, joined)
+			}
+
+			// Past its lifetime: signed in, not joined.
+			expired := "did:plc:expired" + name
+			token := network_login_bound_keep(expired, verifier)
+			sessions.exec("update ceremonies set expires=? where id=?", now()-1, token)
+			before = signed()
+			if joined, present := answer(t, login.run(carrying(token)), before); !present || joined != false {
+				t.Errorf("THE POINT: the login by %s carrying an expired identity answered joined %v (present %v), want false", login.name, joined, present)
+			}
+			if holder(expired) != "" || linked(expired) {
+				t.Errorf("the login by %s joined an expired identity", login.name)
+			}
+
+			// Waiting: joined, and the account linked.
+			live := "did:plc:live" + name
+			token = network_login_bound_keep(live, verifier)
+			before = signed()
+			if joined, present := answer(t, login.run(carrying(token)), before); !present || joined != true {
+				t.Errorf("THE POINT: the login by %s carrying a waiting identity answered joined %v (present %v), want true", login.name, joined, present)
+			}
+			if holder(live) != alice.UID || !linked(live) {
+				t.Errorf("THE POINT: the login by %s did not join the waiting identity: held by %q, linked %v", login.name, holder(live), linked(live))
+			}
+
+			// Spent by that login, and carried again by the same user, as a
+			// login whose answer was lost is sent again: joined, as it was.
+			before = signed()
+			if joined, present := answer(t, login.run(carrying(token)), before); !present || joined != true {
+				t.Errorf("THE POINT: the login by %s carrying an identity it joined already answered joined %v (present %v), want true", login.name, joined, present)
+			}
+
+			// Held by another user: signed in, not joined, and left theirs.
+			held := "did:plc:held" + name
+			users.exec("insert into oauth (user, provider, subject, email, verified, name, created) values ('u-root', 'bluesky', ?, 'root@example.com', 1, 'Root', 1)", held)
+			token = network_login_bound_keep(held, verifier)
+			before = signed()
+			if joined, present := answer(t, login.run(carrying(token)), before); !present || joined != false {
+				t.Errorf("THE POINT: the login by %s carrying another user's identity answered joined %v (present %v), want false", login.name, joined, present)
+			}
+			if holder(held) != "u-root" || linked(held) {
+				t.Errorf("the login by %s took another user's identity: held by %q, linked %v", login.name, holder(held), linked(held))
+			}
+		})
+	}
+
+	// A browser's login, its pending identity named by its cookie.
+	browser := func(subject string) *http.Cookie {
+		id := network_login_keep(map[string]any{"kind": "bluesky", "subject": subject, "profile": linked_profile{ID: subject, Address: "browser.example", Name: "Browser"}, "data": map[string]any{"token": "t"}})
+		return &http.Cookie{Name: network_login_cookie, Value: id}
+	}
+	code := func() map[string]any {
+		code := random_alphanumeric(16)
+		sessions.exec("insert into codes (code, username, expires) values (?, ?, ?)", code, alice.Username, now()+600)
+		return map[string]any{"code": code}
+	}
+	before := signed()
+	if joined, present := answer(t, network_login_post(web_login_verify, "/_/auth/verify", code(), browser("did:plc:browserlive")), before); !present || joined != true || holder("did:plc:browserlive") != alice.UID {
+		t.Errorf("THE POINT: a browser's login by its cookie answered joined %v (present %v), want true", joined, present)
+	}
+	cookie := browser("did:plc:browserexpired")
+	sessions.exec("update ceremonies set expires=? where id=?", now()-1, cookie.Value)
+	before = signed()
+	if joined, present := answer(t, network_login_post(web_login_verify, "/_/auth/verify", code(), cookie), before); !present || joined != false || holder("did:plc:browserexpired") != "" {
+		t.Errorf("THE POINT: a browser's login by an expired cookie answered joined %v (present %v), want false", joined, present)
+	}
+}
+
+// TestNetworkLoginNamesNetwork: a login's answer names the network of the
+// pending identity it carried where the identity was read, joined or not, so
+// a browser whose cookie a later sign-in in another tab replaced can tell the
+// account its own tab held was not the one joined; an identity gone names
+// none, and a login carrying none says nothing.
+func TestNetworkLoginNamesNetwork(t *testing.T) {
+	alice := network_login_env(t)
+	users := db_open("db/users.db")
+	sessions := db_open("db/sessions.db")
+	browser := func(subject string) *http.Cookie {
+		id := network_login_keep(map[string]any{"kind": "bluesky", "subject": subject, "profile": linked_profile{ID: subject, Address: "named.example", Name: "Named"}, "data": map[string]any{"token": "t"}})
+		return &http.Cookie{Name: network_login_cookie, Value: id}
+	}
+	login := func(cookies ...*http.Cookie) map[string]any {
+		code := random_alphanumeric(16)
+		sessions.exec("insert into codes (code, username, expires) values (?, ?, ?)", code, alice.Username, now()+600)
+		w := network_login_post(web_login_verify, "/_/auth/verify", map[string]any{"code": code}, cookies...)
+		var body map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != http.StatusOK {
+			t.Fatalf("CONTROL: the login = %d %s", w.Code, w.Body.String())
+		}
+		return body
+	}
+
+	if body := login(); body["network"] != nil {
+		t.Errorf("THE POINT: a login carrying nothing named network %v", body["network"])
+	}
+	if body := login(browser("did:plc:namedlive")); body["joined"] != true || body["network"] != "bluesky" {
+		t.Errorf("THE POINT: a joined identity answered joined %v network %v, want true bluesky", body["joined"], body["network"])
+	}
+	users.exec("insert into oauth (user, provider, subject, email, verified, name, created) values ('u-root', 'bluesky', 'did:plc:namedheld', 'root@example.com', 1, 'Root', 1)")
+	if body := login(browser("did:plc:namedheld")); body["joined"] != false || body["network"] != "bluesky" {
+		t.Errorf("THE POINT: another user's identity answered joined %v network %v, want false bluesky", body["joined"], body["network"])
+	}
+	expired := browser("did:plc:namedexpired")
+	sessions.exec("update ceremonies set expires=? where id=?", now()-1, expired.Value)
+	if body := login(expired); body["joined"] != false || body["network"] != nil {
+		t.Errorf("THE POINT: an expired identity answered joined %v network %v, want false and none", body["joined"], body["network"])
+	}
+
+	// A login carrying two, a browser's cookie and an app's token, of which
+	// one did not join: the answer names that one, whichever came last.
+	users.exec("insert into oauth (user, provider, subject, email, verified, name, created) values ('u-root', 'bluesky', 'did:plc:namedboth', 'root@example.com', 1, 'Root', 1)")
+	cookie := browser("did:plc:namedboth")
+	verifier := "verifier-named-both-0123456789abcdefghijklmnop"
+	token := network_login_keep(map[string]any{"kind": "mastodon", "subject": "https://both.example/@both", "profile": linked_profile{ID: "https://both.example/@both", Address: "@both@both.example", Name: "Both"}, "data": map[string]any{"token": "t"}, "challenge": oauth_challenge(verifier)})
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "http://example.com/_/auth/verify", nil)
+	c.Request.AddCookie(cookie)
+	c.Set("network_login", token)
+	c.Set("network_login_proof", verifier)
+	network_login_apply(c, alice)
+	if row, _ := sessions.row("select user from ceremonies where id=?", token); row == nil || row_string(row, "user") != alice.UID {
+		t.Fatal("CONTROL: the token's identity did not join")
+	}
+	if joined, _ := c.Get("network_login_joined"); joined != false || c.GetString("network_login_network") != "bluesky" {
+		t.Errorf("THE POINT: a login whose cookie's identity did not join and whose token's did was answered joined %v network %q, want false bluesky", joined, c.GetString("network_login_network"))
+	}
+}
+
+// TestNetworkLoginRedirect: a browser's login made by redirect, with no
+// answer to say what became of a pending identity it carried, goes by the
+// login page with its target and the identity's network, as missed where it
+// was not joined ("network" where its network was not read) and as joined
+// where it was, for the page to compare with the network its tab held; one
+// that carried nothing goes straight to its target, and one for a user with
+// no identity yet leaves the target to the login page, which sends them to
+// choose one at the login app's identity step.
+func TestNetworkLoginRedirect(t *testing.T) {
+	alice := network_login_env(t)
+	db_open("db/users.db").exec("insert into oauth (user, provider, subject, email, verified, name, created) values ('u-root', 'bluesky', 'did:plc:redirectheld', 'root@example.com', 1, 'Root', 1)")
+	browser := func(subject string) *http.Cookie {
+		id := network_login_keep(map[string]any{"kind": "bluesky", "subject": subject, "profile": linked_profile{ID: subject, Address: "redirect.example", Name: "Redirect"}, "data": map[string]any{"token": "t"}})
+		return &http.Cookie{Name: network_login_cookie, Value: id}
+	}
+	redirect := func(user *User, target string, cookies ...*http.Cookie) string {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("GET", "http://example.com/_/auth/oauth/google/callback", nil)
+		for _, cookie := range cookies {
+			c.Request.AddCookie(cookie)
+		}
+		auth_redirect_login(c, user, target)
+		if w.Code != http.StatusFound {
+			t.Fatalf("CONTROL: the login answered %d", w.Code)
+		}
+		return w.Header().Get("Location")
+	}
+
+	if to := redirect(alice, "/feeds/"); to != "/feeds/" {
+		t.Errorf("THE POINT: a login carrying nothing went to %q", to)
+	}
+	want := app_login_route("") + "?joined=bluesky&redirect=" + url.QueryEscape("/feeds/")
+	if to := redirect(alice, "/feeds/", browser("did:plc:redirectlive")); to != want {
+		t.Errorf("THE POINT: a login that joined its identity went to %q, want %q", to, want)
+	}
+	want = app_login_route("") + "?missed=bluesky&redirect=" + url.QueryEscape("/feeds/")
+	if to := redirect(alice, "/feeds/", browser("did:plc:redirectheld")); to != want {
+		t.Errorf("THE POINT: a login that did not join its identity went to %q, want %q", to, want)
+	}
+	if to := redirect(alice, app_login_route("identity"), browser("did:plc:redirectheld")); to != app_login_route("")+"?missed=bluesky" {
+		t.Errorf("THE POINT: a login for the identity step that did not join its identity went to %q", to)
+	}
+	expired := browser("did:plc:redirectexpired")
+	db_open("db/sessions.db").exec("update ceremonies set expires=? where id=?", now()-1, expired.Value)
+	want = app_login_route("") + "?missed=network&redirect=" + url.QueryEscape("/feeds/")
+	if to := redirect(alice, "/feeds/", expired); to != want {
+		t.Errorf("THE POINT: a login whose identity had lapsed went to %q, want %q", to, want)
+	}
+	// A user with no identity yet goes to the login app's identity step,
+	// wherever the login app is.
+	setting_set("login_app", "signin")
+	bob, reason := user_create("bob@example.com")
+	if bob == nil {
+		t.Fatalf("CONTROL: user_create: %s", reason)
+	}
+	if to := redirect(bob, ""); to != "/signin/identity" {
+		t.Errorf("THE POINT: a user with no identity went to %q, want /signin/identity", to)
+	}
+}
+
+// TestNetworkLoginCookieOutlivesIdentity: the browser keeps the cookie naming
+// a pending identity past the identity's own lifetime, so a login made after
+// the identity lapsed still carries it and is answered that it was not
+// joined; the identity's own lifetime decides whether it joins.
+func TestNetworkLoginCookieOutlivesIdentity(t *testing.T) {
+	network_login_env(t)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("GET", "http://example.com/_/auth/oauth/bluesky/callback", nil)
+	network_login_set(c, "pending")
+	var age int
+	for _, cookie := range w.Result().Cookies() {
+		if strings.HasSuffix(cookie.Name, network_login_cookie) && cookie.Value == "pending" {
+			age = cookie.MaxAge
+		}
+	}
+	if age != network_login_lifetime+network_login_grace {
+		t.Errorf("THE POINT: the cookie lives %d seconds, want the identity's %d and the grace's %d", age, network_login_lifetime, network_login_grace)
+	}
+}
+
+// TestNetworkLoginJoinedAgain: a login whose answer its client never heard,
+// sent again carrying the same identity, is answered joined, as the identity
+// is the same user's already; another user carrying it is not, and what is
+// kept of the joined identity holds no credential.
+func TestNetworkLoginJoinedAgain(t *testing.T) {
+	alice := network_login_env(t)
+	sessions := db_open("db/sessions.db")
+	id := network_login_keep(map[string]any{"kind": "bluesky", "subject": "did:plc:again", "profile": linked_profile{ID: "did:plc:again", Address: "again.example", Name: "Again"}, "data": map[string]any{"token": "secret"}})
+	if joined, network := network_login_join(alice, id, ""); !joined || network != "bluesky" {
+		t.Fatalf("CONTROL: the first login joined %v %q", joined, network)
+	}
+	if joined, network := network_login_join(alice, id, ""); !joined || network != "bluesky" {
+		t.Errorf("THE POINT: the same user's login sent again was answered joined %v %q, want true bluesky", joined, network)
+	}
+	other := &User{UID: "u-other", Username: "other@example.com"}
+	if joined, _ := network_login_join(other, id, ""); joined {
+		t.Error("THE POINT: another user carrying the joined identity was answered joined")
+	}
+	row, _ := sessions.row("select data from ceremonies where id=?", id)
+	if strings.Contains(row_string(row, "data"), "secret") {
+		t.Errorf("THE POINT: what is kept of the joined identity holds its credential: %s", row_string(row, "data"))
+	}
+
+	// The record lasts as the cookie naming the identity does: a login sent
+	// again after the identity's own lifetime, within the cookie's, is
+	// answered joined still.
+	sessions.exec("update ceremonies set expires=expires-? where id=?", network_login_lifetime, id)
+	if joined, network := network_login_join(alice, id, ""); !joined || network != "bluesky" {
+		t.Errorf("THE POINT: the same user's login sent again past the identity's lifetime was answered joined %v %q, want true bluesky", joined, network)
+	}
+
+	// An identity claimed by a login that never joined it (one that failed
+	// between the claim and the join) is no record of a join.
+	claimed := network_login_keep(map[string]any{"kind": "bluesky", "subject": "did:plc:claimedonly", "profile": linked_profile{ID: "did:plc:claimedonly", Address: "claimed.example", Name: "Claimed"}, "data": map[string]any{"token": "t"}})
+	sessions.exec("update ceremonies set user=?, data=? where id=?", alice.UID, json_encode(map[string]any{"kind": "bluesky"}), claimed)
+	if joined, _ := network_login_join(alice, claimed, ""); joined {
+		t.Error("THE POINT: an identity claimed but never joined was answered joined")
+	}
+
+	// One another user holds joins nobody, and is not the claimer's when
+	// carried again.
+	db_open("db/users.db").exec("insert into oauth (user, provider, subject, email, verified, name, created) values ('u-root', 'bluesky', 'did:plc:heldagain', 'root@example.com', 1, 'Root', 1)")
+	held := network_login_keep(map[string]any{"kind": "bluesky", "subject": "did:plc:heldagain", "profile": linked_profile{ID: "did:plc:heldagain", Address: "held.example", Name: "Held"}, "data": map[string]any{"token": "t"}})
+	if joined, _ := network_login_join(alice, held, ""); joined {
+		t.Fatal("CONTROL: another user's identity joined")
+	}
+	if joined, _ := network_login_join(alice, held, ""); joined {
+		t.Error("THE POINT: another user's identity, carried again, was answered joined")
 	}
 }

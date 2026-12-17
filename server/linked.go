@@ -23,6 +23,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -542,6 +543,11 @@ func linked_oauth_begin(t *sl.Thread, fn *sl.Builtin, user *User, kind string, f
 	ctx, cancel := context.WithTimeout(thread_context(t), linked_timeout)
 	defer cancel()
 	state, st := oauth_ceremony_prepare(action.web, kind, user.UID, target, mode, scheme, challenge, "")
+	// A network provider has no callback on a host the server does not answer
+	// for (oauth_redirect), and nothing is registered or pushed for one.
+	if st.Redirect == "" {
+		return sl_error(fn, "%v", refuse(http.StatusNotFound, "errors.unknown_provider", nil))
+	}
 	var err error
 	switch kind {
 	case "mastodon":
@@ -687,22 +693,33 @@ func linked_exchange(c *gin.Context, data map[string]any) {
 // only now that the app's verifier has proved the app that began the sign-in,
 // and answers {pending, network, token}. The app holds no cookie, so its login
 // carries the token in the body in the cookie's place (network_login_carry).
+// The token is bound to the PKCE challenge the exchange proved: it joins only
+// beside that challenge's verifier, so whoever reads the token alone gains
+// nothing. A browser's pending identity, named by its cookie, has no verifier
+// to be bound to.
 
 const network_login_cookie = "mochi_network"
 const network_login_lifetime = 600
 
+// network_login_grace is how long the browser keeps the cookie naming a
+// pending identity past the identity's own lifetime, so a login made after it
+// lapsed still carries it and is answered that it was not joined, rather than
+// carrying nothing and being told nothing.
+const network_login_grace = 3600
+
 // network_login_offered reports whether a network's accounts may sign users
 // in here: while the server offers networks and sign-in through other
-// providers, and for Bluesky only where its client document is published for
-// the request (bluesky_offered; with no request, on some domain), since its
-// consent is by OAuth as a link's is.
+// providers; for Mastodon on a host with a callback (oauth_redirect; with no
+// request, anywhere), and for Bluesky only where its client document is
+// published for the request (bluesky_offered; with no request, on some
+// domain), since its consent is by OAuth as a link's is.
 func network_login_offered(name string, c *gin.Context) bool {
 	if !oauth_enabled(name) || !auth_method_allowed("oauth") {
 		return false
 	}
 	switch name {
 	case "mastodon":
-		return true
+		return c == nil || oauth_redirect(c, name) != ""
 	case "bluesky":
 		return bluesky_offered(c)
 	}
@@ -714,9 +731,11 @@ func network_login_offered(name string, c *gin.Context) bool {
 // challenge, the mode being "" or "mobile" (web_oauth_begin checks which); the
 // protocol registers or pushes what it must with no user yet, and the browser
 // is sent to the server's consent. A native app is answered the return nonce
-// beside it.
+// beside it. The server or handle is the visitor's choice, with no user
+// signed in, so the protocol's requests are a stranger's (network_stranger),
+// charged to the visitor's address's share.
 func network_login_begin(c *gin.Context, provider *oauth_provider, target string, mode string, scheme string, challenge string, server string, handle string) {
-	ctx, cancel := context.WithTimeout(context.Background(), linked_timeout)
+	ctx, cancel := context.WithTimeout(network_stranger(context.Background(), rate_limit_client_ip(c)), linked_timeout)
 	defer cancel()
 	state, st := oauth_ceremony_prepare(c, provider.name, "", target, mode, scheme, challenge, "")
 	var err error
@@ -946,35 +965,54 @@ func network_login_keep(pending map[string]any) string {
 // network_login_exchange keeps the pending identity a native app's sign-in
 // reached, now that the PKCE verifier (checked by the caller) has proved the
 // app that began it, and hands the app the token its login then carries in
-// place of the browser's cookie. Answers {pending, network, token}; no session
-// is made.
-func network_login_exchange(c *gin.Context, pending map[string]any) {
+// place of the browser's cookie. The identity is kept bound to challenge, the
+// one the exchange's verifier proved, and joins only a login carrying that
+// verifier as well (network_login_join). Answers {pending, network, token};
+// no session is made.
+func network_login_exchange(c *gin.Context, pending map[string]any, challenge string) {
 	kind, _ := pending["kind"].(string)
 	subject, _ := pending["subject"].(string)
-	if !linked_signs_in(kind) || subject == "" {
+	if !linked_signs_in(kind) || subject == "" || challenge == "" {
 		respond_error(c, http.StatusInternalServerError, "server_error", "errors.server_error", nil)
 		return
 	}
+	pending["challenge"] = challenge
 	c.JSON(http.StatusOK, gin.H{"pending": true, "network": kind, "token": network_login_keep(pending)})
 }
 
 // network_login_carry holds, for the session the request may establish, the
-// pending identity's token a native app's login sent in its body: the app has
-// no cookie to keep it in (network_login_exchange). Every login completion
-// that establishes a session calls it with its body's network field.
-func network_login_carry(c *gin.Context, token string) {
-	if token != "" {
-		c.Set("network_login", token)
+// pending identity's token a native app's login sent in its body, and proof,
+// the verifier of the challenge the token is bound to: the app has no cookie
+// to keep them in (network_login_exchange). Every login completion that
+// establishes a session calls it with its body's network and proof fields
+// before it makes or signs in anyone, and stops if it answers false: the
+// token names a waiting identity bound to a challenge proof is not the
+// verifier of, and the login has been refused. Going on would sign the user
+// in, or make them, without joining the identity and without saying so, as
+// for an app from before the binding, which sends no proof. The identity
+// waits on for the app that holds it.
+func network_login_carry(c *gin.Context, token string, proof string) bool {
+	if token == "" {
+		return true
 	}
+	if pending := network_login_waiting(token); pending != nil && !pending.proves(proof) {
+		name := resolve_core_label(request_language(c, web_user(c)), "account.display."+pending.Kind, nil)
+		respond_error(c, http.StatusForbidden, "app_update_required", "errors.app_update_required", map[string]any{"network": name})
+		return false
+	}
+	c.Set("network_login", token)
+	c.Set("network_login_proof", proof)
+	return true
 }
 
 // network_login_set keeps the pending identity's id with the browser for the
 // login that follows, as a credential (web_credentials): one another host
 // tossed in would join its identity to whoever signs in next. Lax, as the
 // binding cookie is: the login page is reached by a redirect from the
-// account's server.
+// account's server. It outlives the identity (network_login_grace): the
+// identity's own lifetime decides whether it joins.
 func network_login_set(c *gin.Context, id string) {
-	web_cookie_write(c, network_login_cookie, id, network_login_lifetime)
+	web_cookie_write(c, network_login_cookie, id, network_login_lifetime+network_login_grace)
 }
 
 // network_login_unset clears the pending identity's cookie.
@@ -986,44 +1024,182 @@ func network_login_unset(c *gin.Context) {
 // proved (auth_establish_session): the identity becomes a way to sign in and
 // the account a linked account, and the ceremony is spent. The identity is the
 // one the browser's cookie names, or the one whose token a native app's login
-// carried (network_login_carry); without either nothing happens.
+// carried (network_login_carry), with the proof it carried beside it; without
+// either nothing happens. Where the login carried one, whether it joined is
+// kept on the request for the login's answer (network_login_answer): one that
+// did not, having expired or been spent, or being another user's, leaves the
+// login made all the same, and the answer says so, naming the network of one
+// that did not join where the login carried two.
 func network_login_apply(c *gin.Context, user *User) {
 	if user == nil {
 		return
 	}
+	carried, joined, missed, named := false, true, "", ""
+	join := func(id string, proof string) {
+		carried = true
+		done, kind := network_login_join(user, id, proof)
+		if done {
+			if named == "" {
+				named = kind
+			}
+			return
+		}
+		joined = false
+		if missed == "" {
+			missed = kind
+		}
+	}
 	if id := web_cookie_get(c, network_login_cookie, ""); id != "" {
 		network_login_unset(c)
-		network_login_join(user, id)
+		join(id, "")
 	}
 	if token := c.GetString("network_login"); token != "" {
-		network_login_join(user, token)
+		join(token, c.GetString("network_login_proof"))
+	}
+	if carried {
+		c.Set("network_login_joined", joined)
+		network := named
+		if !joined {
+			network = missed
+		}
+		if network != "" {
+			c.Set("network_login_network", network)
+		}
 	}
 }
 
-// network_login_join joins the pending identity id names, if it is still
-// waiting, to user, spending it.
-func network_login_join(user *User, id string) {
-	row, _ := ceremony_take("data", "id=? and type='network_login'", id)
+// network_login_answer adds to a login's JSON answer whether the pending
+// identity it carried joined the user it proved (network_login_apply): joined
+// true or false, and no key where it carried none; and network, the
+// identity's network where it was read. A native app holding the identity
+// tells the user, once signed in, that an account the login did not add was
+// not added; a browser, whose cookie names the last identity any of its tabs
+// began, also that one a tab held was not, where another tab's was joined in
+// its place. A browser's redirect has no answer, and goes by the login page
+// to be told (network_login_redirect).
+func network_login_answer(c *gin.Context, answer gin.H) {
+	if joined, carried := c.Get("network_login_joined"); carried {
+		answer["joined"] = joined
+		if network := c.GetString("network_login_network"); network != "" {
+			answer["network"] = network
+		}
+	}
+}
+
+// network_login_redirect is where a browser's login made by redirect
+// (auth_redirect_login) goes in place of target when it carried a pending
+// identity: the login page, which spends what the tab held and says, as for a
+// login answered in JSON (network_login_answer), that an account was not
+// added - the one carried, not joined (missed, its network or "network"
+// where it was not read), or the tab's own where another tab's was joined in
+// its place (joined, the network joined) - and then goes on to target. It is
+// target where the login carried nothing.
+func network_login_redirect(c *gin.Context, target string) string {
+	joined, carried := c.Get("network_login_joined")
+	if !carried {
+		return target
+	}
+	network := c.GetString("network_login_network")
+	key := "joined"
+	if joined != true {
+		key = "missed"
+		if network == "" {
+			network = "network"
+		}
+	} else if network == "" {
+		return target
+	}
+	page := app_login_route("") + "?" + key + "=" + url.QueryEscape(network)
+	if target != app_login_route("identity") {
+		page += "&redirect=" + url.QueryEscape(target)
+	}
+	return page
+}
+
+// network_login_pending is a pending identity as network_login_keep kept it:
+// the account, its profile and credential, and for a native app's the
+// challenge it is bound to (network_login_exchange).
+type network_login_pending struct {
+	Kind      string         `json:"kind"`
+	Subject   string         `json:"subject"`
+	Profile   linked_profile `json:"profile"`
+	Data      map[string]any `json:"data"`
+	Challenge string         `json:"challenge"`
+}
+
+// network_login_waiting reads the pending identity id names, if it is still
+// waiting and whole enough to join; nil otherwise.
+func network_login_waiting(id string) *network_login_pending {
+	row, _ := db_open("db/sessions.db").row("select data from ceremonies where id=? and type='network_login' and user='' and expires>?", id, now())
 	if row == nil {
-		return
+		return nil
 	}
-	var pending struct {
-		Kind    string         `json:"kind"`
-		Subject string         `json:"subject"`
-		Profile linked_profile `json:"profile"`
-		Data    map[string]any `json:"data"`
-	}
+	var pending network_login_pending
 	if err := json.Unmarshal([]byte(row_string(row, "data")), &pending); err != nil || !linked_kind(pending.Kind) || pending.Subject == "" || pending.Profile.ID == "" || pending.Data == nil {
-		return
+		return nil
+	}
+	return &pending
+}
+
+// proves reports whether proof is the verifier of the challenge the identity
+// is bound to; any proof, or none, does for one bound to none, as a
+// browser's is.
+func (p *network_login_pending) proves(proof string) bool {
+	return p.Challenge == "" || subtle.ConstantTimeCompare([]byte(oauth_challenge(proof)), []byte(p.Challenge)) == 1
+}
+
+// network_login_join joins the pending identity id names, if it is still
+// waiting, to user, spending it. A native app's, kept bound to the challenge
+// its exchange proved (network_login_exchange), joins only with proof, the
+// challenge's verifier: without it, or with another, nothing happens and the
+// identity waits on for the app that holds it. A browser's cookie carries no
+// proof, so an app's token set as the cookie joins nothing either; a
+// browser's own identity, kept with no challenge, joins by its cookie alone.
+// It answers whether the identity joined user: not for one past its lifetime
+// or spent, one whose proof is wanting, or one another user holds; and the
+// identity's network where it was read, none for one gone or unproved.
+func network_login_join(user *User, id string, proof string) (bool, string) {
+	sessions := db_open("db/sessions.db")
+	pending := network_login_waiting(id)
+	if pending == nil {
+		// One this user's own login joined already is answered joined
+		// again: a login whose answer its client never heard, and sends
+		// again carrying the same identity.
+		row, _ := sessions.row("select data from ceremonies where id=? and type='network_login' and user=? and expires>?", id, user.UID, now())
+		var joined struct {
+			Kind   string `json:"kind"`
+			Joined bool   `json:"joined"`
+		}
+		if row != nil && json.Unmarshal([]byte(row_string(row, "data")), &joined) == nil && joined.Joined && linked_kind(joined.Kind) {
+			return true, joined.Kind
+		}
+		return false, ""
+	}
+	if !pending.proves(proof) {
+		return false, ""
+	}
+	// Spent by the login that takes it: of two racing, only one goes on. The
+	// claim keeps the row as the user's who took it, its credential dropped,
+	// and only the network kept; it is the record of a join (below) only once
+	// the identity is the user's.
+	claimed, _ := sessions.row("update ceremonies set user=?, data=? where id=? and type='network_login' and user='' and expires>? returning id", user.UID, json_encode(map[string]any{"kind": pending.Kind}), id, now())
+	if claimed == nil {
+		return false, pending.Kind
 	}
 	// As the user signed in with the identity, it becomes a way to sign in,
 	// claimed before anything else so that of two sign-ins racing for it one
 	// has it; one another user holds joins nobody, and only its holder has the
-	// account linked.
+	// account linked, so the claim goes.
 	if !linked_signin(user, pending.Kind, &pending.Profile) {
-		return
+		sessions.exec("delete from ceremonies where id=? and type='network_login'", id)
+		return false, pending.Kind
 	}
 	linked_store(user, pending.Kind, &pending.Profile, pending.Data)
+	// The record of the join, for a login whose answer its client never heard
+	// and sends again carrying the same identity: as long as the cookie
+	// naming it lasts (network_login_grace).
+	sessions.exec("update ceremonies set data=?, expires=expires+? where id=? and type='network_login' and user=?", json_encode(map[string]any{"kind": pending.Kind, "joined": true}), network_login_grace, id, user.UID)
+	return true, pending.Kind
 }
 
 // === Requests ===
@@ -1862,9 +2038,11 @@ func api_account_upload(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	kept := func(result map[string]any) map[string]any {
 		if sealed != nil {
 			// Bound to no event until the message naming it is sent
-			// (encryption_bound).
+			// (encryption_bound). One kept for an account that went as
+			// the file was uploaded goes (encryption_strays).
 			if address, _ := result["url"].(string); address != "" {
 				encryption_database(user).exec("insert or replace into files (account, url, event, file, created) values (?, ?, ?, ?, ?)", account, address, encryption_unsent, json_encode(sealed), now())
+				encryption_strays(user, account, "files")
 			}
 			result["type"], result["size"] = given, len(plain)
 		}
@@ -2290,15 +2468,20 @@ func linked_run(ctx context.Context, l *linked, s *linked_session) {
 			return
 		}
 		started := time.Now()
+		// A session whose running panics has failed, and is run again after
+		// the wait a failure brings: nothing above it would recover the
+		// panic, which would end the server.
 		var err error
-		switch fresh.kind {
-		case "xmpp":
-			err = xmpp_run(ctx, fresh, s)
-		case "matrix":
-			err = matrix_run(ctx, fresh, s)
-		case "mastodon":
-			err = mastodon_run(ctx, fresh, s)
-		}
+		guard("linked session", func() { err = fmt.Errorf("the session failed") }, func() {
+			switch fresh.kind {
+			case "xmpp":
+				err = xmpp_run(ctx, fresh, s)
+			case "matrix":
+				err = matrix_run(ctx, fresh, s)
+			case "mastodon":
+				err = mastodon_run(ctx, fresh, s)
+			}
+		})
 		s.connected.Store(false)
 		if ctx.Err() != nil {
 			return

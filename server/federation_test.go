@@ -1730,7 +1730,7 @@ func TestMatrixGapHeld(t *testing.T) {
 		return slices.Contains(r.asked, "GET /_matrix/federation/v1/event/"+later.EventID())
 	})
 	point := rooms_current_id(room)
-	rooms_keep(later, point, false, true)
+	rooms_keep(later, point, false, true, nil)
 	before := snapshots()
 	release()
 	if err := <-done; err != nil {
@@ -1924,6 +1924,68 @@ func TestMatrixGapJudgedByAuthEvents(t *testing.T) {
 	}
 	if err := rooms_authorised(message, auth); err != nil {
 		t.Errorf("THE POINT: a message citing carol's join is refused: %v", err)
+	}
+}
+
+// TestMatrixOutliersLackingAuthNotJudged: an event fetched to check others
+// by whose auth events the answer left out, and this server does not hold,
+// is not stored, rejected or otherwise: carol's rename, answered without her
+// join, which this server missed, is left out, and once both are answered
+// it is held good and her messages citing it are allowed. One stored
+// rejected that way before is judged again once its auth events are held,
+// and one its auth events do not allow stays rejected.
+func TestMatrixOutliersLackingAuthNotJudged(t *testing.T) {
+	alice, _ := create_matrix_test_env(t)
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	room := r.room("Outliers", "public")
+	matrix_join(t, r, alice, room)
+	carol, dave := r.user("carol"), r.user("dave")
+	join := r.event(room, carol, spec.MRoomMember, &carol, map[string]any{"membership": "join"})
+	rename := r.event(room, carol, spec.MRoomMember, &carol, map[string]any{"membership": "join", "displayname": "Carol"})
+	if rooms_event(join.EventID()) != nil || !slices.Contains(rename.AuthEventIDs(), join.EventID()) {
+		t.Fatal("CONTROL: carol's join is held, or her rename does not cite it")
+	}
+
+	rooms_outliers(t.Context(), r.version, []gomatrixserverlib.PDU{rename})
+	if rooms_event(rename.EventID()) != nil {
+		t.Errorf("THE POINT: carol's rename, answered without her join, was stored (rejected %v)", rooms_rejected(rename.EventID()))
+	}
+	rooms_outliers(t.Context(), r.version, []gomatrixserverlib.PDU{join, rename})
+	if rooms_event(rename.EventID()) == nil || rooms_rejected(rename.EventID()) {
+		t.Fatal("CONTROL: carol's rename, answered with her join, is not held good")
+	}
+	message := r.event(room, carol, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "renamed"})
+	auth, err := rooms_auth_held(r.version, message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rooms_authorised(message, auth); err != nil {
+		t.Errorf("THE POINT: a message citing carol's rename is refused: %v", err)
+	}
+
+	// Dave's rename, stored rejected for want of his join before this was
+	// so, is judged again once his join comes with it.
+	arrived := r.event(room, dave, spec.MRoomMember, &dave, map[string]any{"membership": "join"})
+	renamed := r.event(room, dave, spec.MRoomMember, &dave, map[string]any{"membership": "join", "displayname": "Dave"})
+	rooms_keep(renamed, 0, true, true, nil)
+	rooms_outliers(t.Context(), r.version, []gomatrixserverlib.PDU{renamed})
+	if !rooms_rejected(renamed.EventID()) {
+		t.Fatal("CONTROL: dave's rename, still lacking his join, lost its verdict")
+	}
+	rooms_outliers(t.Context(), r.version, []gomatrixserverlib.PDU{arrived, renamed})
+	if rooms_rejected(renamed.EventID()) {
+		t.Error("THE POINT: dave's rename, stored rejected for want of his join, stays rejected once his join is held")
+	}
+	// Dave may not name the room, and his naming it stays rejected.
+	empty := ""
+	r.lock.Lock()
+	naming := r.build(room, dave, "m.room.name", &empty, map[string]any{"name": "Dave's"}, r.edge[room], r.state[room])
+	r.events[naming.EventID()] = naming
+	r.lock.Unlock()
+	rooms_keep(naming, 0, true, true, nil)
+	rooms_outliers(t.Context(), r.version, []gomatrixserverlib.PDU{naming})
+	if !rooms_rejected(naming.EventID()) {
+		t.Error("THE POINT: dave's naming of the room, which his power does not allow, was taken when judged again")
 	}
 }
 
@@ -2270,6 +2332,42 @@ func TestMatrixHistory(t *testing.T) {
 	}
 	if shown("long after my ban") || !rooms_rejected(forged.EventID()) {
 		t.Error("THE POINT: a banned member's message was shown in a history beginning after the ban")
+	}
+}
+
+// TestMatrixHistoryRedactions: a redaction in the history fetched on joining
+// a room is applied as one of the timeline is, where its sender may redact
+// the event it names in the state before it, and told and given to clients
+// only then: the message it redacts is told to no one, and one naming an
+// event not held is told to no app and given to no client.
+func TestMatrixHistoryRedactions(t *testing.T) {
+	alice, log := create_matrix_test_env(t)
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	bob, carol := r.user("bob"), r.user("carol")
+	room := r.room("History redactions", "invite")
+	r.event(room, bob, spec.MRoomMember, &carol, map[string]any{"membership": "invite"})
+	r.event(room, carol, spec.MRoomMember, &carol, map[string]any{"membership": "join"})
+	gone := r.event(room, carol, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "soon gone"})
+	applied := r.redaction(room, bob, gone.EventID())
+	nowhere := "$nowhere:" + string(r.name)
+	waiting := r.redaction(room, carol, nowhere)
+	r.event(room, bob, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "after"})
+	matrix_join(t, r, alice, room)
+	log.find(t, "message", func(e map[string]any) bool { return e["body"] == "after" })
+	told := func(kind string, id string) bool {
+		return len(log.matching(func(e map[string]any) bool { return e["kind"] == kind && e["id"] == id })) > 0
+	}
+	if !rooms_known(applied.EventID()) && !rooms_outlier(applied.EventID()) {
+		t.Fatal("CONTROL: the history's redactions were not kept")
+	}
+	if stored := rooms_event(gone.EventID()); stored == nil || !stored.Redacted() || told("message", gone.EventID()) {
+		t.Errorf("THE POINT: the message a redaction of the history redacts is held redacted %v, told %v", stored != nil && stored.Redacted(), told("message", gone.EventID()))
+	}
+	if !told("delete", gone.EventID()) || clients_visible(room, "@alice:example.com", applied.EventID()) == nil {
+		t.Error("THE POINT: a redaction of the history applied is not told, or not given to clients")
+	}
+	if told("delete", nowhere) || clients_visible(room, "@alice:example.com", waiting.EventID()) != nil {
+		t.Error("THE POINT: a redaction of the history naming an event not held is told, or given to clients")
 	}
 }
 
@@ -4571,6 +4669,198 @@ func TestMatrixNotices(t *testing.T) {
 	}
 	if invitations() != 2 {
 		t.Errorf("not invited to a room made again here: %d", invitations())
+	}
+}
+
+// TestMatrixNoticesKeepTheirRoom: a user's notices go on in the room made for
+// the linked account, from the notices account that made it, once another
+// hosted Matrix account comes first, as one a restore brings keeps its older
+// creation time, in every room version, the room's id naming no server from
+// version 12; and once the user no longer has the account the room was made
+// from, a room is made from the one they have.
+func TestMatrixNoticesKeepTheirRoom(t *testing.T) {
+	for _, version := range []gomatrixserverlib.RoomVersion{"10", "12"} {
+		t.Run("v"+string(version), func(t *testing.T) {
+			alice, _ := create_matrix_test_env(t)
+			rooms_version_default = version
+			r := create_matrix_remote(t, version)
+			bob := r.user("bob")
+			db_user_brief(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('l1', 'matrix', '', ?, '{}', 1, 1, 1)", bob)
+			db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('example.net', 1, 1, 1)")
+			db_open("db/users.db").exec("insert or ignore into handles (domain, name, user, kind, created) values ('example.net', 'alice', 'u-alice', 'handle', 1)")
+			db_user_brief(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('m3', 'matrix', '', '@alice:example.net', ?, 2, 1, 1)", json_encode(map[string]any{"hosted": true, "handle": "alice", "domain": "example.net"}))
+			if err := actor_register(alice, "m3", "matrix", "example.net", "alice"); err != nil {
+				t.Fatal(err)
+			}
+			networks_database().exec("update actors set created=created+1 where id='m3'")
+			send := func(title string) bool {
+				return notices_send(alice, "l1", bob, title, "Hello", "")
+			}
+			kept := func() string {
+				row, _ := db_user_brief(alice, "networks").row("select room from notices where account='l1'")
+				return row_string(row, "room")
+			}
+			senders := func(room string) []string {
+				rows, _ := networks_database().rows("select sender from events where room=? and type='m.room.message' order by depth", room)
+				var out []string
+				for _, row := range rows {
+					out = append(out, row_string(row, "sender"))
+				}
+				return out
+			}
+			invitation := func(n int) gomatrixserverlib.PDU {
+				t.Helper()
+				wait(t, "the invitation", func() bool {
+					r.lock.Lock()
+					defer r.lock.Unlock()
+					return len(r.invited) >= n
+				})
+				r.lock.Lock()
+				defer r.lock.Unlock()
+				return r.invited[n-1]
+			}
+
+			if !send("First") {
+				t.Fatal("CONTROL: the first notice did not go")
+			}
+			room := kept()
+			if invite := invitation(1); string(invite.SenderID()) != "@notices:example.com" || invite.RoomID().String() != room || *invite.StateKey() != bob {
+				t.Fatalf("CONTROL: the first invitation = %s, want one from @notices:example.com to the kept room %s", invite.JSON(), room)
+			}
+			if version == "12" && strings.Contains(room, ":") {
+				t.Errorf("CONTROL: a version 12 room id names a server: %s", room)
+			}
+
+			networks_database().exec("update actors set created=0 where id='m3'")
+			if domain := bridge_domain(alice); domain != "example.net" {
+				t.Fatalf("CONTROL: the account first now is on %q, not example.net", domain)
+			}
+			if !send("Second") {
+				t.Error("THE POINT: the notice after an older account came did not go")
+			}
+			if got := kept(); got != room {
+				t.Errorf("THE POINT: the notices room after an older account came = %s, want the one kept, %s", got, room)
+			}
+			if got := senders(room); !slices.Equal(got, []string{"@notices:example.com", "@notices:example.com"}) {
+				t.Errorf("THE POINT: the notices in the kept room came from %v, want both from @notices:example.com", got)
+			}
+
+			actor_tombstone(alice, "m1", "")
+			if !send("Third") {
+				t.Fatal("THE POINT: the notice once the account its room was made from went did not go")
+			}
+			fresh := kept()
+			if fresh == room || fresh == "" {
+				t.Fatalf("THE POINT: the notices room once the account it was made from went = %q, want a new one", fresh)
+			}
+			if got := senders(fresh); !slices.Equal(got, []string{"@notices:example.net"}) {
+				t.Errorf("THE POINT: the notices in the new room came from %v, want @notices:example.net", got)
+			}
+			if invite := invitation(2); string(invite.SenderID()) != "@notices:example.net" || invite.RoomID().String() != fresh || *invite.StateKey() != bob {
+				t.Errorf("THE POINT: the second invitation = %s, want one from @notices:example.net to %s", invite.JSON(), fresh)
+			}
+		})
+	}
+}
+
+// TestMatrixNoticesFromServedDomains: once the domain a user's notices room
+// was made from is deleted, the next notice goes in a room made from the
+// notices account on the domain of the user's next hosted Matrix account, and
+// once no domain of theirs is served, nothing goes; deleting a domain ends
+// none of the accounts on it.
+func TestMatrixNoticesFromServedDomains(t *testing.T) {
+	alice, _ := create_matrix_test_env(t)
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	bob := r.user("bob")
+	db_user_brief(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('l1', 'matrix', '', ?, '{}', 1, 1, 1)", bob)
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('example.net', 1, 1, 1)")
+	db_open("db/users.db").exec("insert or ignore into handles (domain, name, user, kind, created) values ('example.net', 'alice', 'u-alice', 'handle', 1)")
+	db_user_brief(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('m3', 'matrix', '', '@alice:example.net', ?, 2, 1, 1)", json_encode(map[string]any{"hosted": true, "handle": "alice", "domain": "example.net"}))
+	if err := actor_register(alice, "m3", "matrix", "example.net", "alice"); err != nil {
+		t.Fatal(err)
+	}
+	networks_database().exec("update actors set created=created+1 where id='m3'")
+	send := func(title string) bool {
+		return notices_send(alice, "l1", bob, title, "Hello", "")
+	}
+	kept := func() string {
+		row, _ := db_user_brief(alice, "networks").row("select room from notices where account='l1'")
+		return row_string(row, "room")
+	}
+	senders := func(room string) []string {
+		rows, _ := networks_database().rows("select sender from events where room=? and type='m.room.message' order by depth", room)
+		var out []string
+		for _, row := range rows {
+			out = append(out, row_string(row, "sender"))
+		}
+		return out
+	}
+	invitations := func() []gomatrixserverlib.PDU {
+		r.lock.Lock()
+		defer r.lock.Unlock()
+		return slices.Clone(r.invited)
+	}
+	live := func(id string) bool {
+		found, _ := networks_database().exists("select 1 from actors where id=? and deleted=0", id)
+		return found
+	}
+
+	if !send("First") {
+		t.Fatal("CONTROL: the first notice did not go")
+	}
+	room := kept()
+	wait(t, "the first invitation", func() bool { return len(invitations()) == 1 })
+	if invite := invitations()[0]; string(invite.SenderID()) != "@notices:example.com" || invite.RoomID().String() != room {
+		t.Fatalf("CONTROL: the first invitation = %s, want one from @notices:example.com to %s", invite.JSON(), room)
+	}
+	if domain := bridge_domain(alice); domain != "example.com" {
+		t.Fatalf("CONTROL: bridge_domain = %q, want example.com", domain)
+	}
+
+	if err := domain_delete("example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if !live("m1") {
+		t.Error("THE POINT: deleting the domain ended the account on it")
+	}
+	if domain := bridge_domain(alice); domain != "example.net" {
+		t.Errorf("THE POINT: bridge_domain once example.com is deleted = %q, want example.net", domain)
+	}
+	if !send("Second") {
+		t.Fatal("THE POINT: the notice once the room's domain was deleted did not go")
+	}
+	fresh := kept()
+	if fresh == room || fresh == "" {
+		t.Fatalf("THE POINT: the notices room once its domain was deleted = %q, want a new one", fresh)
+	}
+	if got := senders(room); !slices.Equal(got, []string{"@notices:example.com"}) {
+		t.Errorf("THE POINT: the deleted domain's room was told %v, want only the first notice", got)
+	}
+	if got := senders(fresh); !slices.Equal(got, []string{"@notices:example.net"}) {
+		t.Errorf("THE POINT: the notices in the new room came from %v, want @notices:example.net", got)
+	}
+	wait(t, "the second invitation", func() bool { return len(invitations()) == 2 })
+	if invite := invitations()[1]; string(invite.SenderID()) != "@notices:example.net" || invite.RoomID().String() != fresh {
+		t.Errorf("THE POINT: the second invitation = %s, want one from @notices:example.net to %s", invite.JSON(), fresh)
+	}
+
+	if err := domain_delete("example.net"); err != nil {
+		t.Fatal(err)
+	}
+	if !live("m1") || !live("m3") {
+		t.Error("THE POINT: deleting the domains ended the accounts on them")
+	}
+	if domain := bridge_domain(alice); domain != "" {
+		t.Errorf("THE POINT: bridge_domain with no domain served = %q, want none", domain)
+	}
+	if send("Third") {
+		t.Error("THE POINT: a notice went with no domain of the user's served")
+	}
+	if got := senders(fresh); !slices.Equal(got, []string{"@notices:example.net"}) {
+		t.Errorf("THE POINT: the deleted domain's room was told %v, want only the second notice", got)
+	}
+	if n := len(invitations()); n != 2 {
+		t.Errorf("THE POINT: %d invitations with no domain served, want 2", n)
 	}
 }
 

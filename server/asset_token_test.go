@@ -23,7 +23,7 @@ func asset_token_session(t *testing.T) {
 	t.Helper()
 	create_web_test_env(t)
 	db := db_open("db/sessions.db")
-	db.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
+	db.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', host text not null default '', primary key (user, code))")
 	db.exec("insert into sessions (user, code, secret, expires, created, address, agent) values ('u1', 'asset-session', 'asset-secret-12345678901234567890', ?, ?, '127.0.0.1', 'test')", now()+86400, now())
 }
 

@@ -512,6 +512,61 @@ func TestIcalQueryMatchesAlarmsByTheirTriggers(t *testing.T) {
 	}
 }
 
+// An alarm's repeats are counted in whole seconds and its REPEAT held to
+// ical_repeats_maximum, so a range centuries after the trigger finds the
+// repeat in it, a count of billions is answered at once rather than walked
+// one by one past the 292 years a time.Duration holds, and the steps that put
+// the count right are spent from the allowance.
+func TestIcalQueryCountsAnAlarmsRepeatsInSeconds(t *testing.T) {
+	alarm := func(trigger, repeat, duration string) *ical.Calendar {
+		return ical_test_component(t, "VEVENT", "DTSTART:20260907T090000Z\r\nDTEND:20260907T100000Z\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Soon\r\nTRIGGER;VALUE=DATE-TIME:"+trigger+"\r\nREPEAT:"+repeat+"\r\nDURATION:"+duration+"\r\nEND:VALARM\r\n")
+	}
+	match := func(cal *ical.Calendar, from, until time.Time, steps int) bool {
+		answer := make(chan bool, 1)
+		go func() {
+			answer <- ical_query_for(cal, &steps, time.UTC).matches(cal.Children[0].Children[0], nil, from, until)
+		}()
+		select {
+		case matched := <-answer:
+			return matched
+		case <-time.After(10 * time.Second):
+			t.Fatal("THE POINT: the alarm's test did not finish")
+			return false
+		}
+	}
+	second := func(year int, seconds int) time.Time {
+		return time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(seconds) * time.Second)
+	}
+
+	endless := alarm("17000101T000000Z", "9223372036854775807", "PT1S")
+	if match(endless, second(2400, 0), second(2400, 3600), ical_budget_object) {
+		t.Error("an alarm repeating a million seconds matched three centuries on")
+	}
+	daily := alarm("17000101T000000Z", "999999", "PT24H")
+	if !match(daily, second(2400, 0), second(2400, 1), ical_budget_object) {
+		t.Error("THE POINT: an alarm repeating every 24 hours did not match its repeat seven centuries on")
+	}
+	if match(daily, second(2400, 1), second(2400, 2), ical_budget_object) {
+		t.Error("an alarm repeating every 24 hours matched between its repeats")
+	}
+	held := alarm("20260101T000000Z", "9223372036854775807", "PT1S")
+	if !match(held, second(2026, 1000000), second(2026, 1000001), ical_budget_object) {
+		t.Error("an alarm's millionth repeat did not match")
+	}
+	if match(held, second(2026, 1000001), second(2026, 1000002), ical_budget_object) {
+		t.Error("THE POINT: an alarm matched a repeat past the most REPEAT is held to")
+	}
+	// The test itself is a step; a count the remaining allowance cannot put
+	// right is a match, as a spent allowance is everywhere.
+	hourly := alarm("20260101T000000Z", "100", "PT1H")
+	if match(hourly, second(2026, 1800), second(2026, 1900), ical_budget_object) {
+		t.Error("an hourly alarm matched between its repeats")
+	}
+	if !match(hourly, second(2026, 1800), second(2026, 1900), 1) {
+		t.Error("THE POINT: an alarm whose count the allowance could not put right was no match")
+	}
+}
+
 // An occurrence an override replaces is not one of the series' own: the
 // series does not overlap a range holding only that slot, and nor do its
 // alarms; the override overlaps its own.
@@ -608,6 +663,38 @@ func TestIcalInstancesFollowARangeOverride(t *testing.T) {
 	}
 	if got := ical_instances(single, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), time.UTC, false); len(got) != 1 || got[0].(map[string]any)["summary"] != "Once (moved)" {
 		t.Errorf("an event moved by an override of its one occurrence = %v", got)
+	}
+}
+
+// Each occurrence an override governs names it, by its RECURRENCE-ID: an
+// override's own, and each later one a future override takes, beside the
+// series occurrence it stands for, so a client opens it from the override in
+// force; the series' own occurrences name none.
+func TestIcalInstancesNameTheirGoverningOverride(t *testing.T) {
+	cal, err := ical_decode(ical_test_ranged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, item := range ical_instances(cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC), time.UTC, false) {
+		m := item.(map[string]any)
+		line := time.Unix(m["start"].(int64), 0).UTC().Format("01-02")
+		if override, ok := m["override"].(int64); ok {
+			line += " by " + time.Unix(override, 0).UTC().Format("01-02 15:04")
+		}
+		got = append(got, line)
+	}
+	want := []string{
+		"09-07",
+		"09-14",
+		"09-21 by 09-21 09:00",
+		"09-28 by 09-21 09:00",
+		"10-06 by 10-05 09:00",
+		"10-12 by 10-12 09:00",
+		"10-19 by 10-12 09:00",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("THE POINT: governing overrides:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
 

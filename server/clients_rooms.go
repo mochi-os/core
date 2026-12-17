@@ -318,12 +318,19 @@ func (j *clients_judge) standing(snapshot int64) clients_standing {
 // it (0 where none is) and changing the state where it is an accepted state
 // event. The state such an event makes differs, for the rule, from the state
 // before it only where the event sets the visibility: one setting the user's
-// own membership is theirs to read whatever it is.
+// own membership is theirs to read whatever it is. A redaction the server
+// would not apply is no one's to read (rooms_redact): a client applies every
+// one it is given.
 func (j *clients_judge) decide(position int64, id string, kind string, key any, before int64, rejected bool) bool {
 	if position > j.ceiling {
 		return false
 	}
 	state, keyed := key.(string)
+	if kind == spec.MRoomRedaction && !keyed {
+		if found, _ := networks_database().exists("select 1 from events where id=? and withheld=1", id); found {
+			return false
+		}
+	}
 	if kind == spec.MRoomMember && keyed && state == j.user {
 		return true
 	}

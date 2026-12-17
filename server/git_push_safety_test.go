@@ -20,6 +20,7 @@ import (
 	"compress/zlib"
 	"crypto/rand"
 	"crypto/sha1"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +28,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -584,13 +586,17 @@ func TestPushLockIsPerOwner(t *testing.T) {
 func TestPushSpoolsShareTheOwnersRoom(t *testing.T) {
 	account := "spooling-owner"
 	reader, writer := io.Pipe()
-	first := make(chan error, 1)
+	type spooled struct {
+		staged int64
+		err    error
+	}
+	first := make(chan spooled, 1)
 	go func() {
-		file, err := git_spool(reader, t.TempDir(), account, 1000)
+		file, staged, err := git_spool(reader, t.TempDir(), account, 1000)
 		if file != nil {
 			file.Close()
 		}
-		first <- err
+		first <- spooled{staged, err}
 	}()
 	go writer.Write(make([]byte, 600))
 	for deadline := time.Now().Add(5 * time.Second); multipart_inflight_total(account) < 600; {
@@ -600,7 +606,7 @@ func TestPushSpoolsShareTheOwnersRoom(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	file, err := git_spool(bytes.NewReader(make([]byte, 600)), t.TempDir(), account, 1000)
+	file, _, err := git_spool(bytes.NewReader(make([]byte, 600)), t.TempDir(), account, 1000)
 	var refusal *git_refusal
 	if !errors.As(err, &refusal) {
 		t.Errorf("THE POINT: a second spool of 600 bytes beside one of 600 against room for 1000 gave %v, want a refusal", err)
@@ -610,18 +616,97 @@ func TestPushSpoolsShareTheOwnersRoom(t *testing.T) {
 	}
 
 	writer.Close()
-	if err := <-first; err != nil {
-		t.Fatalf("CONTROL: the first spool: %v", err)
+	result := <-first
+	if result.err != nil {
+		t.Fatalf("CONTROL: the first spool: %v", result.err)
 	}
-	if total := multipart_inflight_total(account); total != 0 {
-		t.Errorf("%d bytes are still counted in flight once both spools ended", total)
+	// #89: a pack spooled and staged, waiting for its owner's push lock, still
+	// counts until its staging directory is removed; the refused one does not.
+	if total := multipart_inflight_total(account); total != 600 || result.staged != 600 {
+		t.Errorf("THE POINT: %d bytes counted in flight (%d answered) once the first pack was staged, want its 600", total, result.staged)
 	}
-	file, err = git_spool(bytes.NewReader(make([]byte, 600)), t.TempDir(), account, 1000)
+	file, _, err = git_spool(bytes.NewReader(make([]byte, 600)), t.TempDir(), account, 1000)
+	if !errors.As(err, &refusal) {
+		t.Errorf("THE POINT: a spool of 600 bytes beside a staged pack of 600 against room for 1000 gave %v, want a refusal", err)
+	}
+	if file != nil {
+		file.Close()
+	}
+
+	// As git_receive_pack does where it removes the staging directory.
+	multipart_inflight_add(account, -result.staged)
+	file, staged, err := git_spool(bytes.NewReader(make([]byte, 600)), t.TempDir(), account, 1000)
 	if err != nil {
 		t.Errorf("CONTROL: a spool alone within the room was refused: %v", err)
 	}
 	if file != nil {
 		file.Close()
+	}
+	multipart_inflight_add(account, -staged)
+	if total := multipart_inflight_total(account); total != 0 {
+		t.Errorf("%d bytes are still counted in flight once every staged pack was given back", total)
+	}
+}
+
+// TestPushStagedPackCountsUntilRemoved is #89 through git_receive_pack: a push
+// whose pack is staged while another push of its owner holds the lock counts
+// its pack against the owner's room for as long as it waits, and gives it back
+// once its staging is gone.
+func TestPushStagedPackCountsUntilRemoved(t *testing.T) {
+	user, _ := create_git_test_env(t)
+	if err := git_init(user, test_app, "queued"); err != nil {
+		t.Fatalf("git_init: %v", err)
+	}
+	hash, pack := push_blob(t, push_noise(t, 4096))
+	request := packp.NewReferenceUpdateRequest()
+	request.Capabilities.Set(capability.ReportStatus)
+	request.Commands = []*packp.Command{{Name: plumbing.NewBranchReferenceName("main"), Old: plumbing.ZeroHash, New: hash}}
+	request.Packfile = io.NopCloser(bytes.NewReader(pack))
+	var body bytes.Buffer
+	if err := request.Encode(&body); err != nil {
+		t.Fatalf("encode push: %v", err)
+	}
+
+	lock := git_push_lock(user.UID)
+	lock.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			lock.Unlock()
+		}
+	}()
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest("POST", "/", nil)
+	done := make(chan struct{})
+	go func() {
+		git_receive_pack(context, git_repo_path(user, test_app, "queued"), io.NopCloser(&body), user, user, 1<<20)
+		close(done)
+	}()
+	staged := int64(len(pack))
+	for deadline := time.Now().Add(5 * time.Second); multipart_inflight_total(user.UID) < staged; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("THE POINT: a push staged and waiting for the lock counts %d bytes in flight, want its pack's %d", multipart_inflight_total(user.UID), staged)
+		}
+	}
+	file, _, err := git_spool(bytes.NewReader(make([]byte, 100)), t.TempDir(), user.UID, staged+99)
+	var refusal *git_refusal
+	if !errors.As(err, &refusal) {
+		t.Errorf("THE POINT: a spool beside a queued push's staged pack, past the room, gave %v, want a refusal", err)
+	}
+	if file != nil {
+		file.Close()
+	}
+
+	lock.Unlock()
+	locked = false
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the queued push did not finish once the lock was free")
+	}
+	if total := multipart_inflight_total(user.UID); total != 0 {
+		t.Errorf("THE POINT: %d bytes still counted in flight once the push's staging was removed", total)
 	}
 }
 
@@ -1773,6 +1858,119 @@ func push_delta_pack(t *testing.T, base, delta []byte) []byte {
 	compress(delta)
 	sum := sha1.Sum(pack.Bytes())
 	return append(pack.Bytes(), sum[:]...)
+}
+
+// TestPushRefusesAWholeObjectTooLargeToHold is #87: go-git's parse holds each
+// pushed object whole, about three times over, so a blob of zeros a few
+// megabytes on the wire could take gigabytes of the server's memory. An entry
+// declaring 256 MiB is refused from its header.
+func TestPushRefusesAWholeObjectTooLargeToHold(t *testing.T) {
+	path, _ := repack_test_empty(t)
+	staging := store_stage(t, path)
+	_, err := git_receive(store_spool(t, staging, store_entry(256<<20)), staging, path, 1<<40)
+	var refusal *git_refusal
+	if !errors.As(err, &refusal) || !strings.Contains(err.Error(), "over the") {
+		t.Errorf("THE POINT: an entry declaring 256 MiB gave %v, want a refusal from its header", err)
+	}
+}
+
+// TestPushRefusesAPackOfTooManyEntries is #90: the parse keeps a record of
+// every entry of a pushed pack, so the count its header declares is refused
+// before any entry is read.
+func TestPushRefusesAPackOfTooManyEntries(t *testing.T) {
+	path, _ := repack_test_empty(t)
+	var data bytes.Buffer
+	data.WriteString("PACK")
+	binary.Write(&data, binary.BigEndian, uint32(2))
+	binary.Write(&data, binary.BigEndian, uint32(git_entries_maximum+1))
+	sum := sha1.Sum(data.Bytes())
+	data.Write(sum[:])
+	staging := store_stage(t, path)
+	_, err := git_index(store_spool(t, staging, data.Bytes()), path, git_meter{remaining: 1 << 40, metered: true})
+	var refusal *git_refusal
+	if !errors.As(err, &refusal) || !strings.Contains(err.Error(), "entries") {
+		t.Errorf("THE POINT: a pack declaring %d entries gave %v, want a refusal", git_entries_maximum+1, err)
+	}
+}
+
+// TestPushChargesEveryEntry is #90: an empty blob cost nothing on the meter,
+// so a pack of millions of them, a few megabytes compressed, passed any
+// account's room while its parse kept a record of each. Every entry is charged
+// git_entry_cost as well as its size.
+func TestPushChargesEveryEntry(t *testing.T) {
+	path, _ := repack_test_empty(t)
+	parts := make([]store_part, 100)
+	for i := range parts {
+		parts[i] = store_part{kind: plumbing.BlobObject, size: 0}
+	}
+	data := store_parts(parts...)
+	index := func(remaining int64) error {
+		t.Helper()
+		staging := store_stage(t, path)
+		_, err := git_index(store_spool(t, staging, data), path, git_meter{remaining: remaining, metered: true})
+		return err
+	}
+	var refusal *git_refusal
+	if err := index(100*git_entry_cost - 1); !errors.As(err, &refusal) {
+		t.Errorf("THE POINT: 100 empty blobs against room for less than 100 entries gave %v, want a refusal", err)
+	}
+	if err := index(100 * git_entry_cost); errors.As(err, &refusal) {
+		t.Errorf("CONTROL: 100 empty blobs against room for 100 entries were refused: %v", err)
+	}
+}
+
+// push_reference_delta is a reference delta onto hash declaring a base of
+// declared bytes, which makes one byte, "x", of none of it.
+func push_reference_delta(hash plumbing.Hash, declared uint64) store_part {
+	delta := append(append(push_delta_size(declared), push_delta_size(1)...), 0x01, 'x')
+	return store_part{kind: plumbing.REFDeltaObject, size: int64(len(delta)), reference: hash, content: delta}
+}
+
+// TestPushRefusesADeltaOntoABaseOfAnotherSize is #91: the first pass bounded
+// the base size a delta declares, never the size of the repository object it
+// names, which both parses read whole before the delta failed to apply. A push
+// of one reference delta of a few dozen bytes cost a large file's size in
+// memory, twice over, every time. Refused before the base is read.
+func TestPushRefusesADeltaOntoABaseOfAnotherSize(t *testing.T) {
+	user, _ := create_git_test_env(t)
+	if err := git_init(user, test_app, "bases"); err != nil {
+		t.Fatalf("git_init: %v", err)
+	}
+	path := git_repo_path(user, test_app, "bases")
+	repo, err := git_open(user, test_app, "bases")
+	if err != nil {
+		t.Fatalf("git_open: %v", err)
+	}
+	size := 16 << 20
+	large := read_blob(t, repo, make([]byte, size))
+	small := read_blob(t, repo, []byte("tiny"))
+	git_close(repo.Storer)
+
+	receive := func(parts ...store_part) (uint64, error) {
+		t.Helper()
+		staging := store_stage(t, path)
+		file := store_spool(t, staging, store_parts(parts...))
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		_, err := git_receive(file, staging, path, 0)
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc, err
+	}
+	var refusal *git_refusal
+	allocated, err := receive(push_reference_delta(large, 6))
+	if !errors.As(err, &refusal) || !strings.Contains(err.Error(), "repository holds") {
+		t.Errorf("THE POINT: a delta declaring 6 bytes onto a %d byte blob gave %v, want a refusal", size, err)
+	}
+	if allocated > uint64(size/2) {
+		t.Errorf("THE POINT: refusing a delta onto a %d byte blob allocated %d bytes: the base was read", size, allocated)
+	}
+
+	// A second delta naming the same base with another size than the first.
+	_, err = receive(push_reference_delta(small, 4), push_reference_delta(small, 3))
+	if !errors.As(err, &refusal) || !strings.Contains(err.Error(), "declaring it") {
+		t.Errorf("THE POINT: two deltas declaring one base 4 and 3 bytes gave %v, want a refusal", err)
+	}
 }
 
 // TestPushRefusesADeltaDeclaringAnEnormousObject. The first pass over a

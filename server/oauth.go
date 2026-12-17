@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -267,20 +268,66 @@ func oauth_oidc_provider(issuer string, tenanted bool) (*oidc.Provider, error) {
 	return p, nil
 }
 
-// oauth_redirect returns the absolute callback URL for a provider, using
-// oauth_public_url if set, otherwise deriving from the request host.
+// oauth_redirect returns the absolute callback URL for a provider: the public
+// URL the owner set where the request came by its host, or with no request at
+// hand (server_public_setting), and empty with neither, since no provider
+// takes a bare path. Otherwise, for an ordinary provider, the host the request
+// came by, whatever it is, as the setting promises where it is left empty: the
+// provider refuses a redirect not registered with it, so a Host header naming
+// another host takes no code there, and a ceremony begun on another domain
+// comes back to it, where its browser's binding cookie is. A network provider
+// is different: the server itself registers or publishes the redirect it
+// builds - Mastodon's app registration, Bluesky's client document - so a
+// callback on whatever host a client named would hand the code to that host.
+// Its callback is only ever on a host the server answers for: a domain it
+// serves (web_served_host), or plain HTTP on a loopback name (oauth_loopback)
+// for a development instance reached from the machine itself; empty for any
+// other, where no ceremony begins.
 func oauth_redirect(c *gin.Context, provider string) string {
-	base := setting_effective("oauth_public_url")
-	if base != "" {
-		return strings.TrimRight(base, "/") + "/_/auth/oauth/" + provider + "/callback"
+	path := "/_/auth/oauth/" + provider + "/callback"
+	if c == nil || c.Request == nil {
+		if base := server_public_setting(""); base != "" {
+			return base + path
+		}
+		return ""
 	}
-	// A Bluesky ceremony's redirect is the one its client document names, on
-	// the host the request came by, which bluesky_prepare sets.
+	if base := server_public_setting((&url.URL{Host: c.Request.Host}).Hostname()); base != "" {
+		return base + path
+	}
 	scheme := "http"
 	if web_https && !web_is_localhost(c) {
 		scheme = "https"
 	}
-	return scheme + "://" + c.Request.Host + "/_/auth/oauth/" + provider + "/callback"
+	if p, ok := oauth_providers()[provider]; ok && p.network == "" {
+		return scheme + "://" + c.Request.Host + path
+	}
+	// A Bluesky ceremony's redirect is the one its client document names, on
+	// the host the request came by, which bluesky_prepare sets.
+	if web_served_host(c) != "" {
+		return scheme + "://" + c.Request.Host + path
+	}
+	if web_is_localhost(c) && oauth_loopback(c.Request.Host) {
+		return "http://" + c.Request.Host + path
+	}
+	return ""
+}
+
+// oauth_loopback reports whether a request's host names this machine's own
+// loopback interface: localhost, a name under it, or a loopback address, with
+// any port. A request from the machine itself (web_is_localhost) is not
+// enough on its own: behind a proxy on the same machine every request comes
+// from there, carrying whatever Host its client wrote, while a callback on a
+// loopback name can only ever reach the browser's own machine.
+func oauth_loopback(host string) bool {
+	if name, _, err := net.SplitHostPort(host); err == nil {
+		host = name
+	}
+	host = strings.ToLower(strings.TrimSuffix(strings.Trim(host, "[]"), "."))
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // oauth_pkce generates a 64-character code verifier and its S256 challenge.
@@ -313,13 +360,23 @@ func oauth_error_redirect(c *gin.Context, code string, extras map[string]string)
 // HTTP handlers
 // ============================================================================
 
+// oauth_target_maximum and oauth_email_maximum bound the page to return to and
+// the typed address web_oauth_begin keeps in a ceremony row for an anonymous
+// caller: a path on this server, and a mailbox, which is never longer than 254.
+const (
+	oauth_target_maximum = 2048
+	oauth_email_maximum  = 254
+)
+
 // POST /_/auth/oauth/:provider/begin
 // Body: {target, link}. Returns {url} to redirect the browser to.
 func web_oauth_begin(c *gin.Context) {
 	name := c.Param("provider")
 	reg := oauth_providers()
 	provider, ok := reg[name]
-	if !ok || !oauth_enabled(name) {
+	// A network provider has no callback on a host the server does not answer
+	// for (oauth_redirect), so it begins nothing there.
+	if !ok || !oauth_enabled(name) || oauth_redirect(c, name) == "" {
 		respond_error(c, http.StatusNotFound, "unknown_provider", "errors.unknown_provider", nil)
 		return
 	}
@@ -339,6 +396,12 @@ func web_oauth_begin(c *gin.Context) {
 	// is not an error here; anything else is a malformed body that would
 	// otherwise start a ceremony with every field zeroed.
 	if err := c.ShouldBindJSON(&body); err != nil && err != io.EOF {
+		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
+		return
+	}
+	// The ceremony row keeps the target and the address as sent, for anyone
+	// who asks; a path and an address have lengths no real one passes.
+	if len(body.Target) > oauth_target_maximum || len(body.Email) > oauth_email_maximum {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
@@ -473,8 +536,14 @@ func oauth_ceremony_prepare(c *gin.Context, name, user_id, target, mode, scheme,
 }
 
 // oauth_ceremony_begin stores a prepared ceremony, bound to the user when one
-// began it, and returns the URL the browser visits and the return nonce.
+// began it, and returns the URL the browser visits and the return nonce. A
+// ceremony with no callback (oauth_redirect) - a network provider's prepared
+// on a host the server does not answer for, or any prepared with no request
+// and no public URL - is refused.
 func oauth_ceremony_begin(c *gin.Context, provider *oauth_provider, name string, user_id string, state string, st *oauth_state) (string, string, error) {
+	if st.Redirect == "" {
+		return "", "", refuse(http.StatusNotFound, "errors.unknown_provider", nil)
+	}
 	consent, err := oauth_consent_url(provider, name, state, st)
 	if err != nil {
 		return "", "", err
@@ -1146,7 +1215,7 @@ func oauth_login(c *gin.Context, provider string, p *oauth_profile, target, expe
 	// the frontend (lib/profile-cookie.ts), so it must NOT be HttpOnly.
 	oauth_set_profile_cookie(c, p)
 
-	auth_redirect_login(c, user, "/login/identity")
+	auth_redirect_login(c, user, app_login_route("identity"))
 }
 
 // oauth_login_complete signs in a user a provider has proved. OAuth proves a
@@ -1541,7 +1610,7 @@ func api_user_oauth_link(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 // ours, so the callback hands the app a code through its deep link instead,
 // with the nonce returned here, and the app redeems it with verify.finish.
 func api_user_oauth_verify_begin(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	if err := require_permission(t, fn, "user/authentication/write"); err != nil {
+	if err := reauthentication_permission(t, fn); err != nil {
 		return sl_error(fn, "%v", err)
 	}
 	user := principal_caller(t)
@@ -1617,7 +1686,7 @@ func oauth_reauthentication_begun(url string, nonce string, scheme string) map[s
 // another session, or the authenticated provider account was not linked to
 // this user.
 func api_user_oauth_verify_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	if err := require_permission(t, fn, "user/authentication/write"); err != nil {
+	if err := reauthentication_permission(t, fn); err != nil {
 		return sl_error(fn, "%v", err)
 	}
 	user := principal_caller(t)
@@ -2217,23 +2286,29 @@ func identity_name_or_empty(user *User) string {
 }
 
 // POST /_/auth/oauth/exchange
-// Body: {code, verifier, network}. The app posts the exchange code it received
-// in the deep link, plus the PKCE verifier matching the challenge supplied at
-// /begin, and the token of a pending network identity its sign-in joins, if it
-// holds one. Returns the same JSON shape as /code/verify (session via
-// Set-Cookie + body metadata, or {mfa, partial, remaining} for incomplete
-// logins), or {pending, network, token} for a network identity nobody holds.
+// Body: {code, verifier, network, proof}. The app posts the exchange code it
+// received in the deep link, plus the PKCE verifier matching the challenge
+// supplied at /begin, and the token of a pending network identity its sign-in
+// joins, if it holds one, with proof, the verifier of the challenge that token
+// is bound to. Returns the same JSON shape as /code/verify (session via
+// Set-Cookie + body metadata, with joined where a pending identity was
+// carried, or {mfa, partial, remaining} for incomplete logins), or
+// {pending, network, token} for a network identity nobody holds, bound to
+// this exchange's challenge (network_login_exchange).
 func web_oauth_exchange(c *gin.Context) {
 	var body struct {
 		Code     string `json:"code"`
 		Verifier string `json:"verifier"`
 		Network  string `json:"network"`
+		Proof    string `json:"proof"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil || body.Code == "" || body.Verifier == "" {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
-	network_login_carry(c, body.Network)
+	if !network_login_carry(c, body.Network, body.Proof) {
+		return
+	}
 
 	// Single-use: consume the row whether or not the verifier matches, so a
 	// brute-force search of verifiers can't try multiple times.
@@ -2275,7 +2350,7 @@ func web_oauth_exchange(c *gin.Context) {
 		return
 	}
 	if pending, ok := data["pending"].(map[string]any); ok {
-		network_login_exchange(c, pending)
+		network_login_exchange(c, pending, stored_challenge)
 		return
 	}
 
@@ -2309,6 +2384,7 @@ func web_oauth_exchange(c *gin.Context) {
 	if profile, ok := data["profile"].(map[string]any); ok {
 		resp["profile"] = profile
 	}
+	network_login_answer(c, resp)
 	c.JSON(http.StatusOK, resp)
 }
 

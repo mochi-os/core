@@ -15,6 +15,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -735,6 +737,13 @@ var (
 			{"interests/read", ""},
 			{"interests/write", ""},
 			{"tokens/create", ""},
+			// The step-up withdrawing a forum's community or deleting the
+			// forum asks before its hosted group account goes: which factors
+			// to check, checking each, and spending the proof.
+			{"user/authentication/read", ""},
+			{"user/authentication/sign", ""},
+			{"user/sessions/write", ""},
+			{"user/verification/write", ""},
 		}},
 		{"12NgqPUqEPpSvh3aNCbn1r5wxHRRzTb8mjb3p4LdYFWoXM6qvJG", "Go", []struct{ Permission, Object string }{
 			{"friends/read", ""},
@@ -917,6 +926,7 @@ var (
 		"themes":   sl.NewBuiltin("mochi.app.themes", api_app_themes),
 		"track":    api_app_track,
 		"url":      sl.NewBuiltin("mochi.app.url", api_app_url),
+		"address":  sl.NewBuiltin("mochi.app.address", api_app_address),
 		"version":  api_app_version,
 	})
 )
@@ -4456,6 +4466,135 @@ func api_app_url(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple)
 	}
 	user := principal_caller(t)
 	return sl.String(app.url_path(user)), nil
+}
+
+// mochi.app.address(domain, entity="") -> string: The address the calling app answers at
+// on a domain this server serves, which a link to one of its pages there is
+// built on: the server's address on the domain (mochi.server.url's, the public
+// URL the owner set where it names the domain) and the app's own path, where
+// no route takes that path; the server's address and the route's path - none
+// for a route over the whole domain - where a route to the app takes it, or,
+// given an entity (an id or fingerprint), a route to that entity, beneath
+// which /<fingerprint>/... reaches the entity's pages; empty where a route
+// sends the path elsewhere (another app, another entity, a redirect), or the
+// server does not serve the domain. A port given with the domain is set aside
+func api_app_address(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	var domain, entity string
+	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "domain", &domain, "entity?", &entity); err != nil {
+		return sl_error(fn, "%v", err)
+	}
+	app := principal_app(t)
+	if app == nil {
+		return sl_error(fn, "no app")
+	}
+	return sl.String(app_address(app, principal_caller(t), domain, entity)), nil
+}
+
+// app_address is the address an app answers at on a domain
+// (mochi.app.address), as a request reaches the app's own path there
+// (domain_serving): the app's path is read as the domain's owner - the owner
+// of the route over its whole - has it, else as the caller has it, and a
+// route's target is resolved as web_path resolves an "app" or "entity"
+// route's. An "entity" route answers only for the entity given, "" for none,
+// and only where it serves that entity with the app. Of the domains with no
+// row of the server's, only the host of the public URL the owner set
+// (server_public_setting) answers: a request there reaches the app's own
+// path, as mochi.server.url() names it. A port given with the domain is
+// set aside: the address is the domain's, as the server answers it.
+func app_address(a *App, caller *User, domain string, entity string) string {
+	if host, _, err := net.SplitHostPort(domain); err == nil {
+		domain = host
+	} else if strings.HasPrefix(domain, "[") && strings.HasSuffix(domain, "]") {
+		domain = domain[1 : len(domain)-1]
+	}
+	domain = domain_normalise(domain)
+	if domain == "" || (!domain_served(domain) && server_public_setting(domain) == "") {
+		return ""
+	}
+	user := caller
+	if root := route_root(domain); root != nil && root.Owner != "" {
+		if owner := user_by_uid(root.Owner); owner != nil {
+			user = owner
+		}
+	}
+	path := a.url_path(user)
+	base := server_public_url(domain)
+	match := domain_serving(domain, &url.URL{Path: "/" + path + "/x"})
+	if match == nil {
+		return base + "/" + path
+	}
+	prefix := strings.TrimRight(match.route.Path, "/")
+	switch match.route.Method {
+	case "app":
+		if target := app_by_any(user, match.route.Target); target != nil && target.id == a.id {
+			return base + prefix
+		}
+	case "entity":
+		if entity == "" {
+			return ""
+		}
+		routed, given := entity_by_any(match.route.Target), entity_by_any(entity)
+		if routed == nil || given == nil || routed.ID != given.ID {
+			return ""
+		}
+		if owner := user_owning_entity(routed.ID); owner != nil {
+			if served := class_app_for(owner, routed.Class); served != nil && served.id == a.id {
+				return base + prefix
+			}
+		}
+	}
+	return ""
+}
+
+// service_address is the address on a domain (app_address) of the app a
+// user's service resolves to (app_for_service), which core builds a link to
+// one of the service's pages there on; empty where no app gives the service
+// or it does not answer on the domain.
+func service_address(user *User, service string, domain string) string {
+	a := app_for_service(user, service)
+	if a == nil {
+		return ""
+	}
+	return app_address(a, user, domain, "")
+}
+
+// app_link is where a link to a page here, written as a path from a host's
+// root as a notification or a redirect names one (/forums/<fingerprint>),
+// leads on a domain: the path as it stands where no route there takes it,
+// which a request reaches as web_path reaches an unrouted path; else the
+// address there (app_address) of the app the path's first segment names, as
+// web_path resolves an unrouted path's (web_path_app), with the rest of the
+// path after it. Empty where the link is not such a path, or a route takes
+// it and no app its first segment names answers on the domain.
+func app_link(user *User, domain string, link string) string {
+	address, err := url.Parse(link)
+	if err != nil || address.Scheme != "" || address.Host != "" || !strings.HasPrefix(address.Path, "/") {
+		return ""
+	}
+	if domain_serving(domain, &url.URL{Path: address.Path, RawPath: address.RawPath}) == nil {
+		return link
+	}
+	path, tail := link, ""
+	if i := strings.IndexAny(link, "?#"); i >= 0 {
+		path, tail = link[:i], link[i:]
+	}
+	first, rest, nested := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+	segment, err := url.PathUnescape(first)
+	if err != nil {
+		return ""
+	}
+	a := web_path_app(user, segment)
+	if a == nil {
+		return ""
+	}
+	base := app_address(a, user, domain, "")
+	if base == "" {
+		return ""
+	}
+	if nested {
+		base += "/" + rest
+	}
+	return base + tail
 }
 
 // mochi.app.services() -> list: The services the calling app is the active

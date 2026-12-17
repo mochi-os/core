@@ -487,9 +487,9 @@ func TestRepositoryWaitingUnread(t *testing.T) {
 		{"the repository", "networks", "repositories"},
 	} {
 		db := db_user(alice, c.database)
-		db.exec("alter table " + c.table + " rename to unread")
+		restore := signin_test_failing(db, c.table)
 		atproto_drain_account(ctx, waits, map[string]bool{})
-		db.exec("alter table unread rename to " + c.table)
+		restore()
 		db.close()
 		if n := repository_test_waiting(alice, "b1"); n != 1 {
 			t.Errorf("THE POINT: with %s unreadable the drain left %d of the 1 wait", c.name, n)
@@ -2177,7 +2177,21 @@ func TestUserUpgradeSixMovesRepositories(t *testing.T) {
 	networks_tables(users)
 	counts := map[string]int{}
 	for to, from := range moves {
-		rows, err := networks.internal.Query("select * from " + to)
+		// Only the columns the old table had: a later step's (repositories.cited)
+		// is not there to copy into.
+		old := map[string]bool{}
+		infos, _ := users.rows("select name from pragma_table_info(?)", from)
+		for _, info := range infos {
+			old[row_string(info, "name")] = true
+		}
+		var kept []string
+		infos, _ = networks.rows("select name from pragma_table_info(?)", to)
+		for _, info := range infos {
+			if name := row_string(info, "name"); old[name] {
+				kept = append(kept, name)
+			}
+		}
+		rows, err := networks.internal.Query("select " + strings.Join(kept, ", ") + " from " + to)
 		if err != nil {
 			t.Fatal(err)
 		}

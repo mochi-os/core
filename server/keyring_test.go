@@ -125,6 +125,113 @@ func TestKeyringWritesRefused(t *testing.T) {
 	})
 }
 
+// TestKeyringDeleteWhole: a device's deletion is one with the change that
+// tells of it: one refused part way leaves the device with all it had and
+// tells no one, and the deletion asked again deletes it all and tells of it.
+// The signature the device made on the account's master key goes with it, so
+// the master key is not served signed by a later device of that id, and the
+// servers sharing a room are told the master key changed.
+func TestKeyringDeleteWhole(t *testing.T) {
+	alice, _ := create_matrix_test_env(t)
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	matrix_join(t, r, alice, r.room("keys", "invite"))
+	user := "@alice:example.com"
+	db := networks_database()
+	device := must(keyring_device(user, "Phone"))
+	key := create_olm_key(t)
+	if status, body := keys_request(t, "m1", user, device, "POST", "keys/upload", map[string]any{
+		"device_keys":   key.device_keys(t, user, device),
+		"one_time_keys": map[string]any{"signed_curve25519:AAAAAQ": key.sign(t, map[string]any{"key": "one"}, user, "ed25519:"+device)},
+		"fallback_keys": map[string]any{"signed_curve25519:AAAAAG": key.sign(t, map[string]any{"key": "fallback", "fallback": true}, user, "ed25519:"+device)},
+	}); status != 200 {
+		t.Fatalf("CONTROL: the device putting up its keys = %d %v", status, body)
+	}
+	master := create_olm_key(t)
+	db.exec("insert into signing (user, purpose, key) values (?, 'master', ?)", user, json_encode(master.signing_key(user, "master")))
+	// The device's signature on the master key, and the self-signing key's on
+	// the device.
+	db.exec("insert into signatures (user, target, signer, id, value) values (?, ?, ?, ?, 'by the device')", user, master.public, user, "ed25519:"+device)
+	db.exec("insert into signatures (user, target, signer, id, value) values (?, ?, ?, 'ed25519:SELF', 'on the device')", user, device, user)
+	db.exec("insert into messages (user, device, sender, type, content, created) values (?, ?, '@bob:elsewhere.test', 'm.room.encrypted', '{}', ?)", user, device, now())
+	held := func() string {
+		counts := map[string]int{}
+		for _, table := range []string{"devices", "onetime", "fallbacks", "messages"} {
+			counts[table] = db.integer("select count(*) from "+table+" where user=? and device=?", user, device)
+		}
+		counts["signatures"] = db.integer("select count(*) from signatures where user=? and (target=? or (signer=? and id=?))", user, device, user, "ed25519:"+device)
+		return fmt.Sprint(counts)
+	}
+	changes := func() int {
+		return db.integer("select count(*) from changes where user=?", user)
+	}
+	all := held()
+	if all != "map[devices:1 fallbacks:1 messages:1 onetime:1 signatures:2]" {
+		t.Fatalf("CONTROL: the device holds %s", all)
+	}
+	told := changes()
+
+	allow := encryption_refusing(t, db, "signatures")
+	if err := keyring_delete(user, device); err == nil {
+		t.Error("CONTROL: a deletion refused part way was answered as done")
+	}
+	allow()
+	if got := held(); got != all || changes() != told {
+		t.Errorf("THE POINT: a deletion refused part way left %s of %s, and told of it %d times", got, all, changes()-told)
+	}
+
+	updates := len(r.edus_of("m.signing_key_update"))
+	if err := keyring_delete(user, device); err != nil {
+		t.Fatal(err)
+	}
+	if got := held(); got != "map[devices:0 fallbacks:0 messages:0 onetime:0 signatures:0]" {
+		t.Errorf("THE POINT: the deletion asked again left %s", got)
+	}
+	if changes() != told+1 {
+		t.Errorf("THE POINT: the deletion asked again was told of %d times, want once", changes()-told)
+	}
+	if signed := string(keyring_signing_key(user, "master")); strings.Contains(signed, "ed25519:"+device) || !strings.Contains(signed, master.public) {
+		t.Errorf("THE POINT: the master key is served as %s", signed)
+	}
+	wait(t, "THE POINT: the servers sharing a room told the master key changed", func() bool { return len(r.edus_of("m.signing_key_update")) > updates })
+}
+
+// TestKeyringDeleteInlineSignature: a client setting up cross-signing may
+// upload the master key with its device's signature inside, as mautrix does,
+// which is kept with the key. The device's deletion takes that signature
+// from the key served too, keeping the key's own, and tells the servers
+// sharing a room that the master key changed.
+func TestKeyringDeleteInlineSignature(t *testing.T) {
+	alice, _ := create_matrix_test_env(t)
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	matrix_join(t, r, alice, r.room("keys", "invite"))
+	user := "@alice:example.com"
+	device := must(keyring_device(user, "Phone"))
+	key := create_olm_key(t)
+	if status, body := keys_request(t, "m1", user, device, "POST", "keys/upload", map[string]any{"device_keys": key.device_keys(t, user, device)}); status != 200 {
+		t.Fatalf("CONTROL: the device putting up its keys = %d %v", status, body)
+	}
+	master := create_olm_key(t)
+	signed := key.sign(t, master.signing_key(user, "master"), user, "ed25519:"+device)
+	if answer := keyring_signing_upload(user, mustjson(map[string]any{"master_key": signed}), true); answer.status != 200 {
+		t.Fatalf("CONTROL: the master key's upload = %d %v", answer.status, answer.body)
+	}
+	if served := string(keyring_signing_key(user, "master")); !strings.Contains(served, "ed25519:"+device) || !strings.Contains(served, "ed25519:"+master.public) {
+		t.Fatalf("CONTROL: the master key is served as %s", served)
+	}
+	updates := len(r.edus_of("m.signing_key_update"))
+	if err := keyring_delete(user, device); err != nil {
+		t.Fatal(err)
+	}
+	served := string(keyring_signing_key(user, "master"))
+	if strings.Contains(served, "ed25519:"+device) {
+		t.Errorf("THE POINT: the master key is served signed by the deleted device: %s", served)
+	}
+	if !strings.Contains(served, "ed25519:"+master.public) {
+		t.Errorf("THE POINT: the master key lost its own signature: %s", served)
+	}
+	wait(t, "THE POINT: the servers sharing a room told the master key changed", func() bool { return len(r.edus_of("m.signing_key_update")) > updates })
+}
+
 func TestKeyringDeviceLists(t *testing.T) {
 	alice, _ := create_matrix_test_env(t)
 	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)

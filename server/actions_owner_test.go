@@ -134,7 +134,7 @@ func TestActionAttrNamesCoversNewFields(t *testing.T) {
 	for _, n := range (&Action{}).AttrNames() {
 		names[n] = true
 	}
-	for _, want := range []string{"owner", "entity", "routing"} {
+	for _, want := range []string{"owner", "entity", "routing", "base"} {
 		if !names[want] {
 			t.Errorf("AttrNames is missing %q", want)
 		}

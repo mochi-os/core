@@ -105,32 +105,32 @@ func rules_rules(user string) map[string][]rules_rule {
 		rows, _ = db.rows("select kind, id, priority, body, enabled from rules where user=? order by kind, priority desc, position", user)
 		db.close()
 	}
-	changed := map[string]map[string]any{}
+	changed := map[string]rules_rule{}
 	own := map[string][]rules_rule{}
 	for _, row := range rows {
-		kind, id := row_string(row, "kind"), row_string(row, "id")
-		var body map[string]any
-		json.Unmarshal([]byte(row_string(row, "body")), &body)
-		if strings.HasPrefix(id, ".") {
-			body["enabled"] = row_int(row, "enabled") != 0
-			changed[kind+"\x00"+id] = body
+		kind, id, body := row_string(row, "kind"), row_string(row, "id"), row_string(row, "body")
+		// A rule kept larger than a rule may be, before rules were bounded,
+		// is left out.
+		if len(body) > rules_body_maximum {
 			continue
 		}
 		var rule rules_rule
-		json.Unmarshal([]byte(row_string(row, "body")), &rule)
+		json.Unmarshal([]byte(body), &rule)
 		rule.ID, rule.Default, rule.Enabled = id, false, row_int(row, "enabled") != 0
+		if strings.HasPrefix(id, ".") {
+			changed[kind+"\x00"+id] = rule
+			continue
+		}
 		own[kind] = append(own[kind], rule)
 	}
 	out := map[string][]rules_rule{}
 	for _, kind := range rules_kinds {
 		var held []rules_rule
 		for _, rule := range defaults[kind] {
-			if change := changed[kind+"\x00"+rule.ID]; change != nil {
-				if enabled, ok := change["enabled"].(bool); ok {
-					rule.Enabled = enabled
-				}
-				if actions, ok := change["actions"].([]any); ok {
-					rule.Actions = actions
+			if change, ok := changed[kind+"\x00"+rule.ID]; ok {
+				rule.Enabled = change.Enabled
+				if change.Actions != nil {
+					rule.Actions = change.Actions
 				}
 			}
 			held = append(held, rule)
@@ -177,13 +177,14 @@ func rules_flatten(prefix string, value any, out map[string]any) {
 	}
 }
 
-// Bounds on a user's push rules: a pattern's bytes, a rule's conditions, and
-// the rules of their own. Each event in each room the user is in is weighed
-// against every one, and a pattern is matched in time its length times the
-// value's.
+// Bounds on a user's push rules: a pattern's bytes, a rule's conditions, a
+// rule's bytes as kept (its actions, conditions and pattern), and the rules
+// of their own. Each event in each room the user is in is weighed against
+// every one, and a pattern is matched in time its length times the value's.
 const (
 	rules_pattern_maximum    = 256
 	rules_conditions_maximum = 16
+	rules_body_maximum       = 16 << 10
 	rules_maximum            = 500
 )
 
@@ -669,6 +670,9 @@ func rules_route(c *gin.Context, s *clients_session, parts []string) {
 		enabled := found.Enabled
 		if row != nil {
 			json.Unmarshal([]byte(row_string(row, "body")), &held)
+			if held == nil {
+				held = map[string]any{}
+			}
 		} else if !found.Default {
 			held = map[string]any{"conditions": found.Conditions, "pattern": found.Pattern, "actions": found.Actions}
 		}
@@ -686,6 +690,10 @@ func rules_route(c *gin.Context, s *clients_session, parts []string) {
 				return
 			}
 			held["actions"] = actions
+		}
+		if refusal := rules_sized(held); refusal != "" {
+			clients_error(c, http.StatusBadRequest, "M_INVALID_PARAM", refusal)
+			return
 		}
 		rules_keep(s.h.address, kind, id, 0, held, enabled)
 		c.JSON(http.StatusOK, map[string]any{})
@@ -706,7 +714,7 @@ func rules_route(c *gin.Context, s *clients_session, parts []string) {
 			clients_error(c, http.StatusBadRequest, "M_INVALID_PARAM", "The rule is not complete")
 			return
 		}
-		if refusal := rules_bounded(s.h.address, kind, id, body.Pattern, body.Conditions, rules[kind]); refusal != "" {
+		if refusal := rules_bounded(s.h.address, kind, id, body.Pattern, body.Conditions, body.Actions, rules[kind]); refusal != "" {
 			clients_error(c, http.StatusBadRequest, "M_INVALID_PARAM", refusal)
 			return
 		}
@@ -730,9 +738,10 @@ func rules_route(c *gin.Context, s *clients_session, parts []string) {
 
 // rules_bounded is why a rule of the user's may not be kept as asked, or ""
 // where it may: a pattern, its own or a condition's, longer than
-// rules_pattern_maximum, more conditions than rules_conditions_maximum, or a
-// rule past the rules_maximum of the user's own.
-func rules_bounded(user string, kind string, id string, pattern string, conditions []map[string]any, held []rules_rule) string {
+// rules_pattern_maximum, more conditions than rules_conditions_maximum, a
+// rule past rules_body_maximum as kept, or a rule past the rules_maximum of
+// the user's own.
+func rules_bounded(user string, kind string, id string, pattern string, conditions []map[string]any, actions []any, held []rules_rule) string {
 	if len(pattern) > rules_pattern_maximum {
 		return "The pattern is too long"
 	}
@@ -743,6 +752,9 @@ func rules_bounded(user string, kind string, id string, pattern string, conditio
 		if text, _ := condition["pattern"].(string); len(text) > rules_pattern_maximum {
 			return "A condition's pattern is too long"
 		}
+	}
+	if refusal := rules_sized(map[string]any{"actions": actions, "conditions": conditions, "pattern": pattern}); refusal != "" {
+		return refusal
 	}
 	// One that replaces a rule of the user's adds none.
 	for _, rule := range held {
@@ -757,6 +769,16 @@ func rules_bounded(user string, kind string, id string, pattern string, conditio
 	defer db.close()
 	if db.integer("select count(*) from rules where user=? and id not like '.%'", user) >= rules_maximum {
 		return "Too many push rules"
+	}
+	return ""
+}
+
+// rules_sized is why a rule's body may not be kept, or "" where it may: one
+// past rules_body_maximum encoded, which rules_rules would leave out. Every
+// writer of a rule's body asks it.
+func rules_sized(body map[string]any) string {
+	if len(json_encode(body)) > rules_body_maximum {
+		return "The rule is too large"
 	}
 	return ""
 }

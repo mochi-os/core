@@ -356,6 +356,156 @@ func TestXMPPNotices(t *testing.T) {
 	}
 }
 
+// TestXMPPNoticesComeFromTheAccountThatKnowsThem: a user with hosted XMPP
+// accounts on two domains is sent notices to an address from notices@ on
+// the domain of the account whose roster holds the address with a
+// subscription, newer though it is; with none holding it, or one holding it
+// with no subscription either way, from the oldest's.
+func TestXMPPNoticesComeFromTheAccountThatKnowsThem(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	remote := env.remote(t, "remote.test")
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('example.net', 1, 1, 1)")
+	db_open("db/users.db").exec("insert into handles (domain, name, user, kind, created) values ('example.net', 'alice', 'u-alice', 'handle', 1)")
+	db_user_brief(env.alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('x3', 'xmpp', '', 'alice@example.net', '{\"hosted\":true,\"handle\":\"alice\",\"domain\":\"example.net\"}', 2, 1)")
+	actor_register(env.alice, "x3", "xmpp", "example.net", "alice")
+	networks_database().exec("update actors set created=created+1 where id='x3'")
+	roster := db_user_brief(env.alice, "networks")
+	send := func(title string) string {
+		t.Helper()
+		if !notices_xmpp(env.alice, "carol@remote.test", title, "Hello", "") {
+			t.Fatalf("%s: the notice did not go", title)
+		}
+		wait(t, title+" at the linked account", func() bool { return len(remote.heard(title)) == 1 })
+		return remote.heard(title)[0]
+	}
+	if got := send("Known to no account"); !strings.Contains(got, `from="notices@example.com"`) {
+		t.Errorf("CONTROL: a notice to an address no account knows = %s, want it from the oldest account's domain", got)
+	}
+	roster.exec("insert into roster (account, address, subscription, ask, created, updated) values ('x3', 'carol@remote.test', 'none', 1, 1, 1)")
+	if got := send("Asked by the newer account"); !strings.Contains(got, `from="notices@example.com"`) {
+		t.Errorf("THE POINT: a notice to an address the newer account has only asked for = %s, want it from the oldest account's domain", got)
+	}
+	roster.exec("update roster set subscription='both', ask=0 where account='x3' and address='carol@remote.test'")
+	if got := send("Known to the newer account"); !strings.Contains(got, `from="notices@example.net"`) || !strings.Contains(got, `to="carol@remote.test"`) {
+		t.Errorf("THE POINT: a notice to an address on the newer account's roster = %s, want it from notices@example.net", got)
+	}
+}
+
+// TestXMPPNoticesFromServedDomains: once the domain of the user's oldest
+// hosted XMPP account is deleted, notices come from notices@ on the domain of
+// the next account, and once no domain of theirs is served, none go; deleting
+// a domain ends none of the accounts on it.
+func TestXMPPNoticesFromServedDomains(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	remote := env.remote(t, "remote.test")
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('example.net', 1, 1, 1)")
+	db_open("db/users.db").exec("insert into handles (domain, name, user, kind, created) values ('example.net', 'alice', 'u-alice', 'handle', 1)")
+	db_user_brief(env.alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('x3', 'xmpp', '', 'alice@example.net', '{\"hosted\":true,\"handle\":\"alice\",\"domain\":\"example.net\"}', 2, 1)")
+	actor_register(env.alice, "x3", "xmpp", "example.net", "alice")
+	networks_database().exec("update actors set created=created+1 where id='x3'")
+	to, err := xmpp_address("carol@remote.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := func(id string) bool {
+		found, _ := networks_database().exists("select 1 from actors where id=? and deleted=0", id)
+		return found
+	}
+	send := func(title string) string {
+		t.Helper()
+		if !notices_xmpp(env.alice, "carol@remote.test", title, "Hello", "") {
+			t.Fatalf("THE POINT: %s: the notice did not go", title)
+		}
+		wait(t, title+" at the linked account", func() bool { return len(remote.heard(title)) == 1 })
+		return remote.heard(title)[0]
+	}
+
+	if got := send("First"); !strings.Contains(got, `from="notices@example.com"`) {
+		t.Fatalf("CONTROL: the first notice = %s, want it from notices@example.com", got)
+	}
+
+	if err := domain_delete("example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if !live("x1") {
+		t.Error("THE POINT: deleting the domain ended the account on it")
+	}
+	if domain := notices_domain(env.alice, to); domain != "example.net" {
+		t.Errorf("THE POINT: notices_domain once example.com is deleted = %q, want example.net", domain)
+	}
+	if got := send("Second"); !strings.Contains(got, `from="notices@example.net"`) || !strings.Contains(got, `to="carol@remote.test"`) {
+		t.Errorf("THE POINT: the notice once example.com was deleted = %s, want it from notices@example.net", got)
+	}
+
+	if err := domain_delete("example.net"); err != nil {
+		t.Fatal(err)
+	}
+	if !live("x1") || !live("x3") {
+		t.Error("THE POINT: deleting the domains ended the accounts on them")
+	}
+	if domain := notices_domain(env.alice, to); domain != "" {
+		t.Errorf("THE POINT: notices_domain with no domain served = %q, want none", domain)
+	}
+	if notices_xmpp(env.alice, "carol@remote.test", "Third", "Hello", "") {
+		t.Error("THE POINT: a notice went with no domain of the user's served")
+	}
+}
+
+// TestNoticesLinkWhereTheAppAnswers: a notice's link, a path here, is made
+// absolute on the notice's domain where the app its first segment names
+// answers there: as it stands with no route, at the domain's root under a
+// route over the whole of it to the app, and left out, the notice going
+// without it, under one to another app; a path no app's keeps its form
+// where no route takes it, and a link that is no path is kept as it is.
+func TestNoticesLinkWhereTheAppAnswers(t *testing.T) {
+	alice, _ := create_handles_test_env(t)
+	apps_lock.Lock()
+	apps["chatapp"] = &App{id: "chatapp", internal: &AppVersion{Paths: []string{"chat"}}}
+	apps["peopleapp"] = &App{id: "peopleapp", internal: &AppVersion{Paths: []string{"people"}}}
+	apps_lock.Unlock()
+	resolution_invalidate()
+	t.Cleanup(func() {
+		apps_lock.Lock()
+		delete(apps, "chatapp")
+		delete(apps, "peopleapp")
+		apps_lock.Unlock()
+		resolution_invalidate()
+	})
+	text := func(link string) string {
+		return notices_text(alice, "New message", "Hello", link, "example.com")
+	}
+	if got := text("/chat/c1?seen=1"); got != "New message\nHello\nhttps://example.com/chat/c1?seen=1" {
+		t.Errorf("with no route = %q", got)
+	}
+	if got := text("/fp-alice1/profile"); got != "New message\nHello\nhttps://example.com/fp-alice1/profile" {
+		t.Errorf("a path no app's, with no route = %q", got)
+	}
+	if got := text("https://elsewhere.example/page"); got != "New message\nHello\nhttps://elsewhere.example/page" {
+		t.Errorf("a link that is no path = %q", got)
+	}
+	if _, err := route_create("example.com", "/", "app", "chatapp", "", alice.UID, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := text("/chat/c1?seen=1"); got != "New message\nHello\nhttps://example.com/c1?seen=1" {
+		t.Errorf("THE POINT: under a route over the whole domain to chat = %q, want the link at the domain's root", got)
+	}
+	if got := text("/chat"); got != "New message\nHello\nhttps://example.com" {
+		t.Errorf("the app's own root under the route = %q", got)
+	}
+	if got := text("/fp-alice1/profile"); got != "New message\nHello" {
+		t.Errorf("a path no app's, under the route = %q, want no link", got)
+	}
+	if err := route_update("example.com", "/", map[string]any{"target": "peopleapp"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := text("/chat/c1?seen=1"); got != "New message\nHello" {
+		t.Errorf("THE POINT: under a route over the whole domain to another app = %q, want the notice without its link", got)
+	}
+	if got := text("/people/fp-alice1"); got != "New message\nHello\nhttps://example.com/fp-alice1" {
+		t.Errorf("CONTROL: the routed app's own link under the route = %q", got)
+	}
+}
+
 // subscription_rows is the delivery queue's rows of subscription changes for
 // a contact: each one's inbox (the side it changes), body and attempts.
 func subscription_rows(t *testing.T, address string) []map[string]any {

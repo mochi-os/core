@@ -12,6 +12,8 @@ package main
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -381,5 +383,110 @@ func TestBroadcastPendingBytesReadNoBuffer(t *testing.T) {
 				t.Errorf("THE POINT: the budget query %q reads pending: %s", query, detail)
 			}
 		}
+	}
+}
+
+// broadcast_received_fill gives peer count positions in db's received table.
+func broadcast_received_fill(t *testing.T, db *DB, peer string, count int) {
+	t.Helper()
+	db.exec("with recursive n(i) as (select 1 union all select i+1 from n where i<?) insert into received (sender, entity, key, last, seen) select ?, 'sender', 'stream-' || i, 1, ? from n", count, peer, now())
+	if n := db.integer("select count(*) from received where sender=?", peer); n != count {
+		t.Fatalf("CONTROL: %d positions filled, want %d", n, count)
+	}
+}
+
+// TestBroadcastReceivedStreamCap is #67: a position is written before any app
+// handler has accepted its sender - a floor answering the resync a gapped event
+// asked for - and nothing deleted one, so a peer naming a new key each time
+// added a row a cycle for good. One peer may hold only so many streams' positions.
+func TestBroadcastReceivedStreamCap(t *testing.T) {
+	setup_replication_test(t)
+	t.Cleanup(broadcast_acknowledge_reset_for_test)
+	db := test_system_database("db/received.db")
+	defer db.close()
+	broadcast_received_fill(t, db, "peer-x", broadcast_received_streams_maximum)
+
+	// The floor path: a gapped event of an invented stream asked its start, and
+	// its sender answers.
+	e := &Event{from: "sender", to: "receiver", peer: "peer-x", user: &User{UID: "u-cap"}, db: db,
+		content: map[string]any{"key": "invented", "peer": "peer-x", "floor": int64(3), "start": int64(2)}}
+	if err := floor_answer(t, e, "appA", 1, true); err != nil {
+		t.Fatalf("broadcast_floor: %v", err)
+	}
+	if broadcast_received_anchored(db, "peer-x", "sender", "invented") {
+		t.Error("THE POINT: a floor gave a position to a peer's stream past its cap")
+	}
+	// A member of a stream whose key the peer already holds a position under.
+	db.exec("update received set entity='chat', key='chat', last=5 where key='stream-1'")
+	if last := broadcast_received_inbound(db, "peer-x", "member", "chat", 7); last != 0 || broadcast_received_anchored(db, "peer-x", "member", "chat") {
+		t.Errorf("THE POINT: a new member's stream inherited a position past the peer's cap (%d)", last)
+	}
+	// A stream the peer already holds moves on.
+	broadcast_advance_local_simple(db, "peer-x", "sender", "stream-2", 9)
+	if last := broadcast_received_get(db, "peer-x", "sender", "stream-2"); last != 9 {
+		t.Errorf("a held stream at the cap did not advance: %d, want 9", last)
+	}
+	// Another peer has its own room.
+	broadcast_advance_local_simple(db, "peer-other", "sender", "invented", 1)
+	if !broadcast_received_anchored(db, "peer-other", "sender", "invented") {
+		t.Error("another peer was refused a position: the cap must be per peer")
+	}
+}
+
+// TestBroadcastReceivedExpires is #67: positions and touches nothing has
+// stamped for the log's hard cap go on the hourly pass; those stamped since
+// stay.
+func TestBroadcastReceivedExpires(t *testing.T) {
+	setup_replication_test(t)
+	rel := "users/u-expire/appA/app.db"
+	if err := os.MkdirAll(filepath.Join(data_dir, filepath.Dir(rel)), 0755); err != nil {
+		t.Fatal(err)
+	}
+	db := test_system_database(rel)
+	stale := now() - broadcast_log_age_maximum - 60
+	db.exec("insert into received (sender, entity, key, last, seen) values ('peer', 'gone', 'gone', 4, ?), ('peer', 'live', 'live', 4, ?), ('', '', 'gone', 0, ?), ('', '', 'live', 0, ?), ('peer', 'never', 'chat', 2, 0)", stale, now(), stale, now())
+	db.close()
+
+	broadcast_pending_gc(false)
+
+	db = db_open(rel)
+	for _, row := range []struct {
+		sender, entity, key string
+		want                bool
+	}{{"peer", "gone", "gone", false}, {"peer", "live", "live", true}, {"", "", "gone", false}, {"", "", "live", true}, {"peer", "never", "chat", false}} {
+		if got := broadcast_received_anchored(db, row.sender, row.entity, row.key); got != row.want {
+			t.Errorf("THE POINT: position (%q, %q, %q) kept=%v after the hourly pass, want %v", row.sender, row.entity, row.key, got, row.want)
+		}
+	}
+}
+
+// TestBroadcastKeyIsBounded is #67: the key is unsigned and a receiver keeps a
+// position under it, so one over broadcast_key_maximum is refused wherever a
+// stream's key arrives.
+func TestBroadcastKeyIsBounded(t *testing.T) {
+	setup_replication_test(t)
+	t.Cleanup(broadcast_acknowledge_reset_for_test)
+	db := test_system_database("db/keys.db")
+	defer db.close()
+	long := strings.Repeat("k", broadcast_key_maximum+1)
+
+	e := &Event{from: "sender", to: "receiver", peer: "peer-x", user: &User{UID: "u-keys"}, db: db,
+		content: map[string]any{"key": long, "peer": "peer-x", "floor": int64(3), "start": int64(2)}}
+	if err := floor_answer(t, e, "appA", 1, true); err == nil {
+		t.Error("THE POINT: a floor with an over-long key was taken")
+	}
+	if n := db.integer("select count(*) from received"); n != 0 {
+		t.Errorf("a floor with an over-long key left %d position(s)", n)
+	}
+	resync := &Event{from: "sender", to: "origin", peer: "peer-x", user: &User{UID: "u-keys"}, db: db,
+		content: map[string]any{"key": long, "peer": "self", "after": int64(0)}}
+	if err := resync.broadcast_resync(&App{id: "appA"}, nil); err == nil {
+		t.Error("a resync with an over-long key was answered")
+	}
+
+	// At the bound, a floor is taken.
+	e.content["key"] = long[:broadcast_key_maximum]
+	if err := floor_answer(t, e, "appA", 1, true); err != nil || !broadcast_received_anchored(db, "peer-x", "sender", long[:broadcast_key_maximum]) {
+		t.Errorf("a floor with a key at the bound was refused: %v", err)
 	}
 }

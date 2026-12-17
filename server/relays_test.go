@@ -6,6 +6,7 @@
 package main
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 	"testing"
@@ -121,6 +122,99 @@ func TestXMPPRelays(t *testing.T) {
 	call(api_bridge_close, sl.Tuple{sl.String(relayed)})
 	if conference_of(room) != nil || bridge_of(relayed) != nil {
 		t.Error("THE POINT: the room outlived the relay")
+	}
+}
+
+// TestXMPPRelayOnServedDomains: once the domain of the user's first hosted
+// XMPP account is deleted, a new relay is made on the domain of the next
+// account, and once no domain of theirs is served, relaying is offered no
+// more and no relay is made.
+func TestXMPPRelayOnServedDomains(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('example.net', 1, 1, 1)")
+	db_open("db/users.db").exec("insert into handles (domain, name, user, kind, created) values ('example.net', 'alice', 'u-alice', 'handle', 1)")
+	db_user_brief(env.alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('x3', 'xmpp', '', 'alice@example.net', '{\"hosted\":true,\"handle\":\"alice\",\"domain\":\"example.net\"}', 2, 1)")
+	actor_register(env.alice, "x3", "xmpp", "example.net", "alice")
+	networks_database().exec("update actors set created=created+1 where id='x3'")
+	create := func(chat string) (string, error) {
+		made, err := relay_create(env.alice, chat, "Friends", []string{"bob@example.com"}, nil)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprint(made["room"]), nil
+	}
+
+	if room, err := create("chat-1"); err != nil || !strings.HasSuffix(room, "@rooms.example.com") {
+		t.Fatalf("CONTROL: the first relay = %q %v, want one on rooms.example.com", room, err)
+	}
+
+	if err := domain_delete("example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if domain := relay_domain(env.alice); domain != "example.net" {
+		t.Errorf("THE POINT: relay_domain once example.com is deleted = %q, want example.net", domain)
+	}
+	if room, err := create("chat-2"); err != nil || !strings.HasSuffix(room, "@rooms.example.net") {
+		t.Errorf("THE POINT: the relay made once example.com was deleted = %q %v, want one on rooms.example.net", room, err)
+	}
+
+	if err := domain_delete("example.net"); err != nil {
+		t.Fatal(err)
+	}
+	if relay_available(env.alice) {
+		t.Error("THE POINT: relaying offered with no domain of the user's served")
+	}
+	if room, err := create("chat-3"); err == nil {
+		t.Errorf("THE POINT: a relay made with no domain of the user's served: %q", room)
+	}
+}
+
+// TestXMPPRelayKeepsItsDomain: a relay is made on the domain of the user's
+// first hosted XMPP account and stays there once another account is added,
+// even one that comes first (one a restore brings keeps its own creation
+// time): a member's file goes on its domain and members are seated in the
+// same room, while a relay made after goes to the account first now.
+func TestXMPPRelayKeepsItsDomain(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	made, err := relay_create(env.alice, "chat-1", "Friends", []string{"bob@example.com"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relayed, _ := made["room"].(string)
+	room := strings.TrimPrefix(relayed, "xmpp:")
+	if !strings.HasSuffix(room, "@rooms.example.com") {
+		t.Fatalf("CONTROL: the relay made = %v", made)
+	}
+
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('example.net', 1, 1, 1)")
+	db_open("db/users.db").exec("insert into handles (domain, name, user, kind, created) values ('example.net', 'alice', 'u-alice', 'handle', 1)")
+	db_user_brief(env.alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('x3', 'xmpp', '', 'alice@example.net', '{\"hosted\":true,\"handle\":\"alice\",\"domain\":\"example.net\"}', 0, 1)")
+	actor_register(env.alice, "x3", "xmpp", "example.net", "alice")
+	networks_database().exec("update actors set created=0 where id='x3'")
+	if domain := relay_domain(env.alice); domain != "example.net" {
+		t.Fatalf("CONTROL: the account first now is on %q, not example.net", domain)
+	}
+
+	uploaded, err := relay_upload(env.alice, relayed, []byte("a file"), "text/plain", "note.txt")
+	if link, _ := uploaded["url"].(string); err != nil || !strings.HasPrefix(link, "https://example.com/xmpp/upload/") {
+		t.Errorf("THE POINT: a member's file for the relay made on example.com = %v %v, want it on example.com", uploaded, err)
+	}
+	dana := "1DanaEntityForTheRelayDomainTestXXXXXXXXXXXXXXXXXX"
+	if _, err := relay_member(env.alice, relayed, dana, "Dana"); err != nil {
+		t.Errorf("THE POINT: a member not seated in the relay made on example.com: %v", err)
+	} else if c := conference_of(room); c == nil {
+		t.Error("THE POINT: the relay's room on example.com is gone")
+	} else {
+		c.lock.Lock()
+		seated := c.seated(dana)
+		c.lock.Unlock()
+		if seated == nil {
+			t.Error("THE POINT: the member was not seated in the relay's room on example.com")
+		}
+	}
+	later, err := relay_create(env.alice, "chat-2", "Others", []string{"bob@example.com"}, nil)
+	if err != nil || !strings.HasSuffix(fmt.Sprint(later["room"]), "@rooms.example.net") {
+		t.Errorf("a relay made after = %v %v, want it on the account first now", later, err)
 	}
 }
 

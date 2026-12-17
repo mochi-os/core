@@ -33,17 +33,37 @@ import (
 	"mellium.im/xmpp/jid"
 )
 
-// relay_domain is the domain a user's server hosts relayed rooms under: that
-// of the user's first hosted XMPP account, or "".
+// relay_domain is the domain a user's server hosts a new relayed room under:
+// that of the user's first hosted XMPP account on a domain the server still
+// serves by a row of its own (domain_hosted), or "". Deleting a domain ends
+// none of its accounts. mochi.bridge.create names no account to relay as. The
+// room's address keeps the domain it was made under, which everything done
+// with the room after reads (relay_room), so an account added later moves no
+// room.
 func relay_domain(user *User) string {
-	row, _ := networks_database().row("select domain from actors where user=? and network='xmpp' and deleted=0 order by created limit 1", user.UID)
-	return row_string(row, "domain")
+	rows, _ := networks_database().rows("select domain from actors where user=? and network='xmpp' and deleted=0 order by created, rowid", user.UID)
+	for _, row := range rows {
+		if domain := row_string(row, "domain"); domain_hosted(domain) {
+			return domain
+		}
+	}
+	return ""
 }
 
 // relay_available reports whether a user's server can relay a group to XMPP.
 func relay_available(user *User) bool {
+	return relay_rooms(user) != ""
+}
+
+// relay_rooms is the domain a user's relayed rooms are made under
+// (relay_domain) where the server can make one there, else "": read once by
+// a caller that makes a room, so the domain it checks is the one it uses.
+func relay_rooms(user *User) string {
 	domain := relay_domain(user)
-	return network_enabled("xmpp") && domain != "" && xmpp_room_base("rooms."+domain) != ""
+	if !network_enabled("xmpp") || domain == "" || xmpp_room_base("rooms."+domain) == "" {
+		return ""
+	}
+	return domain
 }
 
 // relay_room is a relayed room's conference by the name chat keeps it under,
@@ -74,7 +94,8 @@ func relay_person(address string) (jid.JID, error) {
 // address shown to all, the Mochi members given seated, and each person
 // invited. It answers the room as chat keeps it and each person as {id, name}.
 func relay_create(user *User, chat string, name string, people []string, members [][2]string) (map[string]any, error) {
-	if !relay_available(user) {
+	domain := relay_rooms(user)
+	if domain == "" {
 		return nil, fmt.Errorf("this server has no XMPP room service to relay on")
 	}
 	var found []any
@@ -89,21 +110,21 @@ func relay_create(user *User, chat string, name string, people []string, members
 			found = append(found, map[string]any{"id": "xmpp:" + person.String(), "name": person.Localpart()})
 		}
 	}
-	address := strings.ToLower(uid()) + "@rooms." + relay_domain(user)
+	address := strings.ToLower(uid()) + "@rooms." + domain
 	room := "xmpp:" + address
 	networks_database().exec("insert into bridges (room, user, standin, chat, created) values (?, ?, '', ?, ?) on conflict(room) do update set user=excluded.user, chat=excluded.chat", room, user.UID, chat, now())
 	c := conference_make(address, name, jid.JID{})
 	out := &conference_outbox{}
-	c.lock.Lock()
-	c.relay = user.UID
-	c.seat(user.Identity.ID, user.Identity.Name, out)
-	for _, member := range members {
-		c.seat(member[0], member[1], out)
-	}
-	for _, person := range invited {
-		c.invite_send(address, person, "", out)
-	}
-	c.lock.Unlock()
+	c.locked(func() {
+		c.relay = user.UID
+		c.seat(user.Identity.ID, user.Identity.Name, out)
+		for _, member := range members {
+			c.seat(member[0], member[1], out)
+		}
+		for _, person := range invited {
+			c.invite_send(address, person, "", out)
+		}
+	})
 	out.flush()
 	return map[string]any{"room": room, "people": found}, nil
 }
@@ -120,9 +141,7 @@ func relay_invite(user *User, room string, address string) (map[string]any, erro
 		return nil, err
 	}
 	out := &conference_outbox{}
-	c.lock.Lock()
-	c.invite_send(c.address, person, "", out)
-	c.lock.Unlock()
+	c.locked(func() { c.invite_send(c.address, person, "", out) })
 	out.flush()
 	return map[string]any{"id": "xmpp:" + person.String(), "name": person.Localpart()}, nil
 }
@@ -135,9 +154,8 @@ func relay_member(user *User, room string, entity string, name string) (string, 
 		return "", err
 	}
 	out := &conference_outbox{}
-	c.lock.Lock()
-	nick := c.seat(entity, name, out)
-	c.lock.Unlock()
+	nick := ""
+	c.locked(func() { nick = c.seat(entity, name, out) })
 	out.flush()
 	return nick, nil
 }
@@ -149,9 +167,7 @@ func relay_leave(user *User, room string, entity string) error {
 		return err
 	}
 	out := &conference_outbox{}
-	c.lock.Lock()
-	c.unseat(entity, out)
-	c.lock.Unlock()
+	c.locked(func() { c.unseat(entity, out) })
 	out.flush()
 	return nil
 }
@@ -168,10 +184,10 @@ func relay_remove(user *User, room string, address string) error {
 		return err
 	}
 	out := &conference_outbox{}
-	c.lock.Lock()
-	c.affiliate(person.String(), "none", "")
-	c.affiliated(person.String(), "none", out)
-	c.lock.Unlock()
+	c.locked(func() {
+		c.affiliate(person.String(), "none", "")
+		c.affiliated(person.String(), "none", out)
+	})
 	out.flush()
 	return nil
 }
@@ -183,15 +199,15 @@ func relay_rename(user *User, room string, name string) error {
 		return err
 	}
 	out := &conference_outbox{}
-	c.lock.Lock()
-	c.config.name = text_cut(name, 200)
-	c.save()
-	for _, o := range c.occupants {
-		for session := range o.sessions {
-			out.add(xmpp_make("message", `<x xmlns="`+xmpp_ns_muc_user+`"><status code="104"/></x>`, "type", "groupchat", "id", uid()), c.address, session)
+	c.locked(func() {
+		c.config.name = text_cut(name, 200)
+		c.save()
+		for _, o := range c.occupants {
+			for session := range o.sessions {
+				out.add(xmpp_make("message", `<x xmlns="`+xmpp_ns_muc_user+`"><status code="104"/></x>`, "type", "groupchat", "id", uid()), c.address, session)
+			}
 		}
-	}
-	c.lock.Unlock()
+	})
 	out.flush()
 	return nil
 }
@@ -263,9 +279,8 @@ func relay_send(user *User, room string, entity string, object map[string]any, k
 		}
 	}
 	out := &conference_outbox{}
-	c.lock.Lock()
-	id, err := c.speak(entity, inner, out)
-	c.lock.Unlock()
+	var id string
+	c.locked(func() { id, err = c.speak(entity, inner, out) })
 	out.flush()
 	if err != nil {
 		return "", err
@@ -299,9 +314,7 @@ func relay_update(user *User, room string, entity string, id string, object map[
 		inner += xmpp_unstyled
 	}
 	out := &conference_outbox{}
-	c.lock.Lock()
-	_, err = c.speak(entity, inner, out)
-	c.lock.Unlock()
+	c.locked(func() { _, err = c.speak(entity, inner, out) })
 	out.flush()
 	return err
 }
@@ -318,9 +331,7 @@ func relay_delete(user *User, room string, entity string, id string) error {
 		inner = xmpp_reactions(message, "")
 	}
 	out := &conference_outbox{}
-	c.lock.Lock()
-	_, err = c.speak(entity, inner, out)
-	c.lock.Unlock()
+	c.locked(func() { _, err = c.speak(entity, inner, out) })
 	out.flush()
 	return err
 }
@@ -366,9 +377,7 @@ func relay_close(user *User, room string) error {
 		return err
 	}
 	out := &conference_outbox{}
-	c.lock.Lock()
-	c.destroy("", out)
-	c.lock.Unlock()
+	c.locked(func() { c.destroy("", out) })
 	out.flush()
 	networks_database().exec("delete from bridges where room=?", room)
 	return nil

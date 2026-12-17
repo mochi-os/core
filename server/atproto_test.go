@@ -328,7 +328,9 @@ func atproto_commit_event(t *testing.T) *comatproto.SyncSubscribeRepos_Commit {
 	return commit
 }
 
-// atproto_thread is a Starlark thread of an app allowed to act as b1.
+// atproto_thread is a Starlark thread of an app allowed to act as b1, in a
+// request that has passed the step-up removing a hosted account asks for
+// (reauthentication_mark).
 func atproto_thread(alice *User) *sl.Thread {
 	app := create_external_app("app2")
 	permission_grant(alice, app.id, "account:b1")
@@ -336,6 +338,7 @@ func atproto_thread(alice *User) *sl.Thread {
 	permission_grant(alice, app.id, "accounts/read")
 	thread := create_test_thread(alice, app)
 	thread.SetLocal("context", context.Background())
+	reauthentication_mark(thread)
 	return thread
 }
 

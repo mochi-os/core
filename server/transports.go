@@ -359,16 +359,18 @@ func xmpp_bosh_read(text string) (*xmpp_bosh_body, error) {
 				return nil, fmt.Errorf("not a body")
 			}
 			if !opened {
-				if scope, err = xmpp_declare(nil, t.Attr); err != nil {
+				declared := &xmpp_scope{}
+				if err := declared.declare(t.Attr); err != nil {
 					return nil, err
 				}
-				if space, err := xmpp_resolve(scope, t.Name, true); err != nil || space != xmpp_ns_bosh || t.Name.Local != "body" {
+				if space, err := xmpp_resolve(declared, t.Name, true); err != nil || space != xmpp_ns_bosh || t.Name.Local != "body" {
 					return nil, fmt.Errorf("not a body")
 				}
-				attrs, err := xmpp_attributes(scope, t.Attr)
+				attrs, err := xmpp_attributes(declared, t.Attr)
 				if err != nil {
 					return nil, err
 				}
+				scope = declared.flat()
 				for _, a := range attrs {
 					switch a.Name.Space {
 					case "":
@@ -516,10 +518,14 @@ func xmpp_bosh_start(c *gin.Context, b *xmpp_bosh_body, rid int64) {
 		attrs["lang"] = lang
 	}
 	session.inbound <- xmpp_bosh_item{attrs: attrs}
+	// The session's stream is served guarded: one whose serving panics is
+	// ended, the server's failure its condition.
 	xmpp_running.Go(func() {
 		defer admission.release()
-		xmpp_client_negotiate(session, ip, true, nil, admission)
-		session.finish("", io.EOF)
+		guard("XMPP BOSH session", func() { session.finish("internal-server-error", io.EOF) }, func() {
+			xmpp_client_negotiate(session, ip, true, nil, admission)
+			session.finish("", io.EOF)
+		})
 	})
 	session.hold_request(c, rid)
 }

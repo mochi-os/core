@@ -313,7 +313,8 @@ func broadcast_pending_stalled() []BroadcastStalledStream {
 // stream look like it drains naturally. The file is brought to its current
 // version first, and released afterwards unless something else already held
 // it: the walk opens every app.db on the host each hour, and a handle it left
-// open would stay open for the life of the process.
+// open would stay open for the life of the process. Positions nothing has
+// stamped for the log's hard cap go on the same walk (broadcast_received_expire).
 func broadcast_pending_stalled_db(user, app, db_path string) []BroadcastStalledStream {
 	var out []BroadcastStalledStream
 	db, _, reused := db_open_work(db_path)
@@ -322,6 +323,7 @@ func broadcast_pending_stalled_db(user, app, db_path string) []BroadcastStalledS
 	}
 	defer db_discard(db, reused)
 	db_upgrade_file(db, db_path, db_system_steps)
+	broadcast_received_expire(db)
 	// LEFT JOIN against received (coalesced to 0 if no row for the stream)
 	// filters pending to entries above the cursor in a single query.
 	rows, err := db.rows(`select p.peer, p.source, p.key,
@@ -402,7 +404,8 @@ func broadcast_pending_skip_stream(sysdb *DB, user, app, peer, entity, key strin
 // letting the chain-drain take it from there. Returns gaps skipped, not
 // sequences lost. force=true bypasses the TTL gate; operator opt-in only.
 //
-// The walk only reads. Each skip runs on the stream's (user, app) worker: the
+// The walk writes nothing but the expiry of stale positions, which runs no app
+// code. Each skip runs on the stream's (user, app) worker: the
 // drain behind it runs the app's handlers, which must never run beside a live
 // event of the same user and app, and its writes go through the exec that
 // panics on a database error, which the worker recovers from, so one user's

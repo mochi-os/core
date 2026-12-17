@@ -56,9 +56,10 @@ var rate_limit_webmention = &rate_limiter{entries: make(map[string]*rate_limit_e
 var webmention_caller = app_call_as_server
 
 // webmention_tables makes the queue in networks.db: each mention received
-// and not yet checked, and each to send, by direction, source and target.
+// and not yet checked, with the address its sender sent it from, and each to
+// send, by direction, source and target.
 func webmention_tables(db *DB) {
-	db.exec("create table if not exists webmentions (id integer primary key autoincrement, direction text not null, source text not null, target text not null, user text not null default '', app text not null default '', entity text not null default '', attempts integer not null default 0, next integer not null, created integer not null, unique (direction, source, target))")
+	db.exec("create table if not exists webmentions (id integer primary key autoincrement, direction text not null, source text not null, target text not null, user text not null default '', app text not null default '', entity text not null default '', attempts integer not null default 0, next integer not null, created integer not null, address text not null default '', unique (direction, source, target))")
 	db.exec("create index if not exists webmentions_next on webmentions(next)")
 }
 
@@ -134,7 +135,7 @@ func webmention_accept(c *gin.Context, id string) {
 		c.AbortWithStatus(http.StatusNotFound)
 		return
 	}
-	webmention_queue("received", source, target, user.UID, a.id, e.ID)
+	webmention_queue("received", source, target, user.UID, a.id, e.ID, rate_limit_client_ip(c))
 	c.AbortWithStatus(http.StatusAccepted)
 }
 
@@ -144,15 +145,15 @@ func webmention_accept(c *gin.Context, id string) {
 var webmention_delay = 5 * time.Second
 
 // webmention_queue adds a mention to the queue, or brings one waiting forward
-// to be tried afresh: one received at once, one to send after
-// webmention_delay.
-func webmention_queue(direction string, source string, target string, user string, app string, entity string) {
+// to be tried afresh: one received at once, from the address given, one to
+// send after webmention_delay.
+func webmention_queue(direction string, source string, target string, user string, app string, entity string, address string) {
 	due := now()
 	if direction == "sent" {
 		due += int64(webmention_delay / time.Second)
 	}
-	networks_database().exec("insert into webmentions (direction, source, target, user, app, entity, attempts, next, created) values (?, ?, ?, ?, ?, ?, 0, ?, ?) on conflict(direction, source, target) do update set user=excluded.user, app=excluded.app, entity=excluded.entity, attempts=0, next=excluded.next",
-		direction, source, target, user, app, entity, due, now())
+	networks_database().exec("insert into webmentions (direction, source, target, user, app, entity, attempts, next, created, address) values (?, ?, ?, ?, ?, ?, 0, ?, ?, ?) on conflict(direction, source, target) do update set user=excluded.user, app=excluded.app, entity=excluded.entity, attempts=0, next=excluded.next, address=excluded.address",
+		direction, source, target, user, app, entity, due, now(), address)
 	if direction == "sent" {
 		time.AfterFunc(webmention_delay+time.Second, webmention_wake)
 		return
@@ -227,10 +228,11 @@ func webmention_work() {
 	wait.Wait()
 }
 
-// webmention_fetch reads a page for a user through the host policy: its
-// status, the address it ended at, its headers and the start of its body.
-func webmention_fetch(user *User, page string) (int, string, http.Header, []byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+// webmention_fetch reads a page for a user through the host policy, in the
+// context given (whose doing the request is): its status, the address it
+// ended at, its headers and the start of its body.
+func webmention_fetch(base context.Context, user *User, page string) (int, string, http.Header, []byte, error) {
+	ctx, cancel := context.WithTimeout(base, 30*time.Second)
 	defer cancel()
 	r, err := http.NewRequestWithContext(ctx, http.MethodGet, page, nil)
 	if err != nil {
@@ -248,15 +250,17 @@ func webmention_fetch(user *User, page string) (int, string, http.Header, []byte
 
 // webmention_check confirms a received mention and hands it to the app:
 // a source that is gone, or no longer links to the target, as a deletion.
-// Answers whether to try again, which a failure to reach the source or a
-// server error asks for.
+// The source is the sender's choice, so it is fetched as a stranger's request
+// (network_stranger), charged to the sender's address's share, never to the
+// budget the server's own requests to its host draw on. Answers whether to
+// try again, which a failure to reach the source or a server error asks for.
 func webmention_check(row map[string]any) bool {
 	user, a := user_by_uid(row_string(row, "user")), app_by_id(row_string(row, "app"))
 	if user == nil || a == nil {
 		return false
 	}
 	source, target := row_string(row, "source"), row_string(row, "target")
-	status, final, _, body, err := webmention_fetch(user, source)
+	status, final, _, body, err := webmention_fetch(network_stranger(context.Background(), row_string(row, "address")), user, source)
 	if err != nil || status >= 500 || status == http.StatusTooManyRequests {
 		return true
 	}
@@ -328,7 +332,7 @@ func webmention_tell(row map[string]any) bool {
 	form := url.Values{}
 	form.Set("source", source)
 	form.Set("target", target)
-	status, _, err := websub_send(user, websub_timeout, http.MethodPost, endpoint, "application/x-www-form-urlencoded", []byte(form.Encode()), nil)
+	status, _, err := websub_send(context.Background(), user, websub_timeout, http.MethodPost, endpoint, "application/x-www-form-urlencoded", []byte(form.Encode()), nil)
 	if err != nil || status >= 500 || status == http.StatusTooManyRequests {
 		return true
 	}
@@ -343,7 +347,7 @@ func webmention_tell(row map[string]any) bool {
 // document, resolved against the page; "" where it names none. Answers too
 // whether the page should be asked again.
 func webmention_discover(user *User, target string) (string, bool) {
-	status, final, headers, body, err := webmention_fetch(user, target)
+	status, final, headers, body, err := webmention_fetch(context.Background(), user, target)
 	if err != nil || status >= 500 || status == http.StatusTooManyRequests {
 		return "", true
 	}
@@ -790,7 +794,7 @@ func api_webmention_send(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 			continue
 		}
 		seen[webmention_bare(target)] = true
-		webmention_queue("sent", source, target, user.UID, a.id, "")
+		webmention_queue("sent", source, target, user.UID, a.id, "", "")
 		count++
 	}
 	return sl.MakeInt(count), nil

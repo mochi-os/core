@@ -1229,8 +1229,23 @@ func api_account_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		// No domain is the default: an account names the one its handle is on,
 		// and one naming none holds no handle.
 		domain = strings.ToLower(strings.TrimSpace(domain))
+		// The check and the making of the account - its row, keys, actor
+		// and, for Bluesky, its identity - are one step per user: two
+		// requests for one handle that overlap, a double submit, both
+		// passed the check and made two accounts on one address. They are
+		// one step with the handle's release too (handle_hold, taken after
+		// the user's lock as a reservation takes it): a release between the
+		// check that the user holds the handle and the making left an
+		// account on a name no longer held.
+		hosted := account_hosted_lock(user)
+		hosted.Lock()
+		defer hosted.Unlock()
+		release := handle_hold(domain, handle_normalise(name))
+		defer release()
+		// A name being freed, or under a handle being freed, takes no
+		// account until it has gone (handle_releasing).
 		h := handle_lookup(domain, name)
-		if h == nil || h.User != user.UID {
+		if h == nil || h.User != user.UID || handle_releasing(h.Domain, h.Name) {
 			return sl_error(fn, "%v", refuse(http.StatusForbidden, "errors.handle_not_held", map[string]any{"handle": name, "domain": domain}))
 		}
 		// A group (a forum's community, phase 20) is a fediverse account on a
@@ -1248,13 +1263,6 @@ func api_account_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		default:
 			return sl_error(fn, "invalid kind %q", kind)
 		}
-		// The check and the making of the account - its row, keys, actor
-		// and, for Bluesky, its identity - are one step per user: two
-		// requests for one handle that overlap, a double submit, both
-		// passed the check and made two accounts on one address.
-		hosted := account_hosted_lock(user)
-		hosted.Lock()
-		defer hosted.Unlock()
 		if account_hosted(user, ptype, h.Domain, h.Name) != nil {
 			return sl_error(fn, "%v", refuse(http.StatusConflict, "errors.account_exists", nil).named("network", "account.display."+ptype))
 		}
@@ -1394,11 +1402,19 @@ var account_hosted_checked = func() {}
 // account_hosted_add makes a hosted account on a handle the user holds, with
 // its keys and its actor, as mochi.account.add makes one, for a caller in
 // core: a registration in development (clients.go). Not for Bluesky, whose
-// identity the directory must hold first. Answers the account's id.
+// identity the directory must hold first. The handle is read again under its
+// lock (handle_hold), as mochi.account.add reads it, so none is made on a
+// name released since the caller read it, or on one being freed
+// (handle_releasing). Answers the account's id.
 func account_hosted_add(user *User, ptype string, h *handle) (string, error) {
 	hosted := account_hosted_lock(user)
 	hosted.Lock()
 	defer hosted.Unlock()
+	release := handle_hold(h.Domain, h.Name)
+	defer release()
+	if held := handle_get(h.Domain, h.Name); held == nil || held.User != user.UID || handle_releasing(h.Domain, h.Name) {
+		return "", fmt.Errorf("the handle is not held")
+	}
 	if account_hosted(user, ptype, h.Domain, h.Name) != nil {
 		return "", fmt.Errorf("the handle already has an account on %s", ptype)
 	}
@@ -1917,7 +1933,8 @@ func api_account_featured(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 	return sl.None, nil
 }
 
-// mochi.account.remove(id) -> bool: Remove an account
+// mochi.account.remove(id) -> bool: Remove an account; a hosted one only in a
+// request that has passed a step-up (mochi.user.session.reauthenticate)
 func api_account_remove(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if len(args) != 1 {
 		return sl_error(fn, "syntax: <id: integer>")
@@ -1945,6 +1962,13 @@ func api_account_remove(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	row, _ := db.row("select id, type, identifier, data, enabled from accounts where id=?", id)
 	if row == nil {
 		return sl.False, nil
+	}
+	// A hosted account goes with what it published and its followers, which
+	// signing in again does not bring back, so its removal needs a step-up
+	// passed in this request, whichever app or action asks
+	// (reauthentication_mark).
+	if ptype, _ := row["type"].(string); provider_network(ptype) && account_hosted_flag(row) && !reauthenticated(t) {
+		return sl_error(fn, "%v", refuse(http.StatusBadRequest, "errors.reauthentication_required", nil))
 	}
 	// An account shown on the profile leaves it either way below.
 	if on, _ := account_data(row)["profile"].(bool); on && row_int(row, "enabled") == 1 {
@@ -1974,11 +1998,18 @@ func api_account_remove(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	}
 	// A hosted account's followers are told it is gone, and its id answers
 	// gone from now on (activitypub.go); a Bluesky account's identity is
-	// tombstoned and its repository dropped (atproto.go).
-	if account_hosted_flag(row) {
-		if err := account_hosted_gone(user, row); err != nil {
+	// tombstoned and its repository dropped (atproto.go). It is removed once,
+	// though a release of its name removes it meanwhile (account_hosted_end):
+	// one being removed by another is refused as being removed, and one gone
+	// by the time it is claimed answers as no such account. A row flagged
+	// hosted of a type no network has, as a restored bundle may carry, has
+	// nothing to end there and goes as any other.
+	if ptype, _ := row["type"].(string); provider_network(ptype) && account_hosted_flag(row) {
+		removed, err := account_hosted_end(user, id, nil)
+		if err != nil {
 			return sl_error(fn, "%v", account_unremoved(user, id, err))
 		}
+		return sl.Bool(removed), nil
 	}
 	// Its encryption device goes with it (encryption.go).
 	if ptype := row_string(row, "type"); ptype == "matrix" || ptype == "xmpp" {
@@ -3121,9 +3152,11 @@ func account_deliver_pushbullet(token, title, body, link string) bool {
 	return resp.StatusCode == 200
 }
 
-// account_deliver_ntfy sends a notification via ntfy. retire is an address
-// that cannot even make a request, which no retry changes.
-func account_deliver_ntfy(server, topic, token, title, body, link string) (success, retire bool) {
+// account_deliver_ntfy sends a notification via ntfy, with its link made
+// absolute for ntfy to open on a click (notices_click), and none where it
+// cannot be. retire is an address that cannot even make a request, which no
+// retry changes.
+func account_deliver_ntfy(user *User, server, topic, token, title, body, link string) (success, retire bool) {
 	if topic == "" {
 		return false, false
 	}
@@ -3140,8 +3173,8 @@ func account_deliver_ntfy(server, topic, token, title, body, link string) (succe
 		return false, true
 	}
 	req.Header.Set("Title", title)
-	if link != "" {
-		req.Header.Set("Click", link)
+	if click := notices_click(user, link); click != "" {
+		req.Header.Set("Click", click)
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -3157,13 +3190,17 @@ func account_deliver_ntfy(server, topic, token, title, body, link string) (succe
 	return resp.StatusCode == 200, false
 }
 
-// account_deliver_url sends a notification to an external URL. retire is an
+// account_deliver_url sends a notification to an external URL, its link made
+// absolute (notices_click), as it was given where it cannot be. retire is an
 // address that cannot even make a request, which no retry changes.
-func account_deliver_url(url, secret, app, category, object, title, body, link string) (success, retire bool) {
+func account_deliver_url(user *User, url, secret, app, category, object, title, body, link string) (success, retire bool) {
 	if url == "" || url_is_cloud_metadata(url) {
 		return false, false
 	}
 
+	if click := notices_click(user, link); click != "" {
+		link = click
+	}
 	payload, _ := json.Marshal(map[string]any{
 		"app":      app,
 		"category": category,

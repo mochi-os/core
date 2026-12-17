@@ -388,13 +388,20 @@ func (a *Action) input(name string) string {
 
 // Starlark methods
 func (a *Action) AttrNames() []string {
-	return []string{"access", "body", "domain", "dump", "entity", "error", "file", "files", "header", "input", "inputs", "json", "logout", "origin", "owner", "print", "redirect", "routing", "token", "upload", "user", "write"}
+	return []string{"access", "base", "body", "domain", "dump", "entity", "error", "file", "files", "header", "input", "inputs", "json", "logout", "origin", "owner", "print", "redirect", "routing", "token", "upload", "user", "write"}
 }
 
 func (a *Action) Attr(name string) (sl.Value, error) {
 	switch name {
 	case "access":
 		return &ActionAccess{action: a}, nil
+	case "base":
+		// a.base -> string: The path the app answers at on the host the
+		// request came by (web_base), which a link to one of its pages there
+		// is built on after a.origin: the path of a domain route to the app
+		// or to one of its entities, "" for one over the whole host, else the
+		// app's own path ("/feeds").
+		return sl.String(web_base(a.web, a.app, a.user)), nil
 	case "body":
 		return sl.String(a.body), nil
 	case "entity":
@@ -1237,8 +1244,11 @@ func site_whole(c *gin.Context) bool {
 // own site beside it is no danger to anyone else - unless someone else holds
 // a handle on a domain of the same site, which an administrator may give
 // them, or they may have reserved before the route was made, and signs in
-// there by it (site_handled). An address, and a name with no registrable
-// domain, is a site of its own.
+// there by it (site_handled). A host of the same site that is no domain of
+// the server's but where a live session was issued is a host anyone with an
+// account signs in on, as Mochi behind a proxy that ends TLS for it is
+// (site_signed). An address, and a name with no registrable domain, is a
+// site of its own.
 func site_signin(host string, owner string) bool {
 	if name, _, err := net.SplitHostPort(host); err == nil {
 		host = name
@@ -1252,6 +1262,7 @@ func site_signin(host string, owner string) bool {
 		return false
 	}
 	domains := []string{}
+	rows := map[string]bool{}
 	for _, d := range domain_list() {
 		name := strings.TrimPrefix(domain_normalise(d.Domain), "*.")
 		if net.ParseIP(name) != nil {
@@ -1263,11 +1274,90 @@ func site_signin(host string, owner string) bool {
 		if r := route_root(d.Domain); r == nil || r.Owner == "" || r.Owner != owner {
 			return true
 		}
+		rows[domain_normalise(d.Domain)] = true
 		if !strings.HasPrefix(d.Domain, "*.") {
 			domains = append(domains, name)
 		}
 	}
-	return site_handled(domains, owner)
+	return site_signed(site, host, rows) || site_handled(domains, owner)
+}
+
+// site_signed says whether a live session was issued on a host of site other
+// than host that is none of rows, the server's domains of site as
+// domain_normalise writes them, by name or by the wildcard domain_lookup
+// would match it with: a host people sign in on with no domain of the
+// server's, which site_signin's rule for domains cannot see. A sessions.db
+// that cannot be read is taken to hold one.
+func site_signed(site string, host string, rows map[string]bool) bool {
+	hosts, read := site_hosts(site)
+	if !read {
+		return true
+	}
+	moment := now()
+	for name, expires := range hosts {
+		if name == host || expires < moment || rows[name] {
+			continue
+		}
+		if dot := strings.Index(name, "."); dot > 0 && rows["*"+name[dot:]] {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// site_sessions is the hosts sessions were issued on, by registrable domain,
+// each with the latest expiry of its sessions, as last read from database. A
+// whole site's every request asks of it (site_signin), so it is read again
+// only once a minute, after a session is issued (site_sessions_forget), or
+// from a sessions.db opened afresh: a host counts from its first session,
+// and one whose sessions all ended before they expired stops counting within
+// the minute.
+var site_sessions struct {
+	sync.Mutex
+	database *DB
+	read     int64
+	sites    map[string]map[string]int64
+}
+
+// site_sessions_forget has the hosts sessions were issued on read again.
+func site_sessions_forget() {
+	site_sessions.Lock()
+	site_sessions.database = nil
+	site_sessions.Unlock()
+}
+
+// site_hosts is the hosts of site that a session still live when last read
+// was issued on, each with its latest expiry; false where sessions.db cannot
+// be read. A session issued on no host, as each from before hosts were kept
+// was, counts as none. The map is never changed once made.
+func site_hosts(site string) (map[string]int64, bool) {
+	db := db_open("db/sessions.db")
+	site_sessions.Lock()
+	defer site_sessions.Unlock()
+	if site_sessions.database != db || now()-site_sessions.read >= 60 {
+		rows, err := db.rows("select host, max(expires) as expires from sessions where host!='' and expires>=? group by host", now())
+		if err != nil {
+			return nil, false
+		}
+		sites := map[string]map[string]int64{}
+		for _, row := range rows {
+			host := row_string(row, "host")
+			if net.ParseIP(host) != nil {
+				continue
+			}
+			home, err := publicsuffix.EffectiveTLDPlusOne(host)
+			if err != nil {
+				continue
+			}
+			if sites[home] == nil {
+				sites[home] = map[string]int64{}
+			}
+			sites[home][host] = row_int(row, "expires")
+		}
+		site_sessions.database, site_sessions.read, site_sessions.sites = db, now(), sites
+	}
+	return site_sessions.sites[site], true
 }
 
 // site_handled says whether anyone other than owner holds a handle on one of

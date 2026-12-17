@@ -26,7 +26,7 @@ func oauth_binding_setup(t *testing.T) {
 	create_test_users_db(t)
 
 	sessions := db_open("db/sessions.db")
-	sessions.exec("create table sessions (user text not null, code text not null primary key, secret text not null, expires integer not null, created integer not null, accessed integer not null, address text not null default '', agent text not null default '')")
+	sessions.exec("create table sessions (user text not null, code text not null primary key, secret text not null, expires integer not null, created integer not null, accessed integer not null, address text not null default '', agent text not null default '', host text not null default '')")
 	sessions.exec("create table ceremonies (id text primary key, type text not null, user text not null default '', challenge blob not null, data text not null default '', expires integer not null)")
 	sessions.exec("create table reauthentication (id text primary key, user text not null, session text not null default '', methods text not null default '', expires integer not null)")
 	sessions.exec("create table verifications (oauth integer not null, user text not null, last integer not null, primary key (oauth, user))")
@@ -45,6 +45,14 @@ func oauth_binding_setup(t *testing.T) {
 
 	setting_set("oauth_github_client_id", "test-client")
 	setting_set("oauth_github_client_secret", "test-secret")
+}
+
+// oauth_served_domain makes a host a domain the server serves, laying
+// domains.db's table where the test has none.
+func oauth_served_domain(host string) {
+	domains := db_open("db/domains.db")
+	domains.exec("create table if not exists domains (domain text primary key, verified integer not null default 0, token text not null default '', tls integer not null default 1, created integer not null, updated integer not null, automatic integer not null default 0)")
+	domains.exec("insert or ignore into domains (domain, verified, created, updated) values (?, 1, 1, 1)", host)
 }
 
 // oauth_begin_request drives POST /_/auth/oauth/github/begin and returns the
@@ -179,8 +187,8 @@ func TestOauthLinkCeremonyBoundToSession(t *testing.T) {
 	oauth_binding_setup(t)
 	sessions := db_open("db/sessions.db")
 
-	link_session := login_create("u-link", "", "")
-	other_session := login_create("u-other", "", "")
+	link_session := login_create("u-link", "", "", "")
+	other_session := login_create("u-other", "", "", "")
 
 	begin := func() (string, *http.Cookie) {
 		t.Helper()
@@ -241,7 +249,7 @@ func TestOauthLinkCeremonyBoundToSession(t *testing.T) {
 func TestOauthLinkBuiltin(t *testing.T) {
 	oauth_binding_setup(t)
 	sessions := db_open("db/sessions.db")
-	link_session := login_create("u-link", "", "")
+	link_session := login_create("u-link", "", "", "")
 
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
@@ -433,8 +441,8 @@ func TestOauthMobileLinkCompletesInTheApp(t *testing.T) {
 	oauth_binding_setup(t)
 	sessions := db_open("db/sessions.db")
 
-	link_session := login_create("u-link", "", "")
-	other_session := login_create("u-other", "", "")
+	link_session := login_create("u-link", "", "", "")
+	other_session := login_create("u-other", "", "", "")
 	link_token := auth_create_app_token("u-link", session_hash(link_session), "settings")
 	other_token := auth_create_app_token("u-other", session_hash(other_session), "settings")
 
@@ -535,7 +543,7 @@ func TestOauthMobileLinkRefusesAnotherUsersIdentity(t *testing.T) {
 	db_open("db/users.db").exec(
 		"insert into oauth (user, provider, subject, email, verified, name, created) values ('u-other', 'github', 'gh-taken', '', 1, '', ?)", now())
 
-	link_session := login_create("u-link", "", "")
+	link_session := login_create("u-link", "", "", "")
 	link_token := auth_create_app_token("u-link", session_hash(link_session), "settings")
 	state, verifier := oauth_mobile_link_begin(t, link_session)
 	callback, _ := oauth_callback_context(state)
@@ -604,10 +612,10 @@ func TestOauthReauthenticate(t *testing.T) {
 
 	// The step-up begins in one of u-x's sessions. Another of u-x's sessions,
 	// and a cookie naming no live session, are other browsers.
-	sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
-	cookie := login_create("u-x", "", "")
+	sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', host text not null default '', primary key (user, code))")
+	cookie := login_create("u-x", "", "", "")
 	began := session_hash(cookie)
-	other := login_create("u-x", "", "")
+	other := login_create("u-x", "", "", "")
 	browser := func(value string) *gin.Context {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest("GET", "/", nil)
@@ -723,6 +731,58 @@ func TestOauthBeginRejectsTheStepupMode(t *testing.T) {
 	}
 }
 
+// TestOauthBeginOnAHostTheServerDoesNotServe: an ordinary provider begins on
+// whatever host the request came by, with its callback on that host, as the
+// public URL setting promises where it is left empty: the provider refuses a
+// redirect not registered with it, so a Host header naming another host takes
+// no code there. The login, the link and the step-up alike; only a network
+// provider, whose redirect the server registers or publishes itself, is held
+// to the hosts the server answers for (network_login_test.go).
+func TestOauthBeginOnAHostTheServerDoesNotServe(t *testing.T) {
+	oauth_binding_setup(t)
+	sessions := db_open("db/sessions.db")
+	db_open("db/users.db").exec("insert into oauth (user, provider, subject, created) values ('u-link', 'github', 'gh-1', 1)")
+	const callback = "http://elsewhere.example/_/auth/oauth/github/callback"
+	returned := func(what string) {
+		t.Helper()
+		if _, st := oauth_only_ceremony(t); st.Redirect != callback {
+			t.Errorf("THE POINT: the %s begun on a host the server does not serve returns to %q, want that host", what, st.Redirect)
+		}
+		sessions.exec("delete from ceremonies")
+	}
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "http://elsewhere.example/_/auth/oauth/github/begin", strings.NewReader(`{}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Params = gin.Params{{Key: "provider", Value: "github"}}
+	web_oauth_begin(c)
+	if w.Code != http.StatusOK || oauth_binding_from_response(w) == nil {
+		t.Fatalf("THE POINT: an ordinary provider's login begun on a host the server does not serve: %d %s", w.Code, w.Body.String())
+	}
+	returned("login")
+
+	thread := func() *sl.Thread {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", "http://elsewhere.example/settings/-/user/account/oauth/link", nil)
+		thread := create_test_thread(&User{UID: "u-link", Username: "link@example.com", Methods: "email"}, create_internal_app("settings"))
+		thread.SetLocal("action", &Action{web: c})
+		thread.SetLocal("session", session_hash("s-began"))
+		return thread
+	}
+	link := sl.NewBuiltin("mochi.user.oauth.link", api_user_oauth_link)
+	if _, err := api_user_oauth_link(thread(), link, sl.Tuple{sl.String("github")}, nil); err != nil {
+		t.Fatalf("THE POINT: an ordinary provider's link begun on a host the server does not serve: %v", err)
+	}
+	returned("link")
+	verify := sl.NewBuiltin("mochi.user.oauth.verify.begin", api_user_oauth_verify_begin)
+	kwargs := []sl.Tuple{{sl.String("provider"), sl.String("github")}, {sl.String("challenge"), sl.String(strings.Repeat("c", 43))}}
+	if _, err := api_user_oauth_verify_begin(thread(), verify, nil, kwargs); err != nil {
+		t.Fatalf("THE POINT: an ordinary provider's step-up begun on a host the server does not serve: %v", err)
+	}
+	returned("step-up")
+}
+
 // An unknown mode is not an error - the field opts in to the native flow, and
 // anything else is a plain web login, bound the same way.
 func TestOauthBeginTreatsAnUnknownModeAsWebLogin(t *testing.T) {
@@ -737,6 +797,58 @@ func TestOauthBeginTreatsAnUnknownModeAsWebLogin(t *testing.T) {
 	}
 	if _, st := oauth_only_ceremony(t); st.Mode != "" {
 		t.Errorf("ceremony mode = %q, want empty", st.Mode)
+	}
+}
+
+// TestOauthBeginChargesTheSignInLimit: a begin's success stores a ceremony
+// for anyone who asks, so the sign-in limit kept no count of them once it gave
+// back every success; and the row kept the target and the address as sent, a
+// megabyte each.
+func TestOauthBeginChargesTheSignInLimit(t *testing.T) {
+	oauth_binding_setup(t)
+	gin.SetMode(gin.TestMode)
+	saved := rate_limit_login
+	rate_limit_login = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 3, window: 300}
+	t.Cleanup(func() { rate_limit_login = saved })
+	router := gin.New()
+	web_system_routes(router)
+	begin := func() int {
+		request := httptest.NewRequest("POST", "/_/auth/oauth/github/begin", strings.NewReader(`{}`))
+		request.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, request)
+		return w.Code
+	}
+	for i := 0; i < 3; i++ {
+		if code := begin(); code != http.StatusOK {
+			t.Fatalf("CONTROL: begin %d within the limit: %d", i, code)
+		}
+	}
+	if code := begin(); code != http.StatusTooManyRequests {
+		t.Errorf("THE POINT: begins past the sign-in limit were not refused: %d", code)
+	}
+
+	db_open("db/sessions.db").exec("delete from ceremonies")
+	for _, c := range []struct {
+		name    string
+		target  string
+		email   string
+		refused bool
+	}{
+		{"a target and an address at their maximums", "/" + strings.Repeat("a", oauth_target_maximum-1), strings.Repeat("a", oauth_email_maximum-len("@example.com")) + "@example.com", false},
+		{"a target past its maximum", "/" + strings.Repeat("a", oauth_target_maximum), "", true},
+		{"an address past its maximum", "", strings.Repeat("a", oauth_email_maximum+1-len("@example.com")) + "@example.com", true},
+	} {
+		body, _ := json.Marshal(map[string]string{"target": c.target, "email": c.email})
+		w := oauth_begin_request("", string(body))
+		rows, _ := db_open("db/sessions.db").rows("select 1 from ceremonies")
+		if c.refused && (w.Code != http.StatusBadRequest || len(rows) != 0) {
+			t.Errorf("THE POINT: %s began a ceremony: %d, %d rows", c.name, w.Code, len(rows))
+		}
+		if !c.refused && (w.Code != http.StatusOK || len(rows) != 1) {
+			t.Errorf("CONTROL: %s was refused: %d %s", c.name, w.Code, w.Body.String())
+		}
+		db_open("db/sessions.db").exec("delete from ceremonies")
 	}
 }
 

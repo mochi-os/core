@@ -1030,6 +1030,17 @@ func TestVersionedStepsKeepTheirSchema(t *testing.T) {
 	domains.exec("create index delegations_owner on delegations(owner)")
 	db_upgrade_57()
 	check("db_upgrade_57.domains", versioning_schema(domains))
+	db_upgrade_58()
+	check("db_upgrade_58.sessions", versioning_schema(sessions))
+	db_upgrade_59()
+	check("db_upgrade_59.networks", versioning_schema(db_open("db/networks.db")))
+	db_upgrade_60()
+	check("db_upgrade_60.networks", versioning_schema(db_open("db/networks.db")))
+	db_upgrade_61()
+	check("db_upgrade_61.networks", versioning_schema(db_open("db/networks.db")))
+	db_upgrade_62()
+	check("db_upgrade_62.networks", versioning_schema(db_open("db/networks.db")))
+	check("db_upgrade_62.directory", versioning_schema(directory))
 
 	for name, steps := range map[string][]func(*DB) error{
 		"user":          db_user_steps["user"],
@@ -1345,6 +1356,185 @@ func TestSchema57MarksAutomaticDomains(t *testing.T) {
 	fresh := db_open("db/domains.db")
 	if !versioning_column(fresh, "domains", "automatic") || !versioning_has(fresh, "refusals") {
 		t.Error("THE POINT: a new install's domains have no automatic, or there are no refusals")
+	}
+}
+
+// TestSchema58KeepsSessionsHosts: schema 58 gives the sessions held before an
+// empty host, which is none, and keeps them; run again it changes nothing. A
+// sessions.db with no sessions is left as it is, and a new install's sessions
+// have the host.
+func TestSchema58KeepsSessionsHosts(t *testing.T) {
+	test_bare_directory(t)
+	sessions := db_open("db/sessions.db")
+	sessions.exec("create table sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
+	sessions.exec("insert into sessions (user, code, expires) values ('u-kept', 'c-kept', ?)", now()+3600)
+	for range 2 {
+		db_upgrade_58()
+		if !versioning_column(sessions, "sessions", "host") {
+			t.Fatal("THE POINT: the sessions have no host")
+		}
+	}
+	if row, _ := sessions.row("select user, host from sessions where code='c-kept'"); row_string(row, "user") != "u-kept" || row_string(row, "host") != "" {
+		t.Errorf("THE POINT: a session held before is %v, want it kept with host ''", row)
+	}
+	test_bare_directory(t)
+	db_upgrade_58()
+	if versioning_has(db_open("db/sessions.db"), "sessions") {
+		t.Error("a sessions.db with no sessions was given them")
+	}
+	test_bare_directory(t)
+	db_create("sessions")
+	if !versioning_column(db_open("db/sessions.db"), "sessions", "host") {
+		t.Error("THE POINT: a new install's sessions have no host")
+	}
+}
+
+// TestSchema59KeepsRoomsMakers: schema 59 gives networks.db's XMPP rooms
+// their makers, the rooms held before kept with an empty maker, once however
+// often it runs; a networks.db with no rooms is given none, and a new
+// install's rooms have makers.
+func TestSchema59KeepsRoomsMakers(t *testing.T) {
+	test_bare_directory(t)
+	networks := db_open("db/networks.db")
+	networks.exec("create table conferences (address text not null primary key, name text not null default '', description text not null default '', subject text not null default '', subjector text not null default '', persistent integer not null default 0, members integer not null default 0, public integer not null default 0, moderated integer not null default 0, open integer not null default 0, invite integer not null default 0, whois text not null default 'moderators', history integer not null default 20, locked integer not null default 0, created integer not null, updated integer not null)")
+	networks.exec("insert into conferences (address, name, created, updated) values ('club@rooms.example.com', 'Club', 1, 1)")
+	for range 2 {
+		db_upgrade_59()
+		if !versioning_column(networks, "conferences", "maker") {
+			t.Fatal("THE POINT: the rooms have no maker")
+		}
+	}
+	if row, _ := networks.row("select name, maker from conferences where address='club@rooms.example.com'"); row_string(row, "name") != "Club" || row_string(row, "maker") != "" {
+		t.Errorf("THE POINT: a room held before is %v, want it kept with maker ''", row)
+	}
+	test_bare_directory(t)
+	db_upgrade_59()
+	if versioning_has(db_open("db/networks.db"), "conferences") {
+		t.Error("a networks.db with no rooms was given them")
+	}
+	test_bare_directory(t)
+	db_create("networks")
+	if !versioning_column(db_open("db/networks.db"), "conferences", "maker") {
+		t.Error("THE POINT: a new install's rooms have no maker")
+	}
+}
+
+// TestSchema60KeysRegistrationsByRedirect: schema 60 keys networks.db's
+// registrations as a client on other servers by redirect too, keeping every
+// registration held before, once however often it runs, so a server holds one
+// registration for each redirect; a networks.db with no registrations is given
+// none, and a new install's are keyed by redirect.
+func TestSchema60KeysRegistrationsByRedirect(t *testing.T) {
+	test_bare_directory(t)
+	networks := db_open("db/networks.db")
+	networks.exec("create table clients (host text not null, network text not null, id text not null, secret text not null, redirect text not null default '', created integer not null, primary key (host, network))")
+	networks.exec("insert into clients (host, network, id, secret, redirect, created) values ('social.example', 'mastodon', 'c-kept', 's-kept', 'https://a.example/_/auth/oauth/mastodon/callback', 1)")
+	keyed := func(db *DB) bool {
+		found, _ := db.exists("select 1 from pragma_table_info('clients') where name='redirect' and pk>0")
+		return found
+	}
+	for range 2 {
+		db_upgrade_60()
+		if !keyed(networks) {
+			t.Fatal("THE POINT: the registrations are not keyed by redirect")
+		}
+	}
+	if row, _ := networks.row("select id, secret, redirect, created from clients where host='social.example' and network='mastodon'"); row_string(row, "id") != "c-kept" || row_string(row, "secret") != "s-kept" || row_string(row, "redirect") != "https://a.example/_/auth/oauth/mastodon/callback" || row_int(row, "created") != 1 {
+		t.Errorf("THE POINT: a registration held before is %v, want it kept", row)
+	}
+	networks.exec("insert into clients (host, network, id, secret, redirect, created) values ('social.example', 'mastodon', 'c-other', 's-other', 'https://b.example/_/auth/oauth/mastodon/callback', 2)")
+	if n := networks.integer("select count(*) from clients where host='social.example' and network='mastodon'"); n != 2 {
+		t.Errorf("THE POINT: %d registrations on one server for two redirects, want 2", n)
+	}
+	test_bare_directory(t)
+	db_upgrade_60()
+	if versioning_has(db_open("db/networks.db"), "clients") {
+		t.Error("a networks.db with no registrations was given them")
+	}
+	test_bare_directory(t)
+	db_create("networks")
+	if !keyed(db_open("db/networks.db")) {
+		t.Error("THE POINT: a new install's registrations are not keyed by redirect")
+	}
+}
+
+// TestSchema61MarksRedactionsWithheld: schema 61 gives networks.db's Matrix
+// events the mark of a redaction withheld from clients, the events held
+// before kept unmarked, once however often it runs; a networks.db with no
+// events is given none, and a new install's events have the mark.
+func TestSchema61MarksRedactionsWithheld(t *testing.T) {
+	test_bare_directory(t)
+	networks := db_open("db/networks.db")
+	networks.exec("create table events (id text not null primary key, room text not null, type text not null, key text, membership text not null default '', sender text not null, depth integer not null, body text not null, rejected integer not null default 0, outlier integer not null default 0, redacted integer not null default 0, before integer not null default 0, received integer not null, replaces text, ts integer not null default 0)")
+	networks.exec("insert into events (id, room, type, key, sender, depth, body, received) values ('$r', '!r', 'm.room.redaction', null, '@a:b', 1, '{}', 1)")
+	for range 2 {
+		db_upgrade_61()
+		if !versioning_column(networks, "events", "withheld") {
+			t.Fatal("THE POINT: the events have no mark of a redaction withheld")
+		}
+	}
+	if row, _ := networks.row("select type, withheld from events where id='$r'"); row_string(row, "type") != "m.room.redaction" || row_int(row, "withheld") != 0 {
+		t.Errorf("THE POINT: a redaction held before is %v, want it kept unmarked", row)
+	}
+	test_bare_directory(t)
+	db_upgrade_61()
+	if versioning_has(db_open("db/networks.db"), "events") {
+		t.Error("a networks.db with no events was given them")
+	}
+	test_bare_directory(t)
+	db_create("networks")
+	if !versioning_column(db_open("db/networks.db"), "events", "withheld") {
+		t.Error("THE POINT: a new install's events have no mark of a redaction withheld")
+	}
+}
+
+// TestSchema62KeepsMentionAddressesAndIndexesWithdrawals: schema 62 gives
+// networks.db's mentions the address each came from, the mentions held before
+// kept with none, and indexes directory.db's received withdrawals by peer, so
+// a peer's are counted from that index alone, once however often it runs;
+// databases with neither are given neither, and a new install has both.
+func TestSchema62KeepsMentionAddressesAndIndexesWithdrawals(t *testing.T) {
+	test_bare_directory(t)
+	networks := db_open("db/networks.db")
+	networks.exec("create table webmentions (id integer primary key autoincrement, direction text not null, source text not null, target text not null, user text not null default '', app text not null default '', entity text not null default '', attempts integer not null default 0, next integer not null, created integer not null, unique (direction, source, target))")
+	networks.exec("insert into webmentions (direction, source, target, next, created) values ('received', 'https://a.example/p', 'https://b.example/q', 1, 1)")
+	directory := db_open("db/directory.db")
+	directory.exec("create table tombstones ( entity text not null, peer text not null, time integer not null, attestation text not null, received integer not null default 0, primary key ( entity, peer ) )")
+	for range 2 {
+		db_upgrade_62()
+		if !versioning_column(networks, "webmentions", "address") {
+			t.Fatal("THE POINT: the mentions have no address")
+		}
+		if !versioning_has(directory, "tombstones_peer") {
+			t.Fatal("THE POINT: the withdrawals are not indexed by peer")
+		}
+		if !versioning_column(directory, "tombstones", "listed") || !versioning_has(directory, "tombstones_unlisted") {
+			t.Fatal("THE POINT: the withdrawals do not say whether their row was listed, or the unlisted ones are not indexed")
+		}
+	}
+	if row, _ := networks.row("select source, address from webmentions"); row_string(row, "source") != "https://a.example/p" || row_string(row, "address") != "" {
+		t.Errorf("THE POINT: a mention held before is %v, want it kept with address ''", row)
+	}
+	rows, err := directory.rows("explain query plan select count(*) from tombstones where peer=?", "p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := ""
+	for _, row := range rows {
+		plan += row_string(row, "detail") + "\n"
+	}
+	if !strings.Contains(plan, "COVERING INDEX tombstones_peer") {
+		t.Errorf("THE POINT: a peer's withdrawals are counted by %q, not the index by peer alone", plan)
+	}
+	test_bare_directory(t)
+	db_upgrade_62()
+	if versioning_has(db_open("db/networks.db"), "webmentions") || versioning_has(db_open("db/directory.db"), "tombstones") {
+		t.Error("databases with no mentions and no withdrawals were given them")
+	}
+	test_bare_directory(t)
+	db_create("networks", "directory")
+	if !versioning_column(db_open("db/networks.db"), "webmentions", "address") || !versioning_has(db_open("db/directory.db"), "tombstones_peer") || !versioning_column(db_open("db/directory.db"), "tombstones", "listed") || !versioning_has(db_open("db/directory.db"), "tombstones_unlisted") {
+		t.Error("THE POINT: a new install's mentions have no address, or its withdrawals no index by peer, no listed or no index of the unlisted")
 	}
 }
 

@@ -395,14 +395,23 @@ func clients_authenticate(c *gin.Context) *clients_session {
 		clients_error(c, http.StatusForbidden, "M_FORBIDDEN", "The token does not allow the client interface")
 		return nil
 	}
-	// A user gone ends the device; a suspended one keeps it, refused.
-	user := user_by_uid(t.User)
+	// A user gone ends the device; a suspended one keeps it, refused. One
+	// read of the user decides, so a suspension lifted as the request is
+	// answered never has a suspended user's device taken for one gone. A read
+	// that fails asks the client to come back, its session kept.
+	user, err := signin_user(t.User)
+	clients_deciding()
+	if err != nil {
+		c.Header("Retry-After", strconv.Itoa(signin_busy))
+		clients_error(c, http.StatusServiceUnavailable, "M_UNKNOWN", "The account could not be read now")
+		return nil
+	}
 	if user == nil {
-		if user_suspended(t.User) {
-			clients_locked(c)
-			return nil
-		}
 		return refuse(false)
+	}
+	if user.Suspended {
+		clients_locked(c)
+		return nil
 	}
 	// A user whose files a restore is replacing is asked to come back, as
 	// every other way in asks them, and their client keeps its session: a
@@ -417,12 +426,42 @@ func clients_authenticate(c *gin.Context) *clients_session {
 	if h == nil {
 		return refuse(false)
 	}
-	db_open("db/sessions.db").exec("insert into accesses (hash, user, used) values (?, ?, ?) on conflict(hash) do update set used=excluded.used", t.Hash, t.User, now())
+	clients_authenticating()
+	sessions := db_open("db/sessions.db")
+	sessions.exec("insert into accesses (hash, user, used) values (?, ?, ?) on conflict(hash) do update set used=excluded.used", t.Hash, t.User, now())
 	db := networks_database()
-	db.exec("insert or ignore into devices (user, device, name, created) values (?, ?, ?, ?)", h.address, t.Device, t.Name, now())
+	made := must(db.row("insert or ignore into devices (user, device, name, created) values (?, ?, ?, ?) returning device", h.address, t.Device, t.Name, now())) != nil
+	// A device signed out since its token was read here is not made again:
+	// the row this request made goes, with its record of use, unless another
+	// sign-in names the device, and the request is refused, its token gone. A
+	// row it did not make is the sign-out's to take, and is left to it. A
+	// read that fails leaves the request as it was. The device is held
+	// (signin_device_hold) across the look and the delete, so a sign-in
+	// naming it, or a refresh between ending its old token and minting its
+	// new one, does not lose the row it found made.
+	if made {
+		release := signin_device_hold(t.User, t.Account, t.Device)
+		defer release()
+		users := db_open("db/users.db")
+		if live, err := users.exists("select 1 from tokens where hash=?", t.Hash); err == nil && !live {
+			if named, err := users.exists("select 1 from tokens where user=? and account=? and kind=? and device=?", t.User, t.Account, token_signin, t.Device); err == nil && !named {
+				db.exec("delete from devices where user=? and device=?", h.address, t.Device)
+			}
+			sessions.exec("delete from accesses where hash=?", t.Hash)
+			return refuse(false)
+		}
+	}
 	db.exec("update devices set seen=? where user=? and device=?", now(), h.address, t.Device)
 	return &clients_session{token: t, user: user, h: h, device: t.Device}
 }
+
+// clients_authenticating runs as a request's token has been read and before
+// its device is recorded; tests sign the device out there.
+var clients_authenticating = func() {}
+
+// clients_deciding runs as a request's user has been read and before what
+// was read is answered; tests lift the user's suspension there.
+var clients_deciding = func() {}
 
 // clients_held answers the session of a suspended user's device for signing
 // it out, which a suspension leaves them (clients_logout), or nil, writing
@@ -456,12 +495,13 @@ func clients_held(c *gin.Context) *clients_session {
 }
 
 // clients_logout signs the session's device out, or every device signed in
-// to its account.
+// to its account. A list of the devices that cannot be read fails the
+// request, rather than answer them signed out (clients_device_delete).
 func clients_logout(c *gin.Context, s *clients_session, all bool) {
 	devices := []string{s.device}
 	if all {
 		devices = nil
-		rows, _ := db_open("db/users.db").rows("select device from tokens where user=? and account=? and kind=? and network='matrix'", s.user.UID, s.h.id, token_signin)
+		rows := must(db_open("db/users.db").rows("select device from tokens where user=? and account=? and kind=? and network='matrix'", s.user.UID, s.h.id, token_signin))
 		for _, row := range rows {
 			devices = append(devices, row_string(row, "device"))
 		}
@@ -935,6 +975,23 @@ func clients_login(c *gin.Context, domain spec.ServerName) {
 		clients_error(c, http.StatusForbidden, "M_FORBIDDEN", "That device is Mochi's own")
 		return
 	}
+	// A device a client's sign-in holds is not a password's to sign in as,
+	// since the token would read that device's messages and could sign it
+	// out; a password sign-in is no client's, so one signing in again as a
+	// device a password sign-in holds keeps it (signin_device_free). The
+	// device is held from the check to the minting, as a client's is
+	// (signin_issue).
+	release := signin_device_hold(user.UID, h.id, body.Device)
+	defer release()
+	if body.Device != "" && !signin_device_free(user, "", h.id, body.Device) {
+		clients_error(c, http.StatusForbidden, "M_FORBIDDEN", "That device is another client's")
+		return
+	}
+	if err := clients_reclaim(user, h.id, body.Device); err != nil {
+		c.Header("Retry-After", strconv.Itoa(signin_busy))
+		clients_error(c, http.StatusServiceUnavailable, "M_UNKNOWN", "The device could not be signed in now")
+		return
+	}
 	m, err := signin_mint(user, "", label, "matrix", h.id, clients_api_scopes[0], "", body.Device, body.Refresh, password.Hash)
 	if err == signin_revoked {
 		clients_error(c, http.StatusForbidden, "M_FORBIDDEN", "The address or the password is wrong")
@@ -1173,18 +1230,45 @@ func clients_refresh(c *gin.Context) {
 	if !clients_body(c, &body) {
 		return
 	}
+	// A read that fails, of the token, the user, the account or when the
+	// token was last used, keeps the sign-in and asks the client to come
+	// back, as a failed ending does (signin_busy), rather than telling it the
+	// token is gone.
+	busy := func() {
+		c.Header("Retry-After", strconv.Itoa(signin_busy))
+		clients_error(c, http.StatusServiceUnavailable, "M_UNKNOWN", "The refresh token could not be renewed now")
+	}
+	if body.Refresh == "" {
+		clients_error(c, http.StatusUnauthorized, "M_UNKNOWN_TOKEN", "Unknown refresh token")
+		return
+	}
+	t, err := signin_token_find("select hash, user, name, scopes, created, kind, client, account, network, device, password from tokens where refresh=? and kind=? and network='matrix' and client=''", token_hash(body.Refresh), token_signin)
+	if err != nil {
+		busy()
+		return
+	}
 	// One of an account on another domain is refused as one never given,
 	// and not ended (signin_arrived).
-	var t Token
-	if body.Refresh == "" || !db_open("db/users.db").scan(&t, "select hash, user, name, scopes, created, kind, client, account, network, device, password from tokens where refresh=? and kind=? and network='matrix' and client=''", token_hash(body.Refresh), token_signin) || !signin_token_arrived(c, t.User, t.Account) {
+	arrived := false
+	if t != nil {
+		if arrived, err = signin_token_arrived_read(c, t.User, t.Account); err != nil {
+			busy()
+			return
+		}
+	}
+	if !arrived {
 		clients_error(c, http.StatusUnauthorized, "M_UNKNOWN_TOKEN", "Unknown refresh token")
 		return
 	}
 	// A suspended user's sign-in is kept, and renews once the suspension is
 	// lifted (clients_locked); so does that of a user whose files a restore
 	// is replacing, asked to come back as clients_authenticate asks them.
-	user := user_by_uid(t.User)
-	if user == nil && user_suspended(t.User) {
+	user, err := signin_user(t.User)
+	if err != nil {
+		busy()
+		return
+	}
+	if user != nil && user.Suspended {
 		clients_locked(c)
 		return
 	}
@@ -1193,12 +1277,38 @@ func clients_refresh(c *gin.Context) {
 		clients_error(c, http.StatusServiceUnavailable, "M_UNKNOWN", "The account is being restored")
 		return
 	}
-	if token_idle(t.Hash, t.Created) > signin_refresh_lifetime || user == nil || account_hosted_get(user, t.Account) == nil {
+	var row map[string]any
+	if user != nil {
+		if row, err = account_hosted_read(user, t.Account); err != nil {
+			busy()
+			return
+		}
+	}
+	idle, err := token_idle(t.Hash, t.Created)
+	if err != nil {
+		busy()
+		return
+	}
+	if idle > signin_refresh_lifetime || row == nil {
 		token_delete(t.Hash)
 		clients_error(c, http.StatusUnauthorized, "M_UNKNOWN_TOKEN", "The refresh token has expired")
 		return
 	}
-	token_delete(t.Hash)
+	// The device is held from the old tokens' end to the new ones' minting,
+	// so no client's sign-in finds it free between (signin_issue). A redeem
+	// of the same refresh token that ended them first leaves this one
+	// nothing to renew (signin_spend).
+	release := signin_device_hold(t.User, t.Account, t.Device)
+	defer release()
+	spent, err := signin_spend(t.Hash)
+	if err != nil {
+		busy()
+		return
+	}
+	if !spent {
+		clients_error(c, http.StatusUnauthorized, "M_UNKNOWN_TOKEN", "Unknown refresh token")
+		return
+	}
 	json.Unmarshal([]byte(t.ScopesDB), &t.Scopes)
 	m, err := signin_mint(user, "", t.Name, "matrix", t.Account, strings.Join(t.Scopes, " "), "", t.Device, true, t.Password)
 	if err == signin_revoked {
@@ -1332,12 +1442,21 @@ func clients_device(c *gin.Context, s *clients_session, device string) {
 
 // encryption_device_of is the device core holds for a Matrix account, or "".
 func encryption_device_of(user *User, account string) string {
+	device, _ := encryption_device_read(user, account)
+	return device
+}
+
+// encryption_device_read is encryption_device_of telling a read that failed
+// from an account core holds no device for, for what a device that is
+// Mochi's own must never be taken for another: the device, "" for none, or
+// the error that kept it from being read.
+func encryption_device_read(user *User, account string) (string, error) {
 	db := encryption_database(user)
 	if db == nil {
-		return ""
+		return "", nil
 	}
-	row, _ := db.row("select device from devices where account=?", account)
-	return row_string(row, "device")
+	row, err := db.row("select device from devices where account=?", account)
+	return row_string(row, "device"), err
 }
 
 // clients_device_delete signs a device of the account out: its tokens end,
@@ -1347,28 +1466,61 @@ func encryption_device_of(user *User, account string) string {
 // share a room with them. Whether the user is suspended is read afresh with
 // their closure held (closure_holding), under which an activation lifts the
 // suspension and deletes the keys waiting (clients_departed), so a device is
-// never left waiting for an activation that has been.
+// never left waiting for an activation that has been. The device is held
+// throughout (signin_device_hold), so a refresh that has ended the device's
+// old tokens and not yet minted its new ones finishes first and its new ones
+// end too, and no sign-in naming the device lands while its keys go. The
+// closure is taken first and the device's hold under it, so a sign-out
+// waiting on a closure holds none of the holds other users' devices share;
+// no holder of a closure takes a device's hold. A read that fails, of
+// Mochi's own device, of the device's tokens or of a suspended user's device
+// as it stands, fails the request, as a write that fails does, rather than
+// sign out Mochi's device, answer a device signed out whose tokens still
+// work, or leave its keys waiting with no record of which they are.
 func clients_device_delete(s *clients_session, device string) bool {
+	return must(clients_device_end(s, device))
+}
+
+// clients_device_end ends a device as clients_device_delete does, answering
+// a read that failed as its error, for a caller that answers it as a failure
+// to come back from (clients_revoke).
+func clients_device_end(s *clients_session, device string) (bool, error) {
 	if device == "" {
-		return true
+		return true, nil
 	}
-	if device == encryption_device_of(s.user, s.h.id) {
-		return false
+	own, err := encryption_device_read(s.user, s.h.id)
+	if err != nil {
+		return false, err
 	}
-	rows, _ := db_open("db/users.db").rows("select hash from tokens where user=? and account=? and kind=? and device=?", s.user.UID, s.h.id, token_signin, device)
+	if device == own {
+		return false, nil
+	}
+	unlock := closure_holding(s.user.UID)
+	defer unlock()
+	release := signin_device_hold(s.user.UID, s.h.id, device)
+	defer release()
+	rows, err := db_open("db/users.db").rows("select hash from tokens where user=? and account=? and kind=? and device=?", s.user.UID, s.h.id, token_signin, device)
+	if err != nil {
+		return false, err
+	}
+	suspended := user_suspended(s.user.UID)
+	var made map[string]any
+	if suspended {
+		if made, err = networks_database().row("select created from devices where user=? and device=?", s.h.address, device); err != nil {
+			return false, err
+		}
+	}
 	for _, row := range rows {
 		token_delete(row_string(row, "hash"))
 	}
 	pushers_device_forget(s, device)
-	unlock := closure_holding(s.user.UID)
-	defer unlock()
-	if user_suspended(s.user.UID) {
-		clients_departing(s, device)
-		return true
+	if suspended {
+		clients_departing(s, device, row_int(made, "created"))
+		return true, nil
 	}
 	must(keyring_delete(s.h.address, device))
 	clients_wake()
-	return true
+	return true, nil
 }
 
 // clients_revoke ends the device of a sign-in to a hosted Matrix account its
@@ -1377,42 +1529,64 @@ func clients_device_delete(s *clients_session, device string) bool {
 // keys, a suspended user's keys once the suspension is lifted. Answers false
 // where it ends nothing - an account on another network, no device, the user
 // gone or their files being restored, the account gone, or Mochi's own
-// device - for the caller to end the token alone.
-func clients_revoke(uid string, account string, device string) bool {
+// device - for the caller to end the token alone; and the error of a read of
+// the user or the account that failed, which tells nothing of them, for the
+// caller to ask the client to come back rather than end the token alone and
+// leave the device's other tokens working.
+func clients_revoke(uid string, account string, device string) (bool, error) {
 	if device == "" {
-		return false
+		return false, nil
 	}
-	user := user_held(uid)
+	user, err := signin_user(uid)
+	if err != nil {
+		return false, err
+	}
 	if user == nil || user_pending(user) {
-		return false
+		return false, nil
 	}
-	h := matrix_hosted_of(user, account_hosted_get(user, account))
-	if h == nil {
-		return false
+	row, err := account_hosted_read(user, account)
+	if err != nil {
+		return false, err
 	}
-	return clients_device_delete(&clients_session{user: user, h: h, device: device}, device)
+	h, err := matrix_hosted_read(user, row)
+	if err != nil || h == nil {
+		return false, err
+	}
+	return clients_device_end(&clients_session{user: user, h: h, device: device}, device)
 }
 
 // clients_departing records a device a suspended user signed out, whose keys
-// wait for the suspension to be lifted (clients_departed). The record is the
-// user's alone, among the internal settings of their own database, so a user
-// deleted meanwhile leaves none of it behind, and the deletion takes their
-// devices (clients_forget).
-func clients_departing(s *clients_session, device string) {
+// wait for the suspension to be lifted (clients_departed): the device as it
+// stands, made at created. The record is the user's alone, among the
+// internal settings of their own database, so a user deleted meanwhile
+// leaves none of it behind, and the deletion takes their devices
+// (clients_forget).
+func clients_departing(s *clients_session, device string, created int64) {
 	db := db_user(s.user, "user")
 	defer db.close()
 	if db == nil {
 		return
 	}
-	db.exec("replace into settings (key, text, number) values (?, ?, ?)", "logout/"+s.h.id+"/"+device, json_encode(map[string]any{"account": s.h.id, "address": s.h.address, "device": device}), now())
+	db.exec("replace into settings (key, text, number) values (?, ?, ?)", "logout/"+s.h.id+"/"+device, json_encode(map[string]any{"account": s.h.id, "address": s.h.address, "device": device, "created": created}), now())
 }
 
 // clients_departed deletes the keys of the devices a user signed out while
-// suspended (clients_departing), as the suspension is lifted, telling those
-// who share a room with them as signing out tells them. A device whose
-// account has gone since went with it (clients_forget), and its address may
-// be another account's now, so it is left alone. One whose deletion fails
-// stays recorded, for the next activation.
+// suspended (clients_departing), telling those who share a room with them as
+// signing out tells them. An activation runs it with the user's closure held
+// before it lifts the suspension, while no sign-in can name a device and the
+// user's devices are refused (clients_locked), so a sign-in naming one once
+// it is lifted finds its keys gone and makes it again. Only the device as it
+// was signed out goes, by when it was made (keyring_retire): one made again
+// since, where a record outlived the activation that was to take it, is a
+// later session's and keeps its keys. The device as it was signed out goes
+// though a sign-in names it again: its keys are the session signed out's,
+// and a device's stored keys never change (keyring_upload), so the new
+// session could never put up its own beside them. A device whose account has
+// gone since went with it (clients_forget), and its address may be another
+// account's now, so it is left alone. One whose deletion fails stays
+// recorded, for the next activation or the account's next sign-in
+// (clients_reclaim), and so does one whose record cannot be dropped. A
+// restoring user's wait for their restore's settling (restore_complete).
 func clients_departed(user *User) {
 	db := db_user(user, "user")
 	defer db.close()
@@ -1422,24 +1596,117 @@ func clients_departed(user *User) {
 	rows, _ := db.rows("select key, text from settings where key like 'logout/%'")
 	deleted := false
 	for _, row := range rows {
-		var departed struct {
-			Account string `json:"account"`
-			Address string `json:"address"`
-			Device  string `json:"device"`
-		}
-		json.Unmarshal([]byte(row_string(row, "text")), &departed)
-		if h := matrix_hosted_of(user, account_hosted_get(user, departed.Account)); h != nil && h.address == departed.Address && departed.Device != "" {
-			if err := keyring_delete(h.address, departed.Device); err != nil {
-				info("Matrix device %s of %s, signed out while suspended, kept its keys: %v", departed.Device, h.address, err)
-				continue
-			}
-			deleted = true
-		}
-		db.exec("delete from settings where key=?", row_string(row, "key"))
+		clients_retiring()
+		gone, _ := clients_settle(user, db, row_string(row, "key"), row_string(row, "text"))
+		deleted = gone || deleted
 	}
 	if deleted {
 		clients_wake()
 	}
+}
+
+// clients_retiring runs as a device signed out while its user was suspended
+// is about to lose its keys; tests try signing in as it there.
+var clients_retiring = func() {}
+
+// clients_reclaim settles the record of a device signed out while its user
+// was suspended (clients_departing) as a sign-in names the device again, its
+// hold taken (signin_device_hold), before its tokens are minted: a record
+// that outlived the activation that was to take it, whose deletion failed or
+// waited on a restore, would otherwise leave the keys of the session signed
+// out, which the new session could never replace (keyring_upload). It takes
+// no closure, as no holder of a device's hold does. A record that cannot be
+// read or settled is answered, and the sign-in asked to come back rather
+// than minted over the keys it was to take. The account's other records,
+// whose settling failed or waited on a restore and whose devices a client
+// choosing a new id each time never names again, are settled too, as far as
+// they can be, for any sign-in to the account, device given or not: each
+// takes only its device as it was signed out (keyring_retire), so a later
+// session of that id, whose own sign-in settles its record first, keeps its
+// keys, and needs no hold of that device's.
+func clients_reclaim(user *User, account string, device string) error {
+	db := db_user(user, "user")
+	defer db.close()
+	if db == nil {
+		if device == "" {
+			return nil
+		}
+		return fmt.Errorf("the user's database could not be opened")
+	}
+	key := "logout/" + account + "/" + device
+	deleted := false
+	if device != "" {
+		row, err := db.row("select text from settings where key=?", key)
+		if err != nil {
+			return err
+		}
+		if row != nil {
+			gone, err := clients_settle(user, db, key, row_string(row, "text"))
+			if gone {
+				clients_wake()
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	rows, _ := db.rows("select key, text from settings where key like 'logout/%'")
+	for _, row := range rows {
+		other := row_string(row, "key")
+		if other == key || !strings.HasPrefix(other, "logout/"+account+"/") {
+			continue
+		}
+		gone, _ := clients_settle(user, db, other, row_string(row, "text"))
+		deleted = gone || deleted
+	}
+	if deleted {
+		clients_wake()
+	}
+	return nil
+}
+
+// clients_settle deletes the device one record of clients_departing names
+// as it was signed out (keyring_retire), and drops the record, answering
+// whether the device was deleted. A record whose account has gone, or whose
+// address is another account's now, is dropped with the device left alone
+// (clients_departed). A read of the account or a deletion that fails keeps
+// the record and is answered, as is a failed drop, which the next settling
+// drops, finding the device gone.
+func clients_settle(user *User, db *DB, key string, text string) (bool, error) {
+	var departed struct {
+		Account string `json:"account"`
+		Address string `json:"address"`
+		Device  string `json:"device"`
+		Created int64  `json:"created"`
+	}
+	json.Unmarshal([]byte(text), &departed)
+	row, err := account_hosted_read(user, departed.Account)
+	if err != nil {
+		info("Matrix device %s of %s, signed out while suspended, kept its keys: %v", departed.Device, departed.Address, err)
+		return false, err
+	}
+	h, err := matrix_hosted_read(user, row)
+	if err != nil {
+		info("Matrix device %s of %s, signed out while suspended, kept its keys: %v", departed.Device, departed.Address, err)
+		return false, err
+	}
+	deleted := false
+	if h != nil && h.address == departed.Address && departed.Device != "" {
+		gone, err := keyring_retire(h.address, departed.Device, departed.Created)
+		if err != nil {
+			info("Matrix device %s of %s, signed out while suspended, kept its keys: %v", departed.Device, h.address, err)
+			return false, err
+		}
+		deleted = gone
+	}
+	// Dropped only as it was settled: a later sign-out of the device under
+	// the same key, written while this one was settled with no hold of the
+	// device (a sign-in's sweep, clients_reclaim), stays for its own settling.
+	if err := db.exec_e("delete from settings where key=? and text=?", key, text); err != nil {
+		warn("Matrix device %s of %s, signed out while suspended, kept its record: %v", departed.Device, departed.Address, err)
+		return deleted, err
+	}
+	return deleted, nil
 }
 
 // clients_key_changes answers whose devices changed between two of sync's

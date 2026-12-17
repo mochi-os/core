@@ -206,12 +206,15 @@ func TestWriteFileSandboxesASiteSharingItsHost(t *testing.T) {
 
 // site_rows replaces the domains and their whole-domain routes: each domain
 // run by the user named, by a route naming nobody for "-", or by no route at
-// all for "". The handle registry is emptied.
+// all for "". The handle registry and the sessions are emptied.
 func site_rows(t *testing.T, rows map[string]string) {
 	t.Helper()
 	users := db_open("db/users.db")
 	users.exec("create table if not exists handles (domain text not null, name text not null, user text not null, parent text not null default '', kind text not null default 'handle', created integer not null, primary key (domain, name))")
 	users.exec("delete from handles")
+	db_create("sessions")
+	db_open("db/sessions.db").exec("delete from sessions")
+	site_sessions_forget()
 	domains := setup_domains_test_schema()
 	domains.exec("delete from routes")
 	domains.exec("delete from domains")
@@ -301,5 +304,66 @@ func TestWriteFileSandboxesASiteBesideAnothersHandle(t *testing.T) {
 		if policy := w.Header().Get("Content-Security-Policy"); policy != test.policy {
 			t.Errorf("THE POINT: %s: Content-Security-Policy = %q, want %q", test.name, policy, test.policy)
 		}
+	}
+}
+
+// TestWriteFileSandboxesASiteBesideASignInHost: a host of the same site where
+// a live session was issued is a host people sign in on, though the server
+// holds no domain for it (Mochi behind a proxy that ends TLS for it), so a
+// site routed over the whole of another host of the site is sandboxed. A
+// session that has expired, one on another site, one on the site's own host
+// and one issued on no host count for nothing; one on a domain or under a
+// wildcard the route's owner runs is judged as that domain is. A session
+// counts from the moment it is issued.
+func TestWriteFileSandboxesASiteBesideASignInHost(t *testing.T) {
+	base := write_file_base(t)
+	if err := os.WriteFile(filepath.Join(base, "page.html"), []byte("<script>fetch('/_/token',{method:'POST'})</script>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	serve := func() string {
+		t.Helper()
+		w := write_file_request(t, base, "/page.html", "page.html", true, &route{Path: "/", Owner: "u-owner"}, func(c *gin.Context) { c.Request.Host = "blog.example.com" })
+		if w.Code != 200 || w.Header().Get("Content-Disposition") != "" {
+			t.Fatalf("served = %d %q, want the page rendered", w.Code, w.Header().Get("Content-Disposition"))
+		}
+		return w.Header().Get("Content-Security-Policy")
+	}
+	owned := map[string]string{"blog.example.com": "u-owner", "social.example.com": "u-owner"}
+	cases := []struct {
+		name    string
+		rows    map[string]string
+		host    string
+		expired bool
+		policy  string
+	}{
+		{"a session on a host with no domain", owned, "mochi.example.com", false, site_policy},
+		{"an expired session there", owned, "mochi.example.com", true, ""},
+		{"a session on another site", owned, "mochi.example.org", false, ""},
+		{"a session on the site's own host", owned, "blog.example.com", false, ""},
+		{"a session issued on no host", owned, "", false, ""},
+		{"a session on a domain the owner runs", owned, "social.example.com", false, ""},
+		{"a session under a wildcard the owner runs", map[string]string{"blog.example.com": "u-owner", "*.example.com": "u-owner"}, "mochi.example.com", false, ""},
+	}
+	for _, test := range cases {
+		site_rows(t, test.rows)
+		login_create("u-other", "", "", test.host)
+		if test.expired {
+			db_open("db/sessions.db").exec("update sessions set expires=? where user='u-other'", now()-1)
+		}
+		if policy := serve(); policy != test.policy {
+			t.Errorf("THE POINT: %s (%q beside blog.example.com): Content-Security-Policy = %q, want %q", test.name, test.host, policy, test.policy)
+		}
+	}
+
+	// Read once with no session on the host, the site is whole; the first
+	// session issued there sandboxes it at once, not when the hosts are
+	// next read.
+	site_rows(t, owned)
+	if policy := serve(); policy != "" {
+		t.Fatalf("CONTROL: with no session the site's policy = %q", policy)
+	}
+	login_create("u-other", "", "", "mochi.example.com")
+	if policy := serve(); policy != site_policy {
+		t.Errorf("THE POINT: the site after a session was issued on mochi.example.com: Content-Security-Policy = %q, want %q", policy, site_policy)
 	}
 }

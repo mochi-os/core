@@ -406,10 +406,20 @@ func xmpp_room_enter(a *xmpp_account, room jid.JID, nick string, name string, si
 		}
 		xmpp_joinings_lock.Unlock()
 	}()
+	// A join that panics has failed, for a passing reason, and the join
+	// waiting on it is let go.
+	j.outcome = fmt.Errorf("the join failed")
+	defer close(j.over)
 	err = xmpp_room_await(a, j, room, full, name, since, wait)
 	j.outcome = err
-	close(j.over)
 	return nick, err
+}
+
+// locked runs f under the join's lock, released however f ends.
+func (j *xmpp_joining) locked(f func()) {
+	j.lock.Lock()
+	defer j.lock.Unlock()
+	f()
 }
 
 // xmpp_room_await sends a join and waits for the room, as xmpp_room_enter
@@ -434,11 +444,8 @@ func xmpp_room_await(a *xmpp_account, j *xmpp_joining, room jid.JID, full jid.JI
 	case <-time.After(xmpp_query_timeout):
 		err, unanswered = fmt.Errorf("the room did not answer"), true
 	}
-	j.lock.Lock()
-	j.closed = true
-	events := j.events
 	if err != nil {
-		j.lock.Unlock()
+		j.locked(func() { j.closed = true })
 		var refused xmpp_denial
 		if !errors.As(err, &refused) {
 			xmpp_room_withdraw(a, room, j.nick)
@@ -452,37 +459,47 @@ func xmpp_room_await(a *xmpp_account, j *xmpp_joining, room jid.JID, full jid.JI
 		}
 		return err
 	}
-	xmpp_room_keep(a, room, j.nick, name, since)
-	// A user gone quiet (user_quiet) as the room answered is told nothing of
-	// it, and their sessions leave it again, as going quiet had them leave
-	// the rooms kept before it (xmpp_rooms_withdraw); it stays kept, to be
-	// joined again once they are not (xmpp_rooms_return). Read once the room
-	// is kept, so a quiet begun since finds it there.
-	if user_quiet_now(a.user.UID) {
-		j.lock.Unlock()
+	// The room is kept and its batch queued under the join's lock, so what
+	// the room says meanwhile (add) is told after the batch.
+	quiet := false
+	told := make(chan struct{})
+	j.locked(func() {
+		j.closed = true
+		events := j.events
+		xmpp_room_keep(a, room, j.nick, name, since)
+		// A user gone quiet (user_quiet) as the room answered is told
+		// nothing of it, and their sessions leave it again, as going quiet
+		// had them leave the rooms kept before it (xmpp_rooms_withdraw); it
+		// stays kept, to be joined again once they are not
+		// (xmpp_rooms_return). Read once the room is kept, so a quiet begun
+		// since finds it there.
+		if user_quiet_now(a.user.UID) {
+			quiet = true
+			return
+		}
+		// The room's latest message is as late as the history it replays
+		// says, but never later than now, kept once the apps have taken it
+		// (xmpp_room_taken): what a quiet user's apps are not told is asked
+		// for again when the room is joined again.
+		seen := since
+		for _, event := range events {
+			if event["kind"] == "message" {
+				seen = max(seen, min(as_int64(event["created"]), now()))
+			}
+		}
+		batch := append([]map[string]any{{"kind": "room", "conversation": "xmpp:" + room.String(), "room": true, "name": name}}, events...)
+		user, account, address := a.user, a.id, room.String()
+		xmpp_queue(user, func() {
+			if xmpp_room_taken(user, func() { linked_inbound(user, account, "xmpp", batch) }) && seen > since {
+				db_user_brief(user, "networks").exec("update joined set seen=min(max(seen, ?), ?) where account=? and room=?", seen, now(), account, address)
+			}
+			close(told)
+		})
+	})
+	if quiet {
 		xmpp_room_withdraw(a, room, j.nick)
 		return xmpp_quieted
 	}
-	// The room's latest message is as late as the history it replays says,
-	// but never later than now, kept once the apps have taken it
-	// (xmpp_room_taken): what a quiet user's apps are not told is asked for
-	// again when the room is joined again.
-	seen := since
-	for _, event := range events {
-		if event["kind"] == "message" {
-			seen = max(seen, min(as_int64(event["created"]), now()))
-		}
-	}
-	batch := append([]map[string]any{{"kind": "room", "conversation": "xmpp:" + room.String(), "room": true, "name": name}}, events...)
-	told := make(chan struct{})
-	user, account, address := a.user, a.id, room.String()
-	xmpp_queue(user, func() {
-		if xmpp_room_taken(user, func() { linked_inbound(user, account, "xmpp", batch) }) && seen > since {
-			db_user_brief(user, "networks").exec("update joined set seen=min(max(seen, ?), ?) where account=? and room=?", seen, now(), account, address)
-		}
-		close(told)
-	})
-	j.lock.Unlock()
 	if wait {
 		select {
 		case <-told:
@@ -493,9 +510,11 @@ func xmpp_room_await(a *xmpp_account, j *xmpp_joining, room jid.JID, full jid.JI
 }
 
 // xmpp_room_keep keeps a room Mochi's own sessions joined, or are to join,
-// under a nick, its latest message no later than since.
+// under a nick, its latest message no later than since. One kept since before
+// the room of this server's now at the address was made is kept as joined
+// now, so its end counts the account among those of it (conference_end).
 func xmpp_room_keep(a *xmpp_account, room jid.JID, nick string, name string, since int64) {
-	db_user_brief(a.user, "networks").exec("insert into joined (account, address, room, nick, name, seen, created) values (?, ?, ?, ?, ?, ?, ?) on conflict(account, room) do update set nick=excluded.nick, name=excluded.name, seen=min(max(seen, excluded.seen), excluded.created)", a.id, a.address.String(), room.String(), nick, name, since, now())
+	db_user_brief(a.user, "networks").exec("insert into joined (account, address, room, nick, name, seen, created) values (?, ?, ?, ?, ?, ?, ?) on conflict(account, room) do update set nick=excluded.nick, name=excluded.name, seen=min(max(seen, excluded.seen), excluded.created), created=case when created<? then excluded.created else created end", a.id, a.address.String(), room.String(), nick, name, since, now(), conference_made(room.String()))
 }
 
 // xmpp_room_taken runs a telling of what a room said, on the user's queue,
@@ -872,11 +891,36 @@ func xmpp_room_heard(a *xmpp_account, s *xmpp_stanza, from jid.JID) bool {
 // since its latest message, and tells the apps what it said meanwhile; a
 // room that will not have the account is left. Nothing is joined for a user
 // gone quiet (user_quiet), read afresh, whose sessions left their rooms
-// (xmpp_rooms_withdraw).
+// (xmpp_rooms_withdraw). A room of this server's made since the account kept
+// the address is not the room it kept: that one ended with no end that
+// reached the account - one not persisting gone once empty, or one gone while
+// the server was down - and the one there now is someone else's, unless the
+// account belongs to it (conference_belongs), as to one its own client made
+// again: that one is kept as joined now, as a join of it keeps it
+// (xmpp_room_keep), and joined again. From someone else's the account is let
+// go as the room's end lets it go (xmpp_room_over), joining nothing, its
+// bookmarks of the room made before the room there now going: one made since
+// is of that room, as a client that joined it bookmarks it, and stays. One
+// kept since the room there now was made is joined again; a room on another
+// server has no making here.
 func xmpp_room_rejoin(a *xmpp_account, j *xmpp_joined) error {
 	room, err := jid.Parse(j.room)
 	if err != nil || user_quiet_now(a.user.UID) {
 		return nil
+	}
+	row, _ := db_user_brief(a.user, "networks").row("select created from joined where account=? and room=?", a.id, strings.ToLower(j.room))
+	if made := conference_made(j.room); row != nil && made > row_int(row, "created") {
+		if !conference_belongs(j.room, a.address.String()) {
+			var bookmarks []xmpp_published
+			for _, b := range xmpp_bookmarks(a, j.room) {
+				if b.updated < made {
+					bookmarks = append(bookmarks, b)
+				}
+			}
+			xmpp_room_over(a, j.room, user_quiet_now(a.user.UID), xmpp_room_unkeep(a, j.room, row_int(row, "created")), bookmarks)
+			return nil
+		}
+		db_user_brief(a.user, "networks").exec("update joined set created=? where account=? and room=?", now(), a.id, strings.ToLower(j.room))
 	}
 	if _, err := xmpp_room_seat(a, room, xmpp_nicks(j.nick, a.address.Localpart(), xmpp_bookmark_nick(a, j.room)), j.name, j.seen, false); err != nil {
 		debug("XMPP account %s: room %s not joined again: %v", a.address, j.room, err)
@@ -904,7 +948,7 @@ func xmpp_room_rejoin(a *xmpp_account, j *xmpp_joined) error {
 
 // xmpp_room_drop stops keeping a room for an account, and reports whether it
 // was kept. A room goes in more than one way at once - the room putting the
-// account out (xmpp_room_heard), its end here (xmpp_room_ended), a refusal
+// account out (xmpp_room_heard), its end here (xmpp_room_unkeep), a refusal
 // (xmpp_room_rejoin), a client's bookmark withdrawn (xmpp_bookmark_withdrawn)
 // - and the one that took it tells the apps the room was left, once.
 func xmpp_room_drop(a *xmpp_account, room string) bool {
@@ -916,47 +960,177 @@ func xmpp_room_drop(a *xmpp_account, room string) bool {
 	return taken > 0
 }
 
-// xmpp_room_ended lets a room of this server's that has ended go from every
-// hosted XMPP account here, as the room putting an account out does
+// xmpp_room_unkeep stops keeping a room for an account as its end here goes
+// (xmpp_rooms_ended, xmpp_room_rejoin), only as Mochi's own sessions kept it
+// when it was judged to go: since the moment then read. One a join has kept
+// anew since (xmpp_room_keep) is of a room made at the address after, and
+// stays, as does one kept from the second a room there now was made on,
+// which the end takes for that room's (conference_end.later). It reports
+// whether it was kept so, as xmpp_room_drop does.
+func xmpp_room_unkeep(a *xmpp_account, room string, created int64) bool {
+	query := "delete from joined where account=? and room=? and created=?"
+	args := []any{a.id, strings.ToLower(room), created}
+	if made := conference_made(room); made > 0 {
+		query += " and created<?"
+		args = append(args, made)
+	}
+	result, err := db_user_brief(a.user, "networks").internal.Exec(query, args...)
+	if err != nil {
+		return false
+	}
+	taken, _ := result.RowsAffected()
+	return taken > 0
+}
+
+// xmpp_room_judged runs as a room's end has judged what of an account goes
+// with it, before it goes (xmpp_rooms_ended); tests change what is kept
+// there.
+var xmpp_room_judged = func(a *xmpp_account, room string) {}
+
+// xmpp_rooms_ended lets rooms of this server's that have ended, by address,
+// go from each hosted XMPP account here that was of them (conference_end),
+// in one pass over the users, as the room putting an account out does
 // (xmpp_room_heard): its bookmarks go, and its keeping, the apps told it was
-// left where it was kept. Mochi's own sessions hear the end only where they
-// are in the room; where they were not - their user quiet, the room having
-// forgotten them - and for an account whose clients alone bookmarked it, the
-// room would be joined again, and made anew. A bookmark withdrawn is told
-// only to clients available (xmpp_pep_notify), which a quiet user (user_quiet,
-// or suspended) has none of. A quiet user's room stays kept, as nothing of
-// it would reach their apps meanwhile (linked_inbound): joining it again as
-// they return is refused, the room not being made anew for them
-// (conference_open), and lets it go then, telling the apps
-// (xmpp_room_rejoin). A user being restored is passed over, their databases
-// being swapped (user_pending). A quiet user's bookmark goes untold, as their
-// address answers as no one's meanwhile. A client of a quiet user kept to be
-// put back in the room was let go of it as the room ended (xmpp_unkept).
-func xmpp_room_ended(room string) {
-	room = strings.ToLower(room)
+// left where it was kept. An account that was not of it keeps what it kept of
+// the address, and one that was keeps a bookmark made since a room was made
+// there after it ended (conference_end.bookmarks). What goes goes as it was
+// when judged: a keeping a join renewed, or a bookmark a client published
+// again, since it was read stays (xmpp_room_unkeep, xmpp_room_over). A user
+// whose letting go panics, as a failed database's must() does, is passed
+// over, the others let go still. Mochi's own sessions hear the end only
+// where they are in the room; where they were not - their user quiet, the
+// room having forgotten them - and for an account whose clients alone
+// bookmarked it, the room would be joined again, and made anew. A
+// bookmark withdrawn is told only to clients available (xmpp_pep_notify),
+// which a quiet user (user_quiet, or suspended) has none of. A quiet user's
+// room goes too, so that a room someone makes at the address meanwhile is
+// not joined as they return as the one that ended; nothing of it would reach
+// their apps meanwhile (linked_inbound), so the apps are told it was left as
+// they return (xmpp_room_owe). A user being restored is passed over, their
+// databases being swapped (user_pending). A quiet user's bookmark goes
+// untold, as their address answers as no one's meanwhile. A client of a quiet
+// user kept to be put back in the room was let go of it as the room ended
+// (xmpp_unkept).
+func xmpp_rooms_ended(ended map[string]*conference_end) {
 	rows, _ := networks_database().rows("select distinct user from actors where network='xmpp' and deleted=0")
 	for _, row := range rows {
 		user := user_held(row_string(row, "user"))
 		if user == nil || user_pending(user) {
 			continue
 		}
-		quiet := user_quiet_now(user.UID)
-		for _, account := range accounts_hosted(user, "xmpp") {
-			a := xmpp_hosted_of(user, account)
-			if a == nil {
-				continue
-			}
-			kept := !quiet && xmpp_room_drop(a, room)
-			for _, item := range xmpp_bookmarked(a, room) {
-				if quiet {
-					db_user_brief(user, "networks").exec("delete from items where account=? and node=? and item=?", a.id, xmpp_ns_bookmarks, item)
-				} else {
-					xmpp_pep_remove(a, xmpp_ns_bookmarks, item)
+		guard("rooms ended", nil, func() {
+			quiet := user_quiet_now(user.UID)
+			for _, account := range accounts_hosted(user, "xmpp") {
+				a := xmpp_hosted_of(user, account)
+				if a == nil {
+					continue
+				}
+				kept := xmpp_kept_since(a)
+				for address, ending := range ended {
+					room := strings.ToLower(address)
+					if !ending.includes(a, room, kept) {
+						continue
+					}
+					bookmarks := ending.bookmarks(a, room)
+					xmpp_room_judged(a, room)
+					created, keeps := kept[room]
+					xmpp_room_over(a, room, quiet, keeps && xmpp_room_unkeep(a, room, created), bookmarks)
 				}
 			}
-			if kept {
-				xmpp_tell(a, []map[string]any{{"kind": "room", "conversation": "xmpp:" + room, "left": true}})
-			}
+		})
+	}
+}
+
+// xmpp_kept_since is the rooms Mochi's own sessions on an account keep, each
+// with when they began keeping it (xmpp_room_keep).
+func xmpp_kept_since(a *xmpp_account) map[string]int64 {
+	rows, _ := db_user_brief(a.user, "networks").rows("select room, created from joined where account=?", a.id)
+	kept := make(map[string]int64, len(rows))
+	for _, row := range rows {
+		kept[row_string(row, "room")] = row_int(row, "created")
+	}
+	return kept
+}
+
+// xmpp_room_over lets an account go of a room of this server's that ended
+// (xmpp_rooms_ended, xmpp_room_rejoin), its keeping taken by the caller
+// (xmpp_room_unkeep) where kept: the bookmarks of it given go, each only as
+// it was read (xmpp_published), one a client published again since staying,
+// as does one published from the second a room there now was made on
+// (conference_end.later), and the apps are told it was left where it was
+// kept, or, for a user quiet (user_quiet) as read by the caller, once they
+// return (xmpp_room_owe), their bookmark going untold.
+func xmpp_room_over(a *xmpp_account, room string, quiet bool, kept bool, bookmarks []xmpp_published) {
+	made := conference_made(room)
+	for _, b := range bookmarks {
+		query := "delete from items where account=? and node=? and item=? and updated<=?"
+		args := []any{a.id, xmpp_ns_bookmarks, b.item, b.updated}
+		if made > 0 {
+			query += " and updated<?"
+			args = append(args, made)
+		}
+		result, err := db_user_brief(a.user, "networks").internal.Exec(query, args...)
+		if err != nil {
+			continue
+		}
+		if taken, _ := result.RowsAffected(); taken > 0 && !quiet {
+			xmpp_pep_removed(a, xmpp_ns_bookmarks, b.item)
+		}
+	}
+	switch {
+	case kept && quiet:
+		xmpp_room_owe(a, room)
+	case kept:
+		xmpp_tell(a, []map[string]any{{"kind": "room", "conversation": "xmpp:" + room, "left": true}})
+	}
+}
+
+// xmpp_room_owe keeps for a quiet user that a room they kept ended, the
+// apps to be told it was left once they are not (xmpp_rooms_owed): what is
+// told meanwhile does not reach them (linked_inbound). It is kept among the
+// internal settings of the user's own database, so it goes with them, and
+// goes with the account (xmpp_account_gone). A user no longer quiet as it is
+// kept, whose return may have passed it by, is told at once.
+func xmpp_room_owe(a *xmpp_account, room string) {
+	db := db_user(a.user, "user")
+	if db == nil {
+		return
+	}
+	db.exec("replace into settings (key, text, number) values (?, ?, ?)", xmpp_owed_prefix(a)+room, room, now())
+	db.close()
+	if !user_quiet_now(a.user.UID) {
+		xmpp_rooms_owed(a)
+	}
+}
+
+// xmpp_owed_prefix begins the key of each room an account is owed the end
+// of (xmpp_room_owe).
+func xmpp_owed_prefix(a *xmpp_account) string {
+	return "xmpp/ended/" + a.id + "/"
+}
+
+// xmpp_rooms_owed tells the apps that each room that ended while the
+// account's user was quiet (xmpp_room_owe) was left, as the end tells them of
+// an active user's (xmpp_rooms_ended), once the user is not quiet. Each is
+// taken from what is kept before it is told, so of two at once one tells.
+func xmpp_rooms_owed(a *xmpp_account) {
+	if user_quiet_now(a.user.UID) {
+		return
+	}
+	db := db_user(a.user, "user")
+	defer db.close()
+	if db == nil {
+		return
+	}
+	prefix := xmpp_owed_prefix(a)
+	rows, _ := db.rows("select key, text from settings where substr(key, 1, length(?))=?", prefix, prefix)
+	for _, row := range rows {
+		result, err := db.internal.Exec("delete from settings where key=?", row_string(row, "key"))
+		if err != nil {
+			continue
+		}
+		if taken, _ := result.RowsAffected(); taken > 0 {
+			xmpp_tell(a, []map[string]any{{"kind": "room", "conversation": "xmpp:" + row_string(row, "text"), "left": true}})
 		}
 	}
 }
@@ -979,7 +1153,7 @@ func xmpp_room_recover(a *xmpp_account, j *xmpp_joined) {
 			delete(xmpp_rejoining, key)
 			xmpp_joinings_lock.Unlock()
 		}()
-		xmpp_room_rejoin(a, j)
+		guard("room rejoin", nil, func() { xmpp_room_rejoin(a, j) })
 	}()
 }
 
@@ -1016,13 +1190,14 @@ func xmpp_rooms_retry(pending []*xmpp_joined, accounts []*xmpp_account) {
 
 // xmpp_rooms_manager joins each account's rooms again once the server has
 // started, and asks each room every quarter of an hour whether the account is
-// still in it, joining it again where it is not.
+// still in it, joining it again where it is not. Each pass is guarded: one
+// that panics is logged, and the next runs as ever.
 func xmpp_rooms_manager() {
 	time.Sleep(10 * time.Second)
-	xmpp_rooms_check(true)
+	guard("XMPP rooms", nil, func() { xmpp_rooms_check(true) })
 	for range time.Tick(xmpp_presence_ping) {
 		if network_enabled("xmpp") {
-			xmpp_rooms_check(false)
+			guard("XMPP rooms", nil, func() { xmpp_rooms_check(false) })
 		}
 	}
 }
@@ -1054,7 +1229,7 @@ func xmpp_rooms_check(start bool) {
 		}
 	}
 	if len(pending) > 0 {
-		go xmpp_rooms_retry(pending, accounts)
+		go guard("rooms retry", nil, func() { xmpp_rooms_retry(pending, accounts) })
 	}
 }
 
@@ -1072,8 +1247,10 @@ func xmpp_rooms_kept(a *xmpp_account) []*xmpp_joined {
 // and answers those not joined for a passing reason, to be tried again. Each
 // is read again as its turn comes, the rooms before it having taken as long
 // as they took to answer: one left meanwhile is not joined, and one joined
-// meanwhile asks for what came since it was.
+// meanwhile asks for what came since it was. The rooms that ended while its
+// user was quiet are told to the apps as left first (xmpp_rooms_owed).
 func xmpp_rooms_enter(a *xmpp_account) []*xmpp_joined {
+	xmpp_rooms_owed(a)
 	var pending []*xmpp_joined
 	for _, kept := range xmpp_rooms_kept(a) {
 		j := xmpp_joined_of(a, kept.room)
@@ -1122,13 +1299,15 @@ func xmpp_rooms_return(a *xmpp_account) {
 	xmpp_running.Add(1)
 	go func() {
 		defer xmpp_running.Done()
-		pending := xmpp_rooms_enter(a)
-		if len(pending) > 0 {
-			accounts := make([]*xmpp_account, len(pending))
-			for i := range accounts {
-				accounts[i] = a
+		guard("rooms return", nil, func() {
+			pending := xmpp_rooms_enter(a)
+			if len(pending) > 0 {
+				accounts := make([]*xmpp_account, len(pending))
+				for i := range accounts {
+					accounts[i] = a
+				}
+				go guard("rooms retry", nil, func() { xmpp_rooms_retry(pending, accounts) })
 			}
-			go xmpp_rooms_retry(pending, accounts)
-		}
+		})
 	}()
 }

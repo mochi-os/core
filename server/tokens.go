@@ -131,13 +131,15 @@ func tokens_manager() {
 // (token_idle) - and one without once its token has expired. A sign-in that
 // never expires is kept, and so is every sign-in of a suspended user, as the
 // time suspended does not count toward a refresh token's life
-// (tokens_restart).
+// (tokens_restart), and one whose rest cannot be read now, for a later sweep.
 func tokens_sweep() {
 	refresh := max(signin_refresh_lifetime, int64(xrpc_refresh_lifetime))
 	rows, _ := db_open("db/users.db").rows("select hash, created, refresh from tokens where kind=? and expires>0 and ((refresh!='' and expires<?) or (refresh='' and expires<?)) and user not in (select uid from users where suspended=1)", token_signin, now()-refresh, now())
 	for _, row := range rows {
-		if row_string(row, "refresh") != "" && token_idle(row_string(row, "hash"), row_int(row, "created")) <= refresh {
-			continue
+		if row_string(row, "refresh") != "" {
+			if idle, err := token_idle(row_string(row, "hash"), row_int(row, "created")); err != nil || idle <= refresh {
+				continue
+			}
 		}
 		token_delete(row_string(row, "hash"))
 	}
@@ -146,30 +148,40 @@ func tokens_sweep() {
 // token_idle is how long a sign-in has rested, which its refresh token lasts
 // so long unused: since it was last used (accesses), else since it was made.
 // A suspended user's rest is held as it was at the suspension (tokens_lapsed),
-// kept negated in place of the time last used.
-func token_idle(hash string, created int64) int64 {
-	used := token_used(hash)
+// kept negated in place of the time last used. The error is a read of when
+// it was last used that failed, which tells nothing of its rest: what would
+// end a sign-in for its rest keeps it then.
+func token_idle(hash string, created int64) (int64, error) {
+	row, err := db_open("db/sessions.db").row("select used from accesses where hash=?", hash)
+	if err != nil {
+		return 0, err
+	}
+	used := row_int(row, "used")
 	if used < 0 {
-		return -used
+		return -used, nil
 	}
 	if used == 0 {
 		used = created
 	}
-	return now() - used
+	return now() - used, nil
 }
 
 // tokens_lapsed ends a user's sign-ins whose refresh tokens have rested past
 // their life (token_idle), as the sweep would, as the user is suspended, and
 // holds the rest of each other where it is (token_idle), for the suspension's
 // lifting to go on with (tokens_restart): the time suspended does not count
-// toward it. One held already stays as it is held.
+// toward it. One held already stays as it is held, and one whose rest cannot
+// be read is left as it is, to rest on as one no suspension held does.
 func tokens_lapsed(uid string) {
 	refresh := max(signin_refresh_lifetime, int64(xrpc_refresh_lifetime))
 	rows, _ := db_open("db/users.db").rows("select hash, created from tokens where user=? and kind=? and refresh!=''", uid, token_signin)
 	sessions := db_open("db/sessions.db")
 	for _, row := range rows {
 		hash := row_string(row, "hash")
-		idle := token_idle(hash, row_int(row, "created"))
+		idle, err := token_idle(hash, row_int(row, "created"))
+		if err != nil {
+			continue
+		}
 		if idle > refresh {
 			token_delete(hash)
 			continue

@@ -460,6 +460,15 @@ func (r *xmpp_resource) joined(room jid.JID) bool {
 	return in
 }
 
+// entering reports whether the client has asked to join a room and waits for
+// the room's word on it.
+func (r *xmpp_resource) entering(room jid.JID) bool {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	_, joining := r.joining[room.Bare().String()]
+	return joining
+}
+
 // xmpp_room_codes are the status codes a room's presence carries (XEP-0045):
 // 110 for the occupant it is sent to, 303 for a nick that changes.
 func xmpp_room_codes(s *xmpp_stanza) map[string]bool {
@@ -544,9 +553,12 @@ func xmpp_message_in(a *xmpp_account, s *xmpp_stanza, from jid.JID, to jid.JID, 
 		return
 	}
 	if kind == "groupchat" {
-		// A room's message is for a client in the room; one for a client not
-		// online is dropped (RFC 6121).
-		if r := xmpp_resource_get(a.address.String(), to.Resourcepart()); r != nil && to.Resourcepart() != "" && r.joined(from.Bare()) {
+		// A room's message is for a client in the room, or joining it: a
+		// room sends what it decides on each stanza once it has decided, so
+		// a message it decided after taking the client in can come before
+		// its word on the join, which puts the client in the room. One for
+		// a client not online is dropped (RFC 6121).
+		if r := xmpp_resource_get(a.address.String(), to.Resourcepart()); r != nil && to.Resourcepart() != "" && (r.joined(from.Bare()) || r.entering(from.Bare())) {
 			r.send(s.text(xmpp_ns_client))
 		}
 		return
@@ -885,12 +897,13 @@ func xmpp_inform(a *xmpp_account, events []map[string]any) {
 var xmpp_teller_idle = time.Minute
 
 // xmpp_teller does the work on a user's queue, ending once it has been empty
-// for idle.
+// for idle. Each piece is guarded: one that panics is logged and dropped, and
+// the queue goes on.
 func xmpp_teller(uid string, queue chan xmpp_batch, idle time.Duration) {
 	for {
 		select {
 		case b := <-queue:
-			b.work()
+			guard("XMPP telling", nil, b.work)
 			xmpp_running.Done()
 		case <-time.After(idle):
 			xmpp_queues_lock.Lock()
@@ -1412,46 +1425,66 @@ func xmpp_broadcast(a *xmpp_account, from jid.JID, inner string, kind string) {
 // the presence of its contacts, asked for; that of the account's other
 // clients and Mochi's own; the subscription requests waiting; and the
 // messages kept for it. It is given them off its stream's goroutine, which
-// reads its acknowledgements meanwhile, and no faster than it takes them.
+// reads its acknowledgements meanwhile, and no faster than it takes them;
+// one giving at a time, which a client coming online again meanwhile has go
+// round once more as it ends, while the client is still online, so what was
+// kept meanwhile is given too.
 func xmpp_arrived(a *xmpp_account, r *xmpp_resource) {
+	r.lock.Lock()
+	if r.arriving {
+		r.again = true
+		r.lock.Unlock()
+		return
+	}
+	r.arriving = true
+	r.lock.Unlock()
 	xmpp_running.Add(1)
 	go func() {
 		defer xmpp_running.Done()
-		if !xmpp_probes(a, r) {
-			return
-		}
-		for _, other := range xmpp_resources_of(a.address.String()) {
-			if other == r {
-				continue
+		guard("client arrived", nil, func() {
+			if !xmpp_probes(a, r) {
+				return
 			}
-			other.lock.Lock()
-			available, inner := other.available, other.presence
-			other.lock.Unlock()
-			if available {
-				if !r.room() {
-					return
+			for _, other := range xmpp_resources_of(a.address.String()) {
+				if other == r {
+					continue
 				}
-				r.send(xmpp_make("presence", inner, "from", other.full.String(), "to", r.full.String()).text(xmpp_ns_client))
-			}
-		}
-		if inner, shown := xmpp_mochi_presence(a); shown {
-			r.send(xmpp_make("presence", inner, "from", a.mochi().String(), "to", r.full.String()).text(xmpp_ns_client))
-		}
-		last := int64(0)
-		for {
-			rows, _ := db_user_brief(a.user, "networks").rows("select rowid, address from roster where account=? and pending=1 and rowid>? order by rowid limit ?", a.id, last, xmpp_backlog_maximum)
-			if len(rows) == 0 {
-				break
-			}
-			for _, row := range rows {
-				last = row_int(row, "rowid")
-				if !r.room() {
-					return
+				other.lock.Lock()
+				available, inner := other.available, other.presence
+				other.lock.Unlock()
+				if available {
+					if !r.room() {
+						return
+					}
+					r.send(xmpp_make("presence", inner, "from", other.full.String(), "to", r.full.String()).text(xmpp_ns_client))
 				}
-				r.send(xmpp_make("presence", "", "type", "subscribe", "from", row_string(row, "address"), "to", a.address.String()).text(xmpp_ns_client))
 			}
+			if inner, shown := xmpp_mochi_presence(a); shown {
+				r.send(xmpp_make("presence", inner, "from", a.mochi().String(), "to", r.full.String()).text(xmpp_ns_client))
+			}
+			last := int64(0)
+			for {
+				rows, _ := db_user_brief(a.user, "networks").rows("select rowid, address from roster where account=? and pending=1 and rowid>? order by rowid limit ?", a.id, last, xmpp_backlog_maximum)
+				if len(rows) == 0 {
+					break
+				}
+				for _, row := range rows {
+					last = row_int(row, "rowid")
+					if !r.room() {
+						return
+					}
+					r.send(xmpp_make("presence", "", "type", "subscribe", "from", row_string(row, "address"), "to", a.address.String()).text(xmpp_ns_client))
+				}
+			}
+			xmpp_offline_send(a, r)
+		})
+		r.lock.Lock()
+		again := r.again && r.available && !r.ended
+		r.arriving, r.again = false, false
+		r.lock.Unlock()
+		if again {
+			xmpp_arrived(a, r)
 		}
-		xmpp_offline_send(a, r)
 	}()
 }
 
@@ -1491,6 +1524,7 @@ func xmpp_presence_in(a *xmpp_account, s *xmpp_stanza, from jid.JID, to jid.JID,
 	case "", "unavailable":
 		if to.Resourcepart() != "" {
 			if r := xmpp_resource_get(a.address.String(), to.Resourcepart()); r != nil {
+				xmpp_presence_reaching(r, s, from)
 				r.rooms_heard(s, from)
 				r.send(s.text(xmpp_ns_client))
 			}
@@ -1538,6 +1572,10 @@ func xmpp_presence_in(a *xmpp_account, s *xmpp_stanza, from jid.JID, to jid.JID,
 		}
 	}
 }
+
+// xmpp_presence_reaching runs as presence for one of an account's clients
+// is about to reach it; tests hold one there.
+var xmpp_presence_reaching = func(r *xmpp_resource, s *xmpp_stanza, from jid.JID) {}
 
 // xmpp_probe_answer answers a contact asking for the account's presence:
 // each client's and Mochi's, or unavailable where none is online, or, to
@@ -2233,7 +2271,9 @@ func xmpp_hosted_typing(a *xmpp_account, conversation string, typing bool) error
 			xmpp_markable_lock.Lock()
 			delete(xmpp_pauses, key)
 			xmpp_markable_lock.Unlock()
-			xmpp_hosted_route(a, t, xmpp_make("message", `<paused xmlns="http://jabber.org/protocol/chatstates"/><no-store xmlns="urn:xmpp:hints"/>`, "type", t.kind(), "id", uid()))
+			guard("XMPP typing paused", nil, func() {
+				xmpp_hosted_route(a, t, xmpp_make("message", `<paused xmlns="http://jabber.org/protocol/chatstates"/><no-store xmlns="urn:xmpp:hints"/>`, "type", t.kind(), "id", uid()))
+			})
 		})
 	}
 	xmpp_markable_lock.Unlock()

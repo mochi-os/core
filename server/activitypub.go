@@ -448,12 +448,17 @@ func activitypub_json(c *gin.Context, status int, document any) {
 }
 
 // activitypub_page_url is the person's public profile in the people app, the
-// browser's destination for an actor or a handle.
-func activitypub_page_url(user *User) string {
+// browser's destination for an actor or a handle, where it leads on the
+// domain a request came by (app_link): the people app's own path where no
+// route takes it, the app's address under a route to it, and empty under a
+// route elsewhere, where the browser is given the document rather than sent
+// into another app.
+func activitypub_page_url(user *User, domain string) string {
+	page := "/people"
 	if identity := user.identity(); identity != nil && identity.Fingerprint != "" {
-		return "/people/" + identity.Fingerprint
+		page += "/" + identity.Fingerprint
 	}
-	return "/people"
+	return app_link(user, domain, page)
 }
 
 // === Discovery ===
@@ -681,7 +686,8 @@ func activitypub_nodeinfo_document(c *gin.Context) {
 // === The handle address ===
 
 // activitypub_handle_route answers /@<handle>: a redirect to the actor's id
-// for a server, to the person's public profile for a browser.
+// for a server, to the actor's page for a browser (activitypub_browser_url),
+// or to the id where it has none on the domain.
 func activitypub_handle_route(c *gin.Context) {
 	name := strings.TrimPrefix(c.Request.URL.Path, "/@")
 	if i := strings.IndexByte(name, '/'); i >= 0 {
@@ -704,12 +710,16 @@ func activitypub_handle_route(c *gin.Context) {
 		respond_error(c, http.StatusNotFound, "not_found", "errors.not_found", nil)
 		return
 	}
-	if activitypub_wants(c) {
-		c.Redirect(http.StatusFound, account_url(a.Domain, a.ID))
-		return
+	if !activitypub_wants(c) {
+		_, row := actor_account(a.ID)
+		if page := activitypub_browser_url(user, row, activitypub_host(c)); page != "" {
+			c.Redirect(http.StatusFound, page)
+			return
+		}
 	}
-	_, row := actor_account(a.ID)
-	c.Redirect(http.StatusFound, activitypub_browser_url(user, row))
+	// A server, or a browser with no page to go to on this domain, to the
+	// actor's id, which gives the document.
+	c.Redirect(http.StatusFound, account_url(a.Domain, a.ID))
 }
 
 // An activitypub_feed is an account's posts as an RSS 2.0 document.
@@ -796,15 +806,17 @@ func activitypub_rss(c *gin.Context, handle string) {
 	c.Data(http.StatusOK, "application/rss+xml; charset=utf-8", append([]byte(xml.Header), body...))
 }
 
-// activitypub_browser_url is where a browser is sent for an actor: a group's
-// own page where it names one, else the person's profile.
-func activitypub_browser_url(user *User, row map[string]any) string {
+// activitypub_browser_url is where a browser is sent for an actor on the
+// domain it came by: a group's own page, a person's profile; empty where the
+// group names none or the profile is not on the domain. A group never falls
+// back to the profile of the person who runs it, which would show who is
+// behind a community published under its own name.
+func activitypub_browser_url(user *User, row map[string]any, domain string) string {
 	if account_group(row) {
-		if page, _ := account_data(row)["page"].(string); page != "" {
-			return page
-		}
+		page, _ := account_data(row)["page"].(string)
+		return page
 	}
-	return activitypub_page_url(user)
+	return activitypub_page_url(user, domain)
 }
 
 // === The actor and its collections ===
@@ -866,8 +878,10 @@ func activitypub_actor_route(c *gin.Context) {
 	switch {
 	case tail == "" && method == "GET":
 		if !activitypub_wants(c) {
-			c.Redirect(http.StatusFound, activitypub_browser_url(user, row))
-			return
+			if page := activitypub_browser_url(user, row, activitypub_host(c)); page != "" {
+				c.Redirect(http.StatusFound, page)
+				return
+			}
 		}
 		activitypub_json(c, http.StatusOK, activitypub_actor(user, a, row))
 	case tail == "moderators" && method == "GET":
@@ -940,14 +954,21 @@ func activitypub_create(c *gin.Context, user *User, a *actor, row map[string]any
 
 // activitypub_authorize is the landing of this server's subscribe template:
 // another server sends a Mochi user here with the address of someone to follow,
-// and the feeds app's lookup takes it from there.
+// and the feeds app's lookup takes it from there, where it leads on the
+// domain (app_link); not found where a route there sends feeds' paths
+// elsewhere.
 func activitypub_authorize(c *gin.Context) {
 	uri := strings.TrimSpace(c.Query("uri"))
 	if uri == "" || len(uri) > 2048 {
 		respond_error(c, http.StatusBadRequest, "invalid", "errors.invalid_request", nil)
 		return
 	}
-	c.Redirect(http.StatusFound, "/feeds/find?link="+url.QueryEscape(uri))
+	page := app_link(web_auth(c), activitypub_host(c), "/feeds/find?link="+url.QueryEscape(uri))
+	if page == "" {
+		respond_error(c, http.StatusNotFound, "not_found", "errors.not_found", nil)
+		return
+	}
+	c.Redirect(http.StatusFound, page)
 }
 
 // activitypub_profile asks the app that describes people (the people service's,
@@ -1130,8 +1151,10 @@ func activitypub_announce(actor_id string, object_row map[string]any) map[string
 
 // activitypub_object answers /~<id>/<object>: the object from its app, a
 // boost as its Announce, a tombstone where it was deleted, a redirect to its
-// page for a browser; not found for one the request may not see
-// (activitypub_visible).
+// page for a browser, or to the person's where it names none, and the object
+// where neither is on the domain, or where a group's object names no page of
+// its own (activitypub_browser_url); not found for one the request may not
+// see (activitypub_visible).
 func activitypub_object(c *gin.Context, user *User, a *actor, row map[string]any, id string) {
 	db := db_user(user, "user")
 	defer db.close()
@@ -1165,12 +1188,14 @@ func activitypub_object(c *gin.Context, user *User, a *actor, row map[string]any
 		return
 	}
 	if !activitypub_wants(c) {
-		if page, _ := object["url"].(string); page != "" {
-			c.Redirect(http.StatusFound, page)
-		} else {
-			c.Redirect(http.StatusFound, activitypub_page_url(user))
+		page, _ := object["url"].(string)
+		if page == "" && !account_group(row) {
+			page = activitypub_page_url(user, activitypub_host(c))
 		}
-		return
+		if page != "" {
+			c.Redirect(http.StatusFound, page)
+			return
+		}
 	}
 	object["@context"] = activitypub_context
 	activitypub_json(c, http.StatusOK, object)

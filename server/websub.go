@@ -188,9 +188,10 @@ func websub_declares(user *User, a *App, functions ...string) bool {
 }
 
 // websub_send makes one request on the protocol's behalf, through the host
-// policy, within a time, and answers its status and the start of its body.
-func websub_send(user *User, timeout time.Duration, method string, target string, kind string, body []byte, headers map[string]string) (int, string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+// policy, within a time, in the context given (whose doing the request is),
+// and answers its status and the start of its body.
+func websub_send(base context.Context, user *User, timeout time.Duration, method string, target string, kind string, body []byte, headers map[string]string) (int, string, error) {
+	ctx, cancel := context.WithTimeout(base, timeout)
 	defer cancel()
 	var reader io.Reader
 	if body != nil {
@@ -217,14 +218,31 @@ func websub_send(user *User, timeout time.Duration, method string, target string
 
 // === Subscribing at other hubs ===
 
+// websub_base is where a user's subscriptions have their callbacks: on the
+// domain of the user's first hosted account the server still serves by a row
+// of its own (domain_hosted, server_public_url), which a subscription renewed
+// or ended with no request at hand finds again; with none, on the public URL
+// the owner set; else nowhere. No domain is the server's own, and the user's
+// own shows the hub no other domain the server serves.
+func websub_base(user *User) string {
+	rows, _ := networks_database().rows("select domain from actors where user=? and deleted=0 order by created, id", user.UID)
+	for _, row := range rows {
+		if domain := row_string(row, "domain"); domain_hosted(domain) {
+			return server_public_url(domain)
+		}
+	}
+	return server_public_url("")
+}
+
 // websub_ask asks a subscription's hub to subscribe or to unsubscribe; the
-// hub then checks with the callback, on the public URL the owner set: a
-// subscription is renewed with no request at hand, and no domain is the
-// server's own.
+// hub then checks with the callback, on the user's domain (websub_base).
 func websub_ask(row map[string]any, mode string) error {
 	user := user_by_uid(row_string(row, "user"))
-	base := server_public_url("")
-	if user == nil || base == "" {
+	if user == nil {
+		return fmt.Errorf("no callback")
+	}
+	base := websub_base(user)
+	if base == "" {
 		return fmt.Errorf("no callback")
 	}
 	form := url.Values{}
@@ -235,7 +253,7 @@ func websub_ask(row map[string]any, mode string) error {
 		form.Set("hub.secret", row_string(row, "secret"))
 		form.Set("hub.lease_seconds", strconv.Itoa(websub_lease))
 	}
-	status, answer, err := websub_send(user, websub_timeout, http.MethodPost, row_string(row, "hub"), "application/x-www-form-urlencoded", []byte(form.Encode()), nil)
+	status, answer, err := websub_send(context.Background(), user, websub_timeout, http.MethodPost, row_string(row, "hub"), "application/x-www-form-urlencoded", []byte(form.Encode()), nil)
 	if err != nil {
 		return err
 	}
@@ -488,10 +506,11 @@ func websub_intake(c *gin.Context) {
 		}
 	}
 	c.AbortWithStatus(http.StatusAccepted)
+	address := rate_limit_client_ip(c)
 	websub_pending.Add(1)
 	go func() {
 		defer websub_pending.Done()
-		guard("websub intent", nil, func() { websub_intent(user, mode, topic, callback, secret, lease) })
+		guard("websub intent", nil, func() { websub_intent(user, mode, topic, callback, secret, lease, address) })
 	}()
 }
 
@@ -499,8 +518,11 @@ func websub_intake(c *gin.Context) {
 // asked, by the challenge it must echo, and only then keeps or ends its
 // subscription. A new one is kept only while the topic has room for it
 // (websub_room), which the insert itself asks, so subscriptions checked at
-// once cannot pass the maximum together.
-func websub_intent(user *User, mode string, topic string, callback string, secret string, lease int64) {
+// once cannot pass the maximum together. The callback is the asker's choice,
+// so the check is a stranger's request (network_stranger), charged to the
+// share of the address that asked, never to the budget the server's own
+// requests to its host draw on.
+func websub_intent(user *User, mode string, topic string, callback string, secret string, lease int64, address string) {
 	challenge := random_alphanumeric(32)
 	u, err := url.Parse(callback)
 	if err != nil {
@@ -514,7 +536,7 @@ func websub_intent(user *User, mode string, topic string, callback string, secre
 		query.Set("hub.lease_seconds", strconv.FormatInt(lease, 10))
 	}
 	u.RawQuery = query.Encode()
-	status, answer, err := websub_send(user, websub_timeout, http.MethodGet, u.String(), "", nil, nil)
+	status, answer, err := websub_send(network_stranger(context.Background(), address), user, websub_timeout, http.MethodGet, u.String(), "", nil, nil)
 	if err != nil || status < 200 || status >= 300 || answer != challenge {
 		debug("WebSub subscriber %s did not confirm %s of %s", callback, mode, topic)
 		return
@@ -803,7 +825,7 @@ func websub_deliver(d *websub_dispatch) {
 		mac.Write(body)
 		headers["X-Hub-Signature"] = "sha256=" + hex.EncodeToString(mac.Sum(nil))
 	}
-	status, _, err := websub_send(user, websub_delivery_timeout, http.MethodPost, d.callback, row_string(edition, "type"), body, headers)
+	status, _, err := websub_send(context.Background(), user, websub_delivery_timeout, http.MethodPost, d.callback, row_string(edition, "type"), body, headers)
 	var limited *RateLimitError
 	var refusal *host_refusal
 	switch {
@@ -920,8 +942,9 @@ func websub_calling(t *sl.Thread) (*User, *App) {
 // call the app's websub/notify function with the source; answers whether the
 // subscription is asked for or held. A source already subscribed to the same
 // topic at the same hub stays as it is; one that moves to another lets the
-// old subscription go. False where the owner has set no public URL for the
-// hub to reach, or a hub refused the same subscription within the day
+// old subscription go. The hub reaches the callback on the domain of the
+// user's hosted account, else on the public URL the owner set. False where
+// there is neither, or a hub refused the same subscription within the day
 func api_websub_subscribe(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var source, topic, hub string
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "source", &source, "topic", &topic, "hub", &hub); err != nil {
@@ -937,7 +960,7 @@ func api_websub_subscribe(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 	if source == "" || !websub_web(topic) || !websub_web(hub) {
 		return sl_error(fn, "invalid source, topic or hub")
 	}
-	if !networks_development || server_public_url("") == "" {
+	if !networks_development || websub_base(user) == "" {
 		return sl.False, nil
 	}
 	db := networks_database()
@@ -1015,11 +1038,12 @@ func api_websub_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 
 // mochi.websub.hub(topic, key) -> string: Name a web feed the app serves as a
 // topic this server's hub publishes, under a key of the app's own, and answer
-// the hub's address for the feed to name, on the public URL the owner set,
-// else on the topic's own domain; "" while the development switch is off. The
-// topic must be an address on a domain this server serves. The hub asks the
-// app's websub/topic function whether the topic is still published before it
-// takes a subscription, and its websub/content function for the document
+// the hub's address for the feed to name, on the topic's own domain, or on
+// the public URL the owner set where it names that domain; "" while the
+// development switch is off. The topic must be an address on a domain this
+// server serves, or on the host of the public URL the owner set. The hub asks
+// the app's websub/topic function whether the topic is still published before
+// it takes a subscription, and its websub/content function for the document
 func api_websub_hub(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var topic, key string
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "topic", &topic, "key", &key); err != nil {
@@ -1040,7 +1064,7 @@ func api_websub_hub(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 	}
 	u, _ := url.Parse(topic)
 	host := strings.ToLower(u.Hostname())
-	if !domain_served(host) {
+	if host == "" || (!domain_served(host) && server_public_setting(host) == "") {
 		return sl_error(fn, "the topic is not on this server")
 	}
 	base := server_public_url(host)

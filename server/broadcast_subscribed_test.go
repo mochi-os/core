@@ -35,25 +35,24 @@ func TestSubscribedGateRefusesNonSubscriber(t *testing.T) {
 	}
 }
 
-// TestSubscribedGateFailsOpenWhenUnrecorded — what makes this deployable
-// without a flag day. On an upgraded server every existing stream starts with
-// no records, and refusing them would wedge every subscriber at once.
-func TestSubscribedGateFailsOpenWhenUnrecorded(t *testing.T) {
+// TestSubscribedGateRefusesAnUnmarkedStream is #66: a stream with no marker
+// row admitted anyone who named its key, so a private entity's id was enough to
+// replay a stream that had only ever been sent to an empty list. Every stream
+// this host has sent is marked (broadcast_log_append, system_upgrade_6), so one
+// without a marker admits no one.
+func TestSubscribedGateRefusesAnUnmarkedStream(t *testing.T) {
 	db := setup_subscribed_test(t)
 
-	// No table at all yet: the very first upgraded server.
-	if !broadcast_subscribed_allowed(db, "k1", "peerA", "anyone") {
-		t.Error("refused a request before the table existed")
-	}
-
-	// Table exists and another stream is recorded, but this one is not.
 	broadcast_subscribed_record(db, "other", "peerA", []string{"member1"}, 1)
-	if !broadcast_subscribed_allowed(db, "k1", "peerA", "anyone") {
-		t.Error("refused a request for a stream with no records of its own")
+	if broadcast_subscribed_allowed(db, "k1", "peerA", "anyone") {
+		t.Error("THE POINT: a stream with no marker admitted a stranger")
 	}
-	// The recorded stream is still gated.
+	// The marked stream admits its subscriber and no one else.
+	if !broadcast_subscribed_allowed(db, "other", "peerA", "member1") {
+		t.Error("a recorded subscriber of a marked stream was refused")
+	}
 	if broadcast_subscribed_allowed(db, "other", "peerA", "anyone") {
-		t.Error("a recorded stream failed open")
+		t.Error("a marked stream admitted a stranger")
 	}
 }
 
@@ -138,17 +137,22 @@ func TestSubscribedRecordRefreshes(t *testing.T) {
 	}
 }
 
-// TestSubscribedRecordIgnoresEmpty — an empty list must not create the table
-// and then leave a stream gated with nobody in it, which would refuse every
-// legitimate subscriber.
-func TestSubscribedRecordIgnoresEmpty(t *testing.T) {
+// TestSubscribedEmptySendMarksTheStream is #66: a send to an empty list, as
+// every app makes before its entity has a subscriber, logs the event and marks
+// the stream, so a joiner recorded since is admitted and a stranger is not.
+func TestSubscribedEmptySendMarksTheStream(t *testing.T) {
 	db := setup_subscribed_test(t)
 
-	broadcast_subscribed_record(db, "k1", "peerA", []string{}, 1)
-	broadcast_subscribed_record(db, "k1", "peerA", nil, 1)
+	// As deliver does: the log append, then the record of an empty list.
+	sequence := broadcast_append(t, db, "k1", "peerA", "event/a", []byte(`{}`))
+	broadcast_subscribed_record(db, "k1", "peerA", nil, sequence)
+	broadcast_subscribed_add(db, "k1", "peerA", "joiner")
 
-	if !broadcast_subscribed_allowed(db, "k1", "peerA", "anyone") {
-		t.Error("an empty subscriber list gated the stream against everyone")
+	if !broadcast_subscribed_allowed(db, "k1", "peerA", "joiner") {
+		t.Error("THE POINT: a joiner of a stream sent only to an empty list was refused: the send left no marker")
+	}
+	if broadcast_subscribed_allowed(db, "k1", "peerA", "anyone") {
+		t.Error("a stream sent only to an empty list admitted a stranger")
 	}
 }
 
@@ -318,25 +322,20 @@ func TestSubscribedAddRecordsWithoutSending(t *testing.T) {
 	}
 }
 
-// TestSubscribedAddDoesNotGateAnUnsentStream - recording one joiner must not
-// gate a stream that has never sent; only a send writes the marker.
-func TestSubscribedAddDoesNotGateAnUnsentStream(t *testing.T) {
+// TestSubscribedAddAdmitsFromTheFirstSend - recording a joiner does not mark a
+// stream that has never sent, which has nothing to replay; the first send
+// does, with the joiner already inside it.
+func TestSubscribedAddAdmitsFromTheFirstSend(t *testing.T) {
 	db := setup_subscribed_test(t)
 
 	broadcast_subscribed_add(db, "chat1", "peerA", "joiner")
-
-	if !broadcast_subscribed_allowed(db, "chat1", "peerA", "joiner") {
-		t.Error("the added member was refused")
-	}
-	if !broadcast_subscribed_allowed(db, "chat1", "peerA", "longstanding-member") {
-		t.Error("adding one member locked out everyone the stream has never sent to")
+	if broadcast_subscribed_allowed(db, "chat1", "peerA", "longstanding-member") {
+		t.Error("a stream that has never sent admitted a stranger")
 	}
 
-	// The first send marks the stream, and only then does the gate bite - with
-	// the previously-added joiner already inside it.
 	broadcast_subscribed_record(db, "chat1", "peerA", []string{"existing"}, 1)
 	if !broadcast_subscribed_allowed(db, "chat1", "peerA", "joiner") {
-		t.Error("the joiner recorded before the first send lost access at the send")
+		t.Error("the joiner recorded before the first send was refused after it")
 	}
 	if broadcast_subscribed_allowed(db, "chat1", "peerA", "longstanding-member") {
 		t.Error("the stream did not gate after its first send")

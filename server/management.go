@@ -109,6 +109,11 @@ type xmpp_resource struct {
 	expiry     *time.Timer
 	inactive   bool
 	held       []xmpp_held
+	// arriving records that what a client coming online should know is being
+	// given it (xmpp_arrived), and again that it came online once more
+	// meanwhile, so the giving goes round once more rather than beside it.
+	arriving bool
+	again    bool
 }
 
 // An xmpp_queued is text waiting for a client: a stanza, which stream
@@ -191,14 +196,23 @@ func xmpp_password_ended(password string) {
 // has gone out before it is told gone.
 func xmpp_quiet(uid string) {
 	for _, r := range xmpp_resources_user(uid) {
-		r.taking.Lock()
-		r.lock.Lock()
-		r.withheld = r.withheld || r.available
-		r.keep()
-		r.lock.Unlock()
-		r.unavailable("")
-		r.taking.Unlock()
+		r.took(func() {
+			r.lock.Lock()
+			r.withheld = r.withheld || r.available
+			r.keep()
+			r.lock.Unlock()
+			r.unavailable("")
+		})
 	}
+}
+
+// took runs f under the resource's hold, released however f ends: a panic
+// in what it routes, as a failed database's must() raises, leaves the client
+// able to send.
+func (r *xmpp_resource) took(f func()) {
+	r.taking.Lock()
+	defer r.taking.Unlock()
+	f()
 }
 
 // keep holds where the client is - the rooms it is in or asks to join, and
@@ -270,8 +284,10 @@ func (r *xmpp_resource) unkeep(to jid.JID) {
 // took it from (keep): putting it back (rejoin) would make the room anew, or
 // pull the client into one someone made at the address since. It runs as the
 // room ends (destroy), before a quiet lifted meanwhile can take what is kept
-// (xmpp_reappear). An address is the same in any case (xmpp_folded).
-func xmpp_unkept(room string) {
+// (xmpp_reappear). An address is the same in any case (xmpp_folded). It
+// answers the accounts whose clients were kept in the room, which were of it
+// (conference_end).
+func xmpp_unkept(room string) []string {
 	folded := xmpp_folded(room)
 	xmpp_resources_lock.Lock()
 	var bound []*xmpp_resource
@@ -281,12 +297,14 @@ func xmpp_unkept(room string) {
 		}
 	}
 	xmpp_resources_lock.Unlock()
+	var accounts []string
 	for _, r := range bound {
 		r.lock.Lock()
 		if r.kept != nil {
 			for kept := range r.kept.rooms {
 				if xmpp_folded(kept) == folded {
 					delete(r.kept.rooms, kept)
+					accounts = append(accounts, xmpp_folded(r.address.String()))
 				}
 			}
 			for address := range r.kept.directed {
@@ -297,6 +315,7 @@ func xmpp_unkept(room string) {
 		}
 		r.lock.Unlock()
 	}
+	return accounts
 }
 
 // xmpp_directed_drop forgets an address a client sent presence of its own,
@@ -325,8 +344,10 @@ func xmpp_directed_drop(directed map[string]bool, to jid.JID) {
 // withheld.
 func xmpp_reappear(uid string) {
 	for _, r := range xmpp_resources_user(uid) {
-		r.taking.Lock()
-		if !user_quiet_now(uid) {
+		r.took(func() {
+			if user_quiet_now(uid) {
+				return
+			}
 			r.lock.Lock()
 			withheld, inner, kept := r.withheld, r.presence, r.kept
 			r.withheld, r.kept = false, nil
@@ -338,8 +359,7 @@ func xmpp_reappear(uid string) {
 			if kept != nil {
 				r.rejoin(a, kept, inner)
 			}
-		}
-		r.taking.Unlock()
+		})
 	}
 }
 
@@ -758,8 +778,10 @@ func (r *xmpp_resource) end(condition string) {
 		r.unacked, r.queue, r.held, r.size = nil, nil, nil, 0
 		r.lock.Unlock()
 		close(r.done)
-		// Forgotten before its stream is closed, which may wait on the client.
-		xmpp_resource_end(r, pending)
+		// Forgotten before its stream is closed, which may wait on the client;
+		// guarded, as it runs on goroutines and timers of its own, and a
+		// panic forgetting it still closes the stream.
+		guard("XMPP client end", nil, func() { xmpp_resource_end(r, pending) })
 		if stream != nil {
 			if condition != "" {
 				stream.fail(condition)

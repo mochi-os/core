@@ -22,6 +22,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -376,6 +377,33 @@ func TestXMPPSessionEndsWhileServed(t *testing.T) {
 	})
 }
 
+// TestXMPPSessionPanicCloses: a linked session whose run panics, as a failed
+// database's must() raises telling the apps it began, closes its stream: it
+// is not left connected, its stanzas handled and what they bring dropped,
+// beside the session run again in its place.
+func TestXMPPSessionPanicCloses(t *testing.T) {
+	alice := create_linked_test_env(t)
+	fake := create_xmpp_fake(t, "secret")
+	var panicked atomic.Bool
+	linked_test_set(t, &linked_inbound, func(user *User, account string, network string, events []map[string]any) bool {
+		for _, e := range events {
+			if e["kind"] == "session" && !panicked.Swap(true) {
+				panic("told")
+			}
+		}
+		return true
+	})
+	db_user(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('x1', 'xmpp', 'alice', 'alice@example.org', ?, 1, 1)", json_encode(map[string]any{"id": "xmpp:alice@example.org", "address": "alice@example.org", "server": "example.org", "password": "secret"}))
+	linked_start(linked_get(alice, "x1"))
+	wait(t, "CONTROL: the session's run panicked", panicked.Load)
+	wait(t, "THE POINT: the stream of the session that panicked closed", func() bool {
+		fake.lock.Lock()
+		defer fake.lock.Unlock()
+		return len(fake.ended) == 1 && fake.ended[0]
+	})
+	linked_halted(t, alice.UID, "x1")
+}
+
 // TestXMPPRetractionFallback: a withdrawal carries the text a client that
 // cannot apply it shows, marked as that (XEP-0424), from a linked account as
 // from a hosted one or a relay; and Mochi reading one applies it rather than
@@ -504,7 +532,7 @@ func TestXMPPInvitationNamingGivesUp(t *testing.T) {
 // TestXMPPEmitEnded: a session that has ended takes no more events, rather
 // than holding whatever hands them on for ever.
 func TestXMPPEmitEnded(t *testing.T) {
-	c := &xmpp_client{queue: make(chan []map[string]any, 1), done: make(chan struct{})}
+	c := &xmpp_client{queue: make(chan xmpp_delivery, 1), done: make(chan struct{})}
 	c.emit([]map[string]any{{"kind": "typing"}})
 	close(c.done)
 	returned := make(chan struct{})
@@ -516,6 +544,49 @@ func TestXMPPEmitEnded(t *testing.T) {
 	case <-returned:
 	case <-time.After(2 * time.Second):
 		t.Fatal("THE POINT: an event for a session that ended held its sender")
+	}
+}
+
+// TestXMPPLeftRoomSetAside: what a room the session left or gave up joining
+// says after - the answer to a join that timed out, its word on the leave -
+// is set aside rather than taken for a contact's presence, for a while; a
+// contact's presence is told as ever, and so is the room's once that while
+// has passed.
+func TestXMPPLeftRoomSetAside(t *testing.T) {
+	c := &xmpp_client{address: jid.MustParse("alice@example.org"), rooms: map[string]string{}, joins: map[string]*xmpp_attempt{}, queue: make(chan xmpp_delivery, 8), done: make(chan struct{})}
+	told := func() int {
+		n := 0
+		for {
+			select {
+			case <-c.queue:
+				n++
+			default:
+				return n
+			}
+		}
+	}
+	// A join given up for want of an answer.
+	j := &xmpp_attempt{nick: "alice", done: make(chan struct{})}
+	c.joins["late@rooms.example.org"], c.rooms["late@rooms.example.org"] = j, "alice"
+	c.unjoin("late@rooms.example.org", j, errors.New("the room did not answer"))
+	c.presence(&xmpp_presence{From: "late@rooms.example.org/alice"})
+	// A room left.
+	c.rooms["club@rooms.example.org"] = "alice"
+	c.forget("club@rooms.example.org")
+	c.presence(&xmpp_presence{From: "club@rooms.example.org/alice", Type: "unavailable"})
+	if n := told(); n != 0 {
+		t.Errorf("THE POINT: what rooms left or given up said after was told as %d presences", n)
+	}
+	c.presence(&xmpp_presence{From: "bob@example.org/phone"})
+	if n := told(); n != 1 {
+		t.Errorf("CONTROL: a contact's presence was told %d times", n)
+	}
+	c.lock.Lock()
+	c.left["club@rooms.example.org"] = xmpp_departure{at: now() - xmpp_left_seconds}
+	c.lock.Unlock()
+	c.presence(&xmpp_presence{From: "club@rooms.example.org/alice"})
+	if n := told(); n != 1 {
+		t.Errorf("THE POINT: a room left longer ago than the while was told %d times", n)
 	}
 }
 
@@ -637,7 +708,16 @@ func TestXMPPRoomSeen(t *testing.T) {
 		t.Fatal(err)
 	}
 	room := "club@rooms.example.org"
-	c.keep(room, "alice", "Club")
+	// The room joined, and kept as a join keeps it, with order held.
+	c.lock.Lock()
+	c.rooms[room] = "alice"
+	c.lock.Unlock()
+	c.order.Lock()
+	kept := c.keep(room, "alice", "Club")
+	c.order.Unlock()
+	if !kept {
+		t.Fatal("CONTROL: the room joined was not kept")
+	}
 	c.seen(room, now()+86400*365*70)
 	if seen := as_int64(xmpp_rooms(c.l)[room]["seen"]); seen > now() {
 		t.Errorf("THE POINT: a room's latest message kept as come from the future: %d", seen)
@@ -649,7 +729,7 @@ func TestXMPPRoomSeen(t *testing.T) {
 	if seen := as_int64(xmpp_rooms(c.l)[room]["seen"]); seen > now() {
 		t.Errorf("THE POINT: a time kept from the future gives way: %d", seen)
 	}
-	c.join(context.Background(), room, "alice", now()+86400*365*70)
+	c.join(context.Background(), room, "alice", now()+86400*365*70, false)
 	joins := fake.heard(`to="club@rooms.example.org/alice"`, "<history ")
 	if len(joins) == 0 || strings.Contains(joins[0], "2096") || strings.Contains(joins[0], "2095") || !strings.Contains(joins[0], time.Now().UTC().Format("2006-01-02")) {
 		t.Errorf("THE POINT: the room's history asked for since no later than now: %v", joins)

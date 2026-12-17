@@ -72,18 +72,40 @@ func networks_enabled() []string {
 }
 
 // server_public_url is the address people and other servers reach this server
-// at, for a link made on a domain: the public URL the owner set, else https on
-// the domain, else empty where neither is known. No domain is the server's
-// own, so a caller passes the one at hand - the host a request came by, an
-// account's - or none.
+// at, for a link made on a domain: the public URL the owner set where it
+// names that domain (server_public_setting), else https on the domain; with
+// no domain at hand the public URL the owner set, else empty. No domain is the
+// server's own, so a caller passes the one at hand - the host a request came
+// by, an account's - or none.
 func server_public_url(domain string) string {
-	if base := strings.TrimRight(setting_effective("oauth_public_url"), "/"); base != "" {
+	if base := server_public_setting(domain); base != "" {
 		return base
 	}
 	if domain = strings.ToLower(strings.TrimSpace(domain)); domain != "" {
 		return "https://" + domain
 	}
 	return ""
+}
+
+// server_public_setting is the public URL the owner set (oauth_public_url),
+// without a trailing slash, for a domain it names as its host, or for none
+// where no domain is at hand; empty for any other domain. The URL is the one
+// host's own address - its scheme, a port or a path a proxy gives it - and
+// answering it for every domain linked each of them to that host, which shows
+// which domains share a server.
+func server_public_setting(domain string) string {
+	base := strings.TrimRight(setting_effective("oauth_public_url"), "/")
+	if base == "" {
+		return ""
+	}
+	if domain = strings.TrimSpace(domain); domain == "" {
+		return base
+	}
+	address, err := url.Parse(base)
+	if err != nil || address.Hostname() == "" || domain_normalise(address.Hostname()) != domain_normalise(domain) {
+		return ""
+	}
+	return base
 }
 
 // domain_addresses are the addresses other servers reach a domain at, from
@@ -130,7 +152,7 @@ var domain_interfaces = func() []string {
 	return out
 }
 
-// mochi.server.url() -> string: The server's public address, what a link back to a page here is built from: the public URL the owner set, else https on the domain the calling request came by where the server serves it, or in a function core calls for an account, a topic or a page on a domain it serves, on that domain, else empty
+// mochi.server.url() -> string: The server's public address, what a link back to a page here is built from: https on the domain the calling request came by where the server serves it, or in a function core calls for an account, a topic or a page on a domain it serves, on that domain, the public URL the owner set standing for the one domain it names; with no domain, the public URL the owner set, else empty
 func api_server_url(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	return sl.String(server_public_url(thread_served_host(t))), nil
 }
@@ -194,20 +216,32 @@ func network_address(network string, name string, domain string) string {
 // data and the identifier column, and either may name another's address.
 // Empty for a row on no handle its user holds.
 func hosted_address(user *User, row map[string]any) string {
+	address, _ := hosted_address_read(user, row)
+	return address
+}
+
+// hosted_address_read is hosted_address answering a failed read of the
+// registry as its error, for a caller that must not take the read for a
+// handle gone: an ending that would otherwise end less than it was asked to.
+func hosted_address_read(user *User, row map[string]any) (string, error) {
 	if user == nil {
-		return ""
+		return "", nil
 	}
 	data := account_data(row)
 	name, _ := data["handle"].(string)
 	domain, _ := data["domain"].(string)
 	if name == "" || domain == "" {
-		return ""
+		return "", nil
 	}
-	h := handle_lookup(domain, name)
-	if h == nil || h.User != user.UID || h.Kind != "handle" {
-		return ""
+	h, err := db_open("db/users.db").row("select user, kind, name, domain from handles where domain=? and name=?", strings.ToLower(domain), handle_normalise(name))
+	if err != nil {
+		warn("Handle %q on %q not read: %v", name, domain, err)
+		return "", err
 	}
-	return network_address(row_string(row, "type"), h.Name, h.Domain)
+	if h == nil || row_string(h, "user") != user.UID || row_string(h, "kind") != "handle" {
+		return "", nil
+	}
+	return network_address(row_string(row, "type"), row_string(h, "name"), row_string(h, "domain")), nil
 }
 
 // hosted_identifier is the address a user's account is shown and known by:
@@ -455,28 +489,100 @@ func account_network_get(user *User, id string) map[string]any {
 }
 
 // accounts_hosted_remove deletes a user's hosted accounts on a handle, on
-// every network: the handle is being released or freed. The error is an
-// account whose network could not be told it is gone (account_hosted_gone),
-// which stays, with those after it.
+// every network: the handle is being released or freed. Each is removed as
+// account_hosted_end removes it, once whatever else removes it meanwhile,
+// and only while it is still on the handle. The error is an account whose
+// network could not be told it is gone (account_hosted_gone), or that another
+// removal is removing now (errors.account_removing), which stays, with those
+// after it.
 func accounts_hosted_remove(user *User, domain string, name string) error {
-	db := db_user(user, "user")
-	defer db.close()
+	on := func(row map[string]any) bool {
+		data := account_data(row)
+		return data["domain"] == domain && data["handle"] == name
+	}
 	for _, row := range accounts_hosted(user, "") {
-		data, _ := row["data"].(map[string]any)
-		if data["domain"] == domain && data["handle"] == name {
-			id, _ := row["id"].(string)
-			if err := account_hosted_gone(user, row); err != nil {
-				return err
-			}
-			if ptype := row_string(row, "type"); ptype == "matrix" || ptype == "xmpp" {
-				encryption_forget(user, row)
-			}
-			keypairs_delete(db, id)
-			db.row_remove(reg_accounts, map[string]any{"id": id})
-			account_removed(user, id)
+		if !on(row) {
+			continue
+		}
+		if _, err := account_hosted_end(user, row_string(row, "id"), on); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// account_removals are the hosted accounts being removed now, each by user
+// and account (account_hosted_claim), under account_removals_lock.
+var (
+	account_removals      = map[string]bool{}
+	account_removals_lock sync.Mutex
+)
+
+// account_hosted_claim claims a hosted account's removal for the caller,
+// answering the claim's release, or false where another removal holds it
+// now. The caller never waits for another's claim: removing an account may
+// call an app that removes accounts in turn, on the same goroutine
+// (account_removed).
+func account_hosted_claim(user *User, id string) (func(), bool) {
+	key := user.UID + "/" + id
+	account_removals_lock.Lock()
+	defer account_removals_lock.Unlock()
+	if account_removals[key] {
+		return nil, false
+	}
+	account_removals[key] = true
+	return func() {
+		account_removals_lock.Lock()
+		delete(account_removals, key)
+		account_removals_lock.Unlock()
+	}, true
+}
+
+// account_hosted_claiming runs between a removal's listing of a hosted account
+// and its claim (account_hosted_end, user_account_gone); tests end or move
+// the account there.
+var account_hosted_claiming = func(user *User, id string) {}
+
+// account_hosted_end removes a user's hosted account by its id: its network
+// is told it is gone (account_hosted_gone), its encryption device, keys and
+// row go, and the notifications app is told (account_removed). It is
+// removed once, whatever else removes it meanwhile - a release of its name,
+// another beside it, a purge, mochi.account.remove: the removal claims it
+// (account_hosted_claim) and reads it again under the claim, and one that
+// finds it claimed leaves it to the removal under way, refused as being
+// removed (errors.account_removing), and one that finds it gone, or no longer
+// as on says it must be, leaves it alone. Answers whether it removed the
+// account; the error is one whose network could not be told, or that could
+// not be read, which is left as it was. The claim goes as the removal ends,
+// whatever ends it, before the notifications app is told.
+func account_hosted_end(user *User, id string, on func(map[string]any) bool) (bool, error) {
+	account_hosted_claiming(user, id)
+	removed, err := func() (bool, error) {
+		release, claimed := account_hosted_claim(user, id)
+		if !claimed {
+			return false, refuse(http.StatusConflict, "errors.account_removing", nil)
+		}
+		defer release()
+		row, err := account_hosted_read(user, id)
+		if err != nil || row == nil || (on != nil && !on(row)) {
+			return false, err
+		}
+		if err := account_hosted_gone(user, row); err != nil {
+			return false, err
+		}
+		if ptype := row_string(row, "type"); ptype == "matrix" || ptype == "xmpp" {
+			encryption_forget(user, row)
+		}
+		db := db_user(user, "user")
+		defer db.close()
+		keypairs_delete(db, id)
+		db.row_remove(reg_accounts, map[string]any{"id": id})
+		return true, nil
+	}()
+	if removed {
+		account_removed(user, id)
+	}
+	return removed, err
 }
 
 // account_unremoved is why a hosted account could not be removed, as its user
@@ -492,6 +598,10 @@ func account_unremoved(user *User, id string, err error) error {
 	return refuse(http.StatusInternalServerError, "errors.account_unreadable", nil)
 }
 
+// account_hosted_going runs as a hosted account's network is about to be told
+// it is gone (account_hosted_gone); tests count and hold the tellings there.
+var account_hosted_going = func(user *User, id string) {}
+
 // account_hosted_gone tells a hosted account's network it is gone, which
 // cannot be taken back: the fediverse by a Delete of the actor to its
 // followers' servers, Bluesky by tombstoning its identity, Matrix by its
@@ -504,6 +614,7 @@ func account_unremoved(user *User, id string, err error) error {
 // releasing its handle and deleting its user each come here.
 func account_hosted_gone(user *User, row map[string]any) error {
 	id := row_string(row, "id")
+	account_hosted_going(user, id)
 	// What can fail goes first, so a failure leaves the account whole. Only a
 	// fediverse account is an actor of the fediverse's to end.
 	if row_string(row, "type") == "fediverse" {
@@ -545,9 +656,10 @@ func account_hosted_gone(user *User, row map[string]any) error {
 // sessions leave the rooms they are in; each room on another server it is
 // known to be in is asked to drop its affiliation, and it is no longer of
 // any room here (conferences_gone); the files its clients uploaded go; its
-// rows in the user's networks.db go; its actor is marked gone; and last,
-// what was kept of its presence goes (xmpp_presence_forget), even for an
-// account on no handle its user holds.
+// rows in the user's networks.db go, and the ends of rooms it is owed
+// (xmpp_room_owe); its actor is marked gone; and last, what was kept of its
+// presence goes (xmpp_presence_forget), even for an account on no handle its
+// user holds.
 func xmpp_account_gone(user *User, row map[string]any) {
 	defer xmpp_presence_forget(row_string(row, "id"))
 	a := xmpp_hosted_of(user, row)
@@ -582,6 +694,10 @@ func xmpp_account_gone(user *User, row map[string]any) {
 	db.exec("delete from pushes where account=?", a.id)
 	db.exec("delete from nodes where account=?", a.id)
 	db.exec("delete from items where account=?", a.id)
+	owed := db_user(user, "user")
+	defer owed.close()
+	prefix := xmpp_owed_prefix(a)
+	owed.exec("delete from settings where substr(key, 1, length(?))=?", prefix, prefix)
 	// An XMPP account has no key for its tombstone to keep.
 	actor_tombstone(user, a.id, "")
 }
@@ -607,6 +723,13 @@ func account_hosted_read(user *User, id string) (map[string]any, error) {
 	}
 	row, err := db.row("select id, type, label, identifier, data, created, verified, enabled from accounts where id=?", id)
 	if err != nil {
+		// An accounts table missing or short of a column, as a restored
+		// bundle may bring, holds no account, as accounts_network_read
+		// reads it: a caller asked to come back would come back forever.
+		if lacking, problem := db.lacks("accounts", "id", "type", "label", "identifier", "data", "created", "verified", "enabled"); problem == nil && lacking {
+			info("User %s: accounts table not usable, read as holding none: %v", user.UID, err)
+			return nil, nil
+		}
 		return nil, err
 	}
 	if row == nil || !provider_network(row_string(row, "type")) || !account_hosted_flag(row) {
@@ -1214,7 +1337,9 @@ func networks_create(db *DB) {
 	db.exec("create index if not exists deliveries_host on deliveries(host)")
 	db.exec("create table if not exists hosts (host text not null primary key, failures integer not null default 0, success integer not null default 0, failure integer not null default 0, next integer not null default 0, error text not null default '')")
 	db.exec("create table if not exists blocks (domain text not null primary key, created integer not null)")
-	db.exec("create table if not exists clients (host text not null, network text not null, id text not null, secret text not null, redirect text not null default '', created integer not null, primary key (host, network))")
+	// One registration a redirect: each domain the server serves has its own
+	// on a server (mastodon_client).
+	db.exec("create table if not exists clients (host text not null, network text not null, id text not null, secret text not null, redirect text not null default '', created integer not null, primary key (host, network, redirect))")
 	db.exec("create table if not exists keys (name text not null primary key, algorithm text not null, public text not null, private text not null, created integer not null)")
 	// The clients registered to sign users in, and the tokens of their own
 	// (signin.go).

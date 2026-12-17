@@ -1190,7 +1190,15 @@ func federation_worker_start(destination string) {
 		}
 		return
 	}
-	go federation_worker(destination, wake)
+	// A worker that panics, as a failed database's must() raises, is let go
+	// of, so the next event queued for the destination starts another.
+	go guard("Matrix federation", func() {
+		federation_workers_lock.Lock()
+		if federation_workers[destination] == wake {
+			delete(federation_workers, destination)
+		}
+		federation_workers_lock.Unlock()
+	}, func() { federation_worker(destination, wake) })
 }
 
 // federation_worker_done ends a destination's worker where nothing was
@@ -1331,15 +1339,17 @@ func federation_manager() {
 	for _, row := range rows {
 		federation_worker_start(row_string(row, "destination"))
 	}
+	// Each pass is guarded: one that panics is logged, and the next runs as
+	// ever.
 	go func() {
 		for range time.Tick(24 * time.Hour) {
-			keyring_prune()
-			client_sweep()
+			guard("key store prune", nil, keyring_prune)
+			guard("sign-in sweep", nil, client_sweep)
 		}
 	}()
 	go func() {
 		for range time.Tick(time.Minute) {
-			clients_presence_lapse()
+			guard("Matrix presence lapse", nil, clients_presence_lapse)
 		}
 	}()
 }

@@ -10,6 +10,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -38,6 +40,7 @@ type Session struct {
 	Accessed int
 	Address  string
 	Agent    string
+	Host     string
 }
 
 type User struct {
@@ -97,11 +100,14 @@ func user_quiet_status(uid string) bool {
 // closing cancelled, a suspension ended - unless something else still does
 // (user_quiet): other networks are told their presence, and their XMPP
 // clients still connected, which a suspension leaves none of (user_suspend),
-// are shown again and put back in the rooms they were in (xmpp_reappear). It
-// is called with the user's closure held (closure_holding).
+// are shown again and put back in the rooms they were in (xmpp_reappear),
+// and the encrypted events the apps were not handed meanwhile are read again
+// (encryption_unquiet). It is called with the user's closure held
+// (closure_holding).
 func user_unquiet(uid string) {
 	presence_notify(uid)
 	xmpp_reappear(uid)
+	encryption_unquiet(uid)
 }
 
 // user_quiet_statuses are the statuses user_quiet answers true for, for a
@@ -320,8 +326,10 @@ func api_user_code_verify(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 		return sl_error(fn, "%v", err)
 	}
 	// A factor the user or the operator has turned off proves nothing for a
-	// step-up either, and is refused before the code is spent.
-	if !user_method_allowed(user, "email") {
+	// step-up either, and is refused before the code is spent: but for the
+	// opener of a tripped account, which completes nothing itself
+	// (auth_tripped_opener).
+	if !user_method_allowed(user, "email") && !auth_tripped_opener(user) {
 		return sl.None, nil
 	}
 
@@ -341,8 +349,9 @@ func api_user_code_verify(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 }
 
 // api_user_session_reauthenticate is mochi.user.session.reauthenticate(token):
-// spend a step-up proof, returning True if valid (and consuming it). The proof
-// is earned through mochi.user.code.verify / totp.verify / passkey.verify.
+// spend a step-up proof, returning True if valid (and consuming it), and mark
+// the request as having passed one (reauthentication_mark). The proof is
+// earned through mochi.user.code.verify / totp.verify / passkey.verify.
 func api_user_session_reauthenticate(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "user/sessions/write"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -355,7 +364,11 @@ func api_user_session_reauthenticate(t *sl.Thread, fn *sl.Builtin, args sl.Tuple
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "token", &token); err != nil {
 		return sl_error(fn, "%v", err)
 	}
-	return sl.Bool(reauthentication_consume(user, reauthentication_session(t), token)), nil
+	if !reauthentication_consume(user, reauthentication_session(t), token) {
+		return sl.False, nil
+	}
+	reauthentication_mark(t)
+	return sl.True, nil
 }
 
 // session_hash is the form a session's cookie is stored and named in past the
@@ -371,17 +384,60 @@ func session_hash(cookie string) string {
 }
 
 // login_create starts a session and returns its cookie, which only its hash
-// is kept of.
-func login_create(user string, address string, agent string) string {
+// is kept of. host is the host it is issued on (login_host), whose cookie it
+// is; "" for none.
+func login_create(user string, address string, agent string, host string) string {
 	code := random_alphanumeric(20)
 	// Create a per-login secret for signing JWTs for this login/device
 	secret := random_alphanumeric(32)
 	expires := now() + 365*86400
 	created := now()
 	db := db_open("db/sessions.db")
-	db.exec("replace into sessions (user, code, secret, expires, created, accessed, address, agent) values (?, ?, ?, ?, ?, ?, ?, ?)", user, session_hash(code), secret, expires, created, created, address, agent)
+	db.exec("replace into sessions (user, code, secret, expires, created, accessed, address, agent, host) values (?, ?, ?, ?, ?, ?, ?, ?, ?)", user, session_hash(code), secret, expires, created, created, address, agent, host)
+	// A host people sign in on counts from now (site_signin).
+	site_sessions_forget()
 
 	return code
+}
+
+// login_issue starts a session for the user a request signs in, kept with
+// the address, the browser and the host the request came by, and sets its
+// cookie.
+func login_issue(c *gin.Context, user string) string {
+	session := login_create(user, c.ClientIP(), c.Request.UserAgent(), login_host(c))
+	web_cookie_set(c, "session", session)
+	return session
+}
+
+// login_host is the host a request came by, without its port and as
+// domain_normalise writes it: the host a session issued for the request is
+// a cookie of, which site_signed weighs. A plain request's is its Host
+// header: plain HTTP is served only with TLS off, behind a proxy that ends
+// TLS and decides which hosts reach the server. Over TLS it is the name the
+// connection was opened for, not the Host header, which nothing binds to the
+// connection, kept only where a domain of the server's or a certificate from
+// domains.conf covers it: a resumed connection's name passed no certificate
+// policy and may be any, an engine's name under a domain (rooms.<domain>, a
+// handle's host) is no one's sign-in host, and any other name the server
+// holds a certificate for shares no registrable domain with a domain of its
+// own. A session recorded on such a name would sandbox another's whole site.
+// "" where none is kept, or for a name longer than any host's.
+func login_host(c *gin.Context) string {
+	host := c.Request.Host
+	if c.Request.TLS != nil {
+		host = c.Request.TLS.ServerName
+	}
+	if name, _, err := net.SplitHostPort(host); err == nil {
+		host = name
+	}
+	host = domain_normalise(host)
+	if len(host) > 253 {
+		return ""
+	}
+	if c.Request.TLS != nil && host != "" && domain_lookup(host) == nil && domains_manual_cert(host) == nil {
+		return ""
+	}
+	return host
 }
 
 // login_delete ends the session a cookie names.
@@ -1505,7 +1561,7 @@ func api_user_delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 
 	target, err := user_delete(id)
 	if err != nil {
-		return sl_error(fn, err.Error())
+		return sl_error(fn, "%v", err)
 	}
 
 	audit_user_deleted(user.Username, target)
@@ -1517,7 +1573,8 @@ func api_user_delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 var purge_remove = os.RemoveAll
 
 // user_accounts_gone forgets a user's linked accounts and ends their hosted
-// ones (account_hosted_gone) as their deletion begins. The accounts, and every
+// ones (account_hosted_gone, user_account_gone), each once, as their deletion
+// begins. The accounts, and every
 // hosted account's keys, are read before any account is ended, so a list or a
 // key that cannot be read refuses the deletion before any network is told,
 // rather than leaving accounts never ended to go with the user's database;
@@ -1550,18 +1607,39 @@ func user_accounts_gone(user *User) error {
 		if !account_hosted_flag(row) {
 			continue
 		}
-		if err := account_hosted_gone(user, row); err != nil {
-			return err
-		}
-		id := row_string(row, "id")
-		if err := db.exec_e("delete from keys where account=?", id); err != nil && !keypairs_unusable(db, user, err) {
-			return err
-		}
-		if err := db.exec_e("delete from accounts where id=?", id); err != nil {
+		if err := user_account_gone(user, db, row); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// user_account_gone ends one of a deleted user's hosted accounts and removes
+// its keys and row, once, though a release of its name removes it meanwhile:
+// the account is claimed (account_hosted_claim) and read again under the
+// claim, one gone by then is left alone, and one another removal holds is
+// refused as being removed (errors.account_removing), which refuses the
+// deletion, to be tried again once that removal has ended. The claim goes as
+// this ends, whatever ends it.
+func user_account_gone(user *User, db *DB, row map[string]any) error {
+	id := row_string(row, "id")
+	account_hosted_claiming(user, id)
+	release, claimed := account_hosted_claim(user, id)
+	if !claimed {
+		return refuse(http.StatusConflict, "errors.account_removing", nil)
+	}
+	defer release()
+	current, err := account_hosted_read(user, id)
+	if err != nil || current == nil {
+		return err
+	}
+	if err := account_hosted_gone(user, current); err != nil {
+		return err
+	}
+	if err := db.exec_e("delete from keys where account=?", id); err != nil && !keypairs_unusable(db, user, err) {
+		return err
+	}
+	return db.exec_e("delete from accounts where id=?", id)
 }
 
 // user_delete removes a user: entities, each tombstoned network-wide,
@@ -1660,8 +1738,11 @@ func user_delete(id string) (string, error) {
 	}
 
 	// Handles live in the shared registry and are freed for anyone to reserve
-	// again; the hosted accounts on them went with the user's own database.
-	handles_purge(id)
+	// again; the hosted accounts on them went with the user's own database,
+	// and those others hold on names under them go with the names.
+	if err := handles_purge(id); err != nil {
+		return "", err
+	}
 
 	// Routes and delegations live in the shared domains database for the same
 	// reason. A route left here keeps its hostname pointed at this server with
@@ -2039,8 +2120,10 @@ func api_user_activate(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 // refresh tokens their other networks' clients kept through the suspension
 // have their rest go on from where it held it before it is lifted
 // (tokens_restart), and the devices they signed out of meanwhile lose their
-// keys (clients_departed). An account whose purge has come, or that the purge
-// has claimed (closure_claim), is being deleted, as a cancel finds it
+// keys before it too, while no sign-in can name one (clients_departed); a
+// restoring user's, whose files are being replaced, wait for the next
+// activation. An account whose purge has come, or that the purge has
+// claimed (closure_claim), is being deleted, as a cancel finds it
 // (closure_cancel): its suspension is lifted, its tokens' rest going on, and
 // nothing of it shown or resumed. All of it but the restore's settling is done
 // with the user's closure held, so the purge cannot claim the account between
@@ -2053,6 +2136,9 @@ func user_activate(id string) {
 		tokens_restart(id)
 		db.exec("update users set suspended=0 where uid=?", id)
 		return
+	}
+	if held := user_held(id); held != nil && !user_pending(held) {
+		clients_departed(held)
 	}
 	if suspended, _ := db.exists("select 1 from users where uid=? and suspended=1", id); suspended {
 		tokens_restart(id)
@@ -2067,7 +2153,6 @@ func user_activate(id string) {
 	if user == nil || user_pending(user) {
 		return
 	}
-	clients_departed(user)
 	if !file_exists(restore_mark(id)) {
 		user_resume(user)
 		return

@@ -32,7 +32,7 @@ func create_linked_test_env(t *testing.T) *User {
 	t.Helper()
 	alice := create_delivery_test_env(t)
 	sessions := db_open("db/sessions.db")
-	sessions.exec("create table if not exists sessions (user text not null, code text not null primary key, secret text not null, expires integer not null, created integer not null, accessed integer not null, address text not null default '', agent text not null default '')")
+	sessions.exec("create table if not exists sessions (user text not null, code text not null primary key, secret text not null, expires integer not null, created integer not null, accessed integer not null, address text not null default '', agent text not null default '', host text not null default '')")
 	sessions.exec("create table if not exists ceremonies (id text primary key, type text not null, user text not null default '', challenge blob not null, data text not null default '', expires integer not null)")
 	// A Mastodon or Bluesky account the user has signed in with is a way to
 	// sign in (linked_signin), kept where every server keeps its sign-ins.
@@ -51,6 +51,9 @@ func create_linked_test_env(t *testing.T) *User {
 		// devices' work, which reads the sessions and hands the apps what it
 		// heard, before what they read is put back.
 		linked_test_end()
+		// A presence telling still going (presence_tell) hands the app what
+		// the rooms heard through linked_inbound, which is put back below.
+		presence_pending.Wait()
 		encryption_reset()
 		linked_lock.Lock()
 		linked_sessions = saved_sessions
@@ -193,7 +196,7 @@ type inbound_log struct {
 
 func (log *inbound_log) install(t *testing.T) {
 	t.Helper()
-	linked_inbound = func(user *User, account string, network string, events []map[string]any) {
+	linked_inbound = func(user *User, account string, network string, events []map[string]any) bool {
 		log.lock.Lock()
 		for _, event := range events {
 			event["account"] = account
@@ -201,6 +204,7 @@ func (log *inbound_log) install(t *testing.T) {
 			log.events = append(log.events, event)
 		}
 		log.lock.Unlock()
+		return true
 	}
 }
 

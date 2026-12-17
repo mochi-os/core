@@ -21,6 +21,7 @@ import (
 	"html"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -80,7 +81,8 @@ func mastodon_text(text string) string {
 
 // mastodon_content is an item's text as HTML, with the mentions and
 // hashtags it names: what another server sent as it was sent, made safe;
-// markdown as the fediverse shows it; plain text as paragraphs.
+// markdown as the fediverse shows it, a hashtag as plain text, since feeds
+// has no page for one; plain text as paragraphs.
 func mastodon_content(s *mastodon_session, body string, format string, sent string) (string, []any, []any) {
 	mentions, tags := []any{}, []any{}
 	if sent != "" {
@@ -89,7 +91,7 @@ func mastodon_content(s *mastodon_session, body string, format string, sent stri
 	if format != "markdown" {
 		return mastodon_text(body), mentions, tags
 	}
-	rendered, found, hashtags := fediverse_render(body, "https://"+s.domain+"/feeds/search?q=%23")
+	rendered, found, hashtags := fediverse_render(body, "")
 	for _, m := range found {
 		handle, _ := m["handle"].(string)
 		address, _ := m["url"].(string)
@@ -97,9 +99,24 @@ func mastodon_content(s *mastodon_session, body string, format string, sent stri
 		mentions = append(mentions, map[string]any{"id": mastodon_number(s.user, "account", address, 0), "username": username, "acct": username + "@" + host, "url": address})
 	}
 	for _, tag := range hashtags {
-		tags = append(tags, map[string]any{"name": strings.ToLower(tag), "url": "https://" + s.domain + "/feeds/search?q=%23" + tag})
+		tags = append(tags, mastodon_tag(tag))
 	}
 	return rendered, mentions, tags
+}
+
+// mastodon_tag is a hashtag as Mastodon's Tag gives it: its name in lower
+// case, and its url, which Mastodon's Tag always carries, empty, since feeds
+// has no page for a hashtag.
+func mastodon_tag(name string) map[string]any {
+	return map[string]any{"name": strings.ToLower(name), "url": ""}
+}
+
+// mastodon_feed_address is where the feeds service's app, whose posts
+// mastodon_call gives the account's apps, answers on the account's domain
+// (service_address), which a feed's page is built on; empty where it does
+// not, as a route sends its paths elsewhere.
+func mastodon_feed_address(s *mastodon_session) string {
+	return service_address(s.user, "feeds", s.domain)
 }
 
 // mastodon_media_type is a file's kind as Mastodon names it.
@@ -235,7 +252,8 @@ func mastodon_emojis(data map[string]any) []any {
 
 // mastodon_person_of is who wrote an item: someone elsewhere, as the item
 // carries them; the account itself for the user's own; else the feed or the
-// source the item came from.
+// source the item came from, a feed with its page where feeds answers on the
+// account's domain (mastodon_feed_address).
 func mastodon_person_of(s *mastodon_session, item map[string]any) mastodon_figure {
 	data, _ := item["data"].(map[string]any)
 	if person, ok := data["person"].(map[string]any); ok {
@@ -265,7 +283,11 @@ func mastodon_person_of(s *mastodon_session, item map[string]any) mastodon_figur
 		return mastodon_figure{key: "source:" + mastodon_string(source, "url"), username: mastodon_slug(name), host: identifier_host(mastodon_string(source, "url")), name: name, url: mastodon_string(source, "url"), bot: true}
 	}
 	fingerprint := mastodon_string(item, "fingerprint")
-	return mastodon_figure{key: "feed:" + mastodon_string(item, "feed"), username: fingerprint, host: s.domain, name: mastodon_string(item, "feed_name"), url: "https://" + s.domain + "/feeds/" + fingerprint, group: true}
+	page := ""
+	if base := mastodon_feed_address(s); base != "" {
+		page = base + "/" + fingerprint
+	}
+	return mastodon_figure{key: "feed:" + mastodon_string(item, "feed"), username: fingerprint, host: s.domain, name: mastodon_string(item, "feed_name"), url: page, group: true}
 }
 
 var mastodon_slug_re = regexp.MustCompile(`[^a-z0-9_]+`)
@@ -280,8 +302,10 @@ func mastodon_slug(name string) string {
 }
 
 // mastodon_uri is an item's permanent id: its id elsewhere where it came
-// from there, else its copy on the account's network, else its page.
-func mastodon_uri(s *mastodon_session, item map[string]any) string {
+// from there, else its copy on the account's network, else its page, else,
+// for one with no page on the account's domain, the id mastodon_permanent
+// gives it as kind.
+func mastodon_uri(s *mastodon_session, kind string, item map[string]any) string {
 	if remote := mastodon_string(item, "remote"); strings.HasPrefix(remote, "https://") {
 		return remote
 	}
@@ -290,7 +314,42 @@ func mastodon_uri(s *mastodon_session, item map[string]any) string {
 			return mastodon_string(copy, "remote")
 		}
 	}
-	return mastodon_string(item, "link")
+	if link := mastodon_string(item, "link"); link != "" {
+		return link
+	}
+	return mastodon_permanent(s.domain, kind, mastodon_string(item, "id"))
+}
+
+// mastodon_permanent is the permanent id of an item of a kind with no
+// address of its own - a post of another feed, whose app links no page for it
+// on the account's domain where a route gives the domain to the account's
+// home feed alone - as a tag URI (RFC 4151) minted on the account's domain
+// for the item's own key: the same each time the item is shown, and naming no
+// page that is not there.
+func mastodon_permanent(domain string, kind string, key string) string {
+	return "tag:" + url_host(domain) + ",2026:" + kind + ":" + url.PathEscape(key)
+}
+
+// mastodon_comment_uri is the permanent id of a comment with none elsewhere:
+// its place on its post's page, or, for a post with no page on the account's
+// domain, the id mastodon_permanent gives it.
+func mastodon_comment_uri(domain string, comment map[string]any, post map[string]any) string {
+	if link := mastodon_string(post, "link"); link != "" {
+		return link + "#" + mastodon_string(comment, "id")
+	}
+	return mastodon_permanent(domain, "comment", mastodon_string(comment, "id"))
+}
+
+// mastodon_message_uri is the permanent id of a direct message with none
+// elsewhere, one for each message: its place in its conversation where the
+// chat service's app answers on the account's domain, as a comment's is
+// in its post's page (mastodon_comment_uri), else the id mastodon_permanent
+// gives it.
+func mastodon_message_uri(user *User, domain string, message map[string]any) string {
+	if base := service_address(user, "chat", domain); base != "" {
+		return base + "/" + mastodon_string(message, "chat") + "#" + mastodon_string(message, "id")
+	}
+	return mastodon_permanent(domain, "message", mastodon_string(message, "id"))
 }
 
 // mastodon_post is a post of the feeds app's as a status.
@@ -313,7 +372,7 @@ func mastodon_post(s *mastodon_session, post map[string]any) map[string]any {
 		"spoiler_text":           warning,
 		"visibility":             mastodon_visibility(mastodon_string(post, "visibility")),
 		"language":               nil,
-		"uri":                    mastodon_uri(s, post),
+		"uri":                    mastodon_uri(s, "post", post),
 		"url":                    mastodon_string(post, "link"),
 		"replies_count":          mastodon_integer(post, "comments"),
 		"reblogs_count":          mastodon_integer(post, "boosts"),
@@ -347,9 +406,8 @@ func mastodon_post(s *mastodon_session, post map[string]any) map[string]any {
 		status["poll"] = mastodon_poll(s, key, poll, created)
 	}
 	for _, label := range mastodon_list(post["tags"]) {
-		name := strings.ToLower(strings.TrimPrefix(mastodon_string(label, "label"), "#"))
-		if name != "" {
-			tags = append(tags, map[string]any{"name": name, "url": "https://" + s.domain + "/feeds/search?q=%23" + name})
+		if name := strings.TrimPrefix(mastodon_string(label, "label"), "#"); name != "" {
+			tags = append(tags, mastodon_tag(name))
 		}
 	}
 	status["tags"] = tags
@@ -421,7 +479,7 @@ func mastodon_comment(s *mastodon_session, comment map[string]any, post map[stri
 		"poll":                   nil,
 	}
 	if status["uri"] == "" {
-		status["uri"] = mastodon_string(post, "link") + "#" + mastodon_string(comment, "id")
+		status["uri"] = mastodon_comment_uri(s.domain, comment, post)
 	}
 	if edited := mastodon_integer(comment, "edited"); edited > 0 {
 		status["edited_at"] = mastodon_time(edited)
@@ -1409,8 +1467,11 @@ func mastodon_direct_status(c *gin.Context, s *mastodon_session, message map[str
 		"card":                   nil,
 		"poll":                   nil,
 	}
+	// A message with no copy elsewhere names its conversation where the chat
+	// service's app answers on the account's domain, and where it does not,
+	// the id mastodon_permanent gives it.
 	if status["uri"] == "" {
-		status["uri"] = "https://" + s.domain + "/chat/" + mastodon_string(message, "chat")
+		status["uri"] = mastodon_message_uri(s.user, s.domain, message)
 	}
 	if edited := mastodon_integer(message, "edited"); edited > 0 {
 		status["edited_at"] = mastodon_time(edited)
@@ -1774,7 +1835,10 @@ func mastodon_search(c *gin.Context, s *mastodon_session) {
 	}
 	if kind == "" || kind == "hashtags" {
 		if tag := strings.ToLower(strings.TrimPrefix(query, "#")); tag != "" && !strings.ContainsAny(tag, " /@:") {
-			hashtags = append(hashtags, map[string]any{"name": tag, "url": "https://" + s.domain + "/feeds/search?q=%23" + tag, "history": []any{}, "following": false})
+			hashtag := mastodon_tag(tag)
+			hashtag["history"] = []any{}
+			hashtag["following"] = false
+			hashtags = append(hashtags, hashtag)
 		}
 	}
 	c.JSON(http.StatusOK, map[string]any{"accounts": accounts, "statuses": statuses, "hashtags": hashtags})

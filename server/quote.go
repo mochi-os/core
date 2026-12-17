@@ -218,12 +218,18 @@ func quote_bluesky(ctx context.Context, user *User, identifier string, rkey stri
 	return quote, nil
 }
 
+// quote_deadline bounds the reading of one quote, every request it makes
+// together: a quote is a card beside a message, and a host slow to answer
+// holds whatever asked for it no longer than this.
+var quote_deadline = 10 * time.Second
+
 // mochi.url.quote(url) -> dict | None: The post at a link on another network,
 // for quoting: network, url, id, text, html, image, created and the author
 // {id, name, address, avatar, url}, read from the network itself - a fediverse
 // object from the server that holds it, a Bluesky post from the account's data
 // server - so the author comes with the text. None where the link is not a
-// post Mochi can read, the network is off or the host is blocked
+// post Mochi can read, the network is off, the host is blocked or the post
+// and its author are not read within quote_deadline.
 func api_url_quote(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var link string
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "url", &link); err != nil {
@@ -233,7 +239,9 @@ func api_url_quote(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tupl
 	if user == nil {
 		return sl_error(fn, "no user")
 	}
-	quote, err := quote_fetch(thread_context(t), user, strings.TrimSpace(link))
+	ctx, cancel := context.WithTimeout(thread_context(t), quote_deadline)
+	defer cancel()
+	quote, err := quote_fetch(ctx, user, strings.TrimSpace(link))
 	if err != nil {
 		return sl.None, nil
 	}

@@ -230,6 +230,35 @@ func TestPasskeyCeremoniesRunOnlyOnServedHosts(t *testing.T) {
 	}
 }
 
+// TestPasskeyBeginChargesTheSignInLimit: a begin's success stores a ceremony
+// for anyone who asks, so the sign-in limit kept no count of them once it gave
+// back every success.
+func TestPasskeyBeginChargesTheSignInLimit(t *testing.T) {
+	load_core_labels()
+	passkey_test_thread(t)
+	gin.SetMode(gin.TestMode)
+	saved := rate_limit_login
+	rate_limit_login = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 3, window: 300}
+	t.Cleanup(func() { rate_limit_login = saved })
+	router := gin.New()
+	web_system_routes(router)
+	begin := func() int {
+		request := httptest.NewRequest("POST", passkey_test_site+"/_/auth/passkey/begin", nil)
+		request.RemoteAddr = passkey_host_remote
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, request)
+		return w.Code
+	}
+	for i := 0; i < 3; i++ {
+		if code := begin(); code != http.StatusOK {
+			t.Fatalf("CONTROL: begin %d within the limit: %d", i, code)
+		}
+	}
+	if code := begin(); code != http.StatusTooManyRequests {
+		t.Errorf("THE POINT: begins past the sign-in limit were not refused: %d", code)
+	}
+}
+
 // The relying party a ceremony runs for is the site the check judged: the
 // host without its port, in lower case. A host the check would have to
 // rewrite first (space around it, a trailing dot) names the site a second
@@ -399,7 +428,7 @@ func TestPasskeyActionTakesLoopbackFromTheClient(t *testing.T) {
 	app := &App{id: "settings", latest: version, versions: map[string]*AppVersion{"1.0": version}}
 	version.app = app
 	resolution_invalidate()
-	session := login_create(user.UID, "127.0.0.1", "test")
+	session := login_create(user.UID, "127.0.0.1", "test", "")
 	token := auth_create_app_token(user.UID, session_hash(session), app.id)
 	if token == "" {
 		t.Fatal("could not mint the app token")

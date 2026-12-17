@@ -216,8 +216,11 @@ func TestActivityPubDiscovery(t *testing.T) {
 
 // TestActivityPubActor: the actor document carries the id, the handle, the
 // key, the collections and the shared inbox; a Service when automated; the
-// profile the people app gives; a browser is sent to the person's page, as
-// from the handle address; a server asking for the handle is sent to the id.
+// profile the people app gives; a browser is sent to the person's page where
+// the people app answers on the domain, as from the handle address, and
+// given the document where it does not; a server asking for the handle is
+// sent to the id; the subscribe landing goes to the feeds lookup where feeds
+// answers on the domain, and is not found where it does not.
 func TestActivityPubActor(t *testing.T) {
 	alice, _ := create_activitypub_test_env(t)
 	w, document := activitypub_get(t, "/~f1")
@@ -249,13 +252,17 @@ func TestActivityPubActor(t *testing.T) {
 	t.Cleanup(func() { activitypub_call = saved })
 	apps_lock.Lock()
 	saved_apps := apps
-	apps = map[string]*App{"people": {id: "people", internal: &AppVersion{Services: []string{"people"}, Functions: map[string]AppFunction{"activitypub/profile": {Function: "function_activitypub_profile"}}}}}
+	apps = map[string]*App{
+		"people": {id: "people", internal: &AppVersion{Paths: []string{"people"}, Services: []string{"people"}, Functions: map[string]AppFunction{"activitypub/profile": {Function: "function_activitypub_profile"}}}},
+		"feeds":  {id: "feeds", internal: &AppVersion{Paths: []string{"feeds"}, Services: []string{"feeds"}}},
+	}
 	apps_lock.Unlock()
 	resolution_invalidate()
 	t.Cleanup(func() {
 		apps_lock.Lock()
 		apps = saved_apps
 		apps_lock.Unlock()
+		resolution_invalidate()
 	})
 	db := db_user(alice, "user")
 	db.exec("update accounts set label='Alice in Wonderland', data='{\"hosted\":true,\"handle\":\"alice\",\"domain\":\"example.com\",\"automated\":true}' where id='f1'")
@@ -283,11 +290,14 @@ func TestActivityPubActor(t *testing.T) {
 
 	// A browser lands on the person's page from both addresses; a server
 	// asking for the handle is sent to the id.
-	for _, path := range []string{"/~f1", "/@alice", "/@Alice"} {
+	browser := func(path string) *httptest.ResponseRecorder {
+		t.Helper()
 		r := httptest.NewRequest("GET", "https://example.com"+path, nil)
 		r.Header.Set("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
-		w := activitypub_request(t, r)
-		if w.Code != http.StatusFound || w.Header().Get("Location") != "/people/fp-alice1" {
+		return activitypub_request(t, r)
+	}
+	for _, path := range []string{"/~f1", "/@alice", "/@Alice"} {
+		if w := browser(path); w.Code != http.StatusFound || w.Header().Get("Location") != "/people/fp-alice1" {
 			t.Errorf("%s for a browser: %d %s", path, w.Code, w.Header().Get("Location"))
 		}
 	}
@@ -303,9 +313,119 @@ func TestActivityPubActor(t *testing.T) {
 	}
 
 	// The subscribe landing hands the address to the feeds lookup.
-	w = activitypub_request(t, httptest.NewRequest("GET", "https://example.com/~/authorize?uri=acct%3Abob%40remote.example", nil))
-	if w.Code != http.StatusFound || w.Header().Get("Location") != "/feeds/find?link=acct%3Abob%40remote.example" {
+	authorize := func() *httptest.ResponseRecorder {
+		t.Helper()
+		return activitypub_request(t, httptest.NewRequest("GET", "https://example.com/~/authorize?uri=acct%3Abob%40remote.example", nil))
+	}
+	if w := authorize(); w.Code != http.StatusFound || w.Header().Get("Location") != "/feeds/find?link=acct%3Abob%40remote.example" {
 		t.Errorf("authorize: %d %s", w.Code, w.Header().Get("Location"))
+	}
+
+	// Under a route over the whole domain to the people app, its page is at
+	// the domain's root and the feeds lookup is nowhere on the domain.
+	if _, err := route_create("example.com", "/", "app", "people", "", alice.UID, 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/~f1", "/@alice"} {
+		if w := browser(path); w.Code != http.StatusFound || w.Header().Get("Location") != "https://example.com/fp-alice1" {
+			t.Errorf("THE POINT: %s for a browser under a route to people: %d %s, want the person's page at the domain's root", path, w.Code, w.Header().Get("Location"))
+		}
+	}
+	if w := authorize(); w.Code != http.StatusNotFound {
+		t.Errorf("THE POINT: authorize under a route to people: %d %s, want not found rather than a lookup the route hands people", w.Code, w.Header().Get("Location"))
+	}
+
+	// Under one to feeds, the lookup is at the domain's root, and a browser
+	// has no person's page there to go to: the actor is answered with its
+	// document, and the handle sends it to the actor.
+	if err := route_update("example.com", "/", map[string]any{"target": "feeds"}); err != nil {
+		t.Fatal(err)
+	}
+	if w := authorize(); w.Code != http.StatusFound || w.Header().Get("Location") != "https://example.com/find?link=acct%3Abob%40remote.example" {
+		t.Errorf("THE POINT: authorize under a route to feeds: %d %s, want the lookup at the domain's root", w.Code, w.Header().Get("Location"))
+	}
+	w = browser("/~f1")
+	document = map[string]any{}
+	json.Unmarshal(w.Body.Bytes(), &document)
+	if w.Code != http.StatusOK || w.Header().Get("Location") != "" || document["id"] != "https://example.com/~f1" {
+		t.Errorf("THE POINT: /~f1 for a browser under a route to feeds: %d %s %s, want the actor's document, not a page the route hands feeds", w.Code, w.Header().Get("Location"), w.Body.String())
+	}
+	if w := browser("/@alice"); w.Code != http.StatusFound || w.Header().Get("Location") != "https://example.com/~f1" {
+		t.Errorf("THE POINT: /@alice for a browser under a route to feeds: %d %s, want the actor's id", w.Code, w.Header().Get("Location"))
+	}
+}
+
+// TestActivityPubGroupSendsNoBrowserToItsOwner: a browser following a
+// community's address, or the address of a post of one that names no page,
+// is never sent to the profile of the person who runs it, which would show
+// who is behind a community published under its own name: it is given the
+// document, as for a person whose profile is not on the domain. A community
+// naming a page of its own sends it there.
+func TestActivityPubGroupSendsNoBrowserToItsOwner(t *testing.T) {
+	alice, _ := create_activitypub_test_env(t)
+	saved := activitypub_call
+	activitypub_call = func(user *User, a *App, function string, args Map) (any, error) {
+		if function == "activitypub/object" {
+			return map[string]any{"type": "Note", "content": "<p>No page</p>"}, nil
+		}
+		return nil, nil
+	}
+	t.Cleanup(func() { activitypub_call = saved })
+	apps_lock.Lock()
+	saved_apps := apps
+	apps = map[string]*App{
+		"people": {id: "people", internal: &AppVersion{Paths: []string{"people"}, Services: []string{"people"}}},
+		"feeds":  {id: "feeds", internal: &AppVersion{Paths: []string{"feeds"}, Services: []string{"feeds"}}},
+		"forums": {id: "forums", internal: &AppVersion{Paths: []string{"forums"}, Services: []string{"forums"}}},
+	}
+	apps_lock.Unlock()
+	resolution_invalidate()
+	t.Cleanup(func() {
+		apps_lock.Lock()
+		apps = saved_apps
+		apps_lock.Unlock()
+		resolution_invalidate()
+	})
+	if _, err := handle_reserve(alice, "example.com", "alice_books", "handle"); err != nil {
+		t.Fatal(err)
+	}
+	if err := actor_register(alice, "g1", "fediverse", "example.com", "alice_books"); err != nil {
+		t.Fatal(err)
+	}
+	db := db_user(alice, "user")
+	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('g1', 'fediverse', 'Books', '!alice_books@example.com', '{\"hosted\":true,\"handle\":\"alice_books\",\"domain\":\"example.com\",\"kind\":\"group\"}', 1, 1)")
+	public := json_encode(map[string]any{"to": []string{activitystreams_public}, "cc": []string{}})
+	db.exec("insert into objects (id, account, app, type, addressing, created) values ('o1', 'f1', 'feeds', 'Note', ?, 900)", public)
+	db.exec("insert into objects (id, account, app, type, addressing, created) values ('p1', 'g1', 'forums', 'Note', ?, 900)", public)
+	browser := func(path string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest("GET", "https://example.com"+path, nil)
+		r.Header.Set("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+		return activitypub_request(t, r)
+	}
+
+	for _, path := range []string{"/~f1", "/@alice", "/~f1/o1"} {
+		if w := browser(path); w.Code != http.StatusFound || w.Header().Get("Location") != "/people/fp-alice1" {
+			t.Fatalf("CONTROL: %s for a browser: %d %s, want the person's profile, which the people app answers on the domain", path, w.Code, w.Header().Get("Location"))
+		}
+	}
+	for _, c := range []struct{ path, id string }{{"/~g1", "https://example.com/~g1"}, {"/~g1/p1", "https://example.com/~g1/p1"}} {
+		w := browser(c.path)
+		document := map[string]any{}
+		json.Unmarshal(w.Body.Bytes(), &document)
+		if w.Code != http.StatusOK || w.Header().Get("Location") != "" || document["id"] != c.id {
+			t.Errorf("THE POINT: %s for a browser: %d %s %.200s, want the document, never the profile of the person who runs the community", c.path, w.Code, w.Header().Get("Location"), w.Body.String())
+		}
+	}
+	if w := browser("/@alice_books"); w.Code != http.StatusFound || w.Header().Get("Location") != "https://example.com/~g1" {
+		t.Errorf("THE POINT: /@alice_books for a browser: %d %s, want the community's id", w.Code, w.Header().Get("Location"))
+	}
+
+	db.exec("update accounts set data='{\"hosted\":true,\"handle\":\"alice_books\",\"domain\":\"example.com\",\"kind\":\"group\",\"page\":\"https://example.com/forums/books\"}' where id='g1'")
+	for _, path := range []string{"/~g1", "/@alice_books"} {
+		if w := browser(path); w.Code != http.StatusFound || w.Header().Get("Location") != "https://example.com/forums/books" {
+			t.Errorf("%s for a browser with the community's page set: %d %s, want its page", path, w.Code, w.Header().Get("Location"))
+		}
 	}
 }
 
@@ -2106,6 +2226,37 @@ func TestActivityPubObjects(t *testing.T) {
 	}
 	if create, _ := items[0].(map[string]any); create["type"] != "Create" || create["actor"] != "https://example.com/~f1" || create["object"].(map[string]any)["id"] != "https://example.com/~f1/o1" {
 		t.Errorf("outbox item = %v", items[0])
+	}
+
+	// An object naming no page sends a browser to the person's page where the
+	// people app answers on the domain, and gives it the object where it
+	// does not.
+	db.exec("insert into objects (id, account, app, type, addressing, created) values ('o5', 'f1', 'feeds', 'Note', ?, 900)", json_encode(map[string]any{"to": []string{activitystreams_public}, "cc": []string{}}))
+	activitypub_call = func(user *User, a *App, function string, args Map) (any, error) {
+		return map[string]any{"type": "Note", "content": "<p>No page</p>"}, nil
+	}
+	apps_lock.Lock()
+	apps["people"] = &App{id: "people", internal: &AppVersion{Paths: []string{"people"}, Services: []string{"people"}}}
+	apps_lock.Unlock()
+	resolution_invalidate()
+	t.Cleanup(resolution_invalidate)
+	browser := func() *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest("GET", "https://example.com/~f1/o5", nil)
+		r.Header.Set("Accept", "text/html")
+		return activitypub_request(t, r)
+	}
+	if w := browser(); w.Code != http.StatusFound || w.Header().Get("Location") != "/people/fp-alice1" {
+		t.Errorf("an object with no page for a browser: %d %s", w.Code, w.Header().Get("Location"))
+	}
+	if _, err := route_create("example.com", "/", "app", "feeds", "", alice.UID, 0); err != nil {
+		t.Fatal(err)
+	}
+	w = browser()
+	object = map[string]any{}
+	json.Unmarshal(w.Body.Bytes(), &object)
+	if w.Code != http.StatusOK || w.Header().Get("Location") != "" || object["id"] != "https://example.com/~f1/o5" {
+		t.Errorf("THE POINT: an object with no page for a browser under a route to feeds: %d %s %s, want the object, not a person's page the route hands feeds", w.Code, w.Header().Get("Location"), w.Body.String())
 	}
 }
 

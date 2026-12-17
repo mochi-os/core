@@ -684,6 +684,109 @@ func TestRestoreUnzipBoundsItsEntries(t *testing.T) {
 	}
 }
 
+// TestRestoreBoundsItsMetadataFiles. A bundle's metadata files are read whole,
+// and restore_unzip bounded only the bundle's total, so one manifest.json of
+// the 10 GiB a bundle may unpack to was read into memory before the
+// passphrase was tried.
+func TestRestoreBoundsItsMetadataFiles(t *testing.T) {
+	// restore_unzip: a metadata file at the root is refused past its own
+	// maximum; the same bytes deeper are a user's file.
+	unzip := func(name string, size int64) error {
+		path := filepath.Join(t.TempDir(), "bundle.zip")
+		file, err := os.Create(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writer := zip.NewWriter(file)
+		if _, err := writer.Create("top/"); err != nil {
+			t.Fatal(err)
+		}
+		entry, err := writer.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.CopyN(entry, restore_spaces{}, size); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		file.Close()
+		_, err = restore_unzip(path, t.TempDir(), file_maximum_storage)
+		return err
+	}
+	for _, c := range []struct {
+		name    string
+		size    int64
+		refused bool
+	}{
+		{"top/manifest.json", restore_manifest_maximum + 1, true},
+		{"top/manifest.json", restore_manifest_maximum, false},
+		{"top/user.json", restore_metadata_maximum + 1, true},
+		{"top/keys.age", restore_metadata_maximum + 1, true},
+		{"top/user.json", restore_metadata_maximum, false},
+		{"/top/user.json", restore_metadata_maximum + 1, true},
+		{"top/chat/files/notes.json", restore_metadata_maximum + 1, false},
+	} {
+		err := unzip(c.name, c.size)
+		if c.refused && (err == nil || !strings.Contains(err.Error(), "exceeds")) {
+			t.Errorf("THE POINT: %s of %d bytes was unpacked: %v", c.name, c.size, err)
+		}
+		if !c.refused && err != nil {
+			t.Errorf("CONTROL: %s of %d bytes was refused: %v", c.name, c.size, err)
+		}
+	}
+
+	// restore_read_json: whatever put the file there.
+	read := func(name string, size int64) error {
+		path := filepath.Join(t.TempDir(), name)
+		body := []byte(`{"version": 1}`)
+		body = append(body, bytes.Repeat([]byte(" "), int(size)-len(body))...)
+		if err := os.WriteFile(path, body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var value map[string]any
+		return restore_read_json(path, &value)
+	}
+	if err := read("user.json", restore_metadata_maximum); err != nil {
+		t.Errorf("CONTROL: user.json at its maximum was refused: %v", err)
+	}
+	if err := read("user.json", restore_metadata_maximum+1); err == nil {
+		t.Error("THE POINT: user.json past its maximum was read")
+	}
+	if err := read("manifest.json", restore_metadata_maximum+1); err != nil {
+		t.Errorf("CONTROL: a manifest naming many files was refused: %v", err)
+	}
+	if err := read("manifest.json", restore_manifest_maximum+1); err == nil {
+		t.Error("THE POINT: manifest.json past its maximum was read")
+	}
+
+	// restore_decrypt: the plaintext is bounded as it is read.
+	encrypted := func(size int64) string {
+		path := filepath.Join(t.TempDir(), "secrets.age")
+		if err := export_encrypt("correct horse battery staple", path, bytes.Repeat([]byte(" "), int(size))); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	if plain, err := restore_decrypt(encrypted(restore_metadata_maximum), "correct horse battery staple"); err != nil || int64(len(plain)) != restore_metadata_maximum {
+		t.Errorf("CONTROL: secrets.age at its maximum did not decrypt: %d bytes, %v", len(plain), err)
+	}
+	if _, err := restore_decrypt(encrypted(restore_metadata_maximum+1), "correct horse battery staple"); err == nil {
+		t.Error("THE POINT: secrets.age decrypting past its maximum was read whole")
+	}
+}
+
+// restore_spaces reads as an endless run of spaces.
+type restore_spaces struct{}
+
+func (restore_spaces) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = ' '
+	}
+	return len(p), nil
+}
+
 // restore_trickle reads its body as an upload arrives, and runs once, part
 // way through, as a second upload would arrive.
 type restore_trickle struct {
@@ -1030,6 +1133,55 @@ func TestRestoreIntegrityGuardRefusesSchemaObjects(t *testing.T) {
 	}
 }
 
+// TestRestoreIntegrityGuardJudgesTheSchemaFirst. quick_check reads every row
+// and computes what the schema has it compute there (a generated column), so
+// run first it executed a bundle's schema before database_schema_plain judged
+// it. A CHECK constraint, which the schema judgement passes when it calls no
+// function, is not evaluated on a bundle's rows.
+func TestRestoreIntegrityGuardJudgesTheSchemaFirst(t *testing.T) {
+	directory := t.TempDir()
+	write := func(name string, statements ...string) string {
+		path := filepath.Join(directory, name)
+		database, err := sql.Open("sqlite3", "file:"+path+"?_pragma=ignore_check_constraints(1)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer database.Close()
+		database.SetMaxOpenConns(1)
+		for _, statement := range statements {
+			if _, err := database.Exec(statement); err != nil {
+				t.Fatalf("%s: %v", statement, err)
+			}
+		}
+		return path
+	}
+
+	// A generated column quick_check computes for each row, here to a NULL
+	// its NOT NULL refuses; the row went in before the column was NOT NULL.
+	generated := write("generated.db",
+		"create table g (a, b as (nullif(a, a)))",
+		"insert into g (a) values (1)",
+		"pragma writable_schema=on",
+		"update sqlite_master set sql='create table g (a, b as (nullif(a, a)) not null)' where name='g'",
+	)
+	if result, ran := db_quick_check_foreign(generated); !ran || result == "ok" {
+		t.Fatalf("CONTROL: quick_check did not compute the generated column: %q, %v", result, ran)
+	}
+	if err := restore_database_refused(generated); err == nil || !strings.Contains(err.Error(), "the schema holds a generated column") {
+		t.Errorf("THE POINT: the file was quick-checked before its schema was judged: %v", err)
+	}
+
+	// A CHECK the schema judgement passes, over a row that fails it: a
+	// bundle's CHECKs are not evaluated, whatever they compute.
+	checked := write("checked.db", "create table c (a check (a > 0))", "insert into c values (0)")
+	if result, ran := db_quick_check_source("file:" + checked + "?mode=rw"); !ran || result == "ok" {
+		t.Fatalf("CONTROL: quick_check over a writable open did not evaluate the CHECK: %q, %v", result, ran)
+	}
+	if err := restore_database_refused(checked); err != nil {
+		t.Errorf("THE POINT: a bundle's CHECK constraint was evaluated: %v", err)
+	}
+}
+
 // TestRestoreIntegrityGuardChecksTheFileWithoutItsLog. A database checked
 // with its log beside it is checked as the log leaves it; the log is then
 // removed, and the file is opened as it was before the log.
@@ -1131,7 +1283,7 @@ func TestRestoreFailureIsKeptForTheWaitingPage(t *testing.T) {
 	db_create()
 	uid := "u-failed"
 	db_open("db/users.db").exec("insert into users (uid, username, status) values (?, ?, 'pending-restore')", uid, "failed@example.com")
-	cookie := login_create(uid, "127.0.0.1", "test")
+	cookie := login_create(uid, "127.0.0.1", "test", "")
 	sessions := db_open("db/sessions.db")
 	sessions.exec("insert into restores (session, reason, expires) values ('stale', 'panic', ?)", now()-1)
 

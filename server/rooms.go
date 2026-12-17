@@ -85,7 +85,9 @@ func rooms_tables(db *DB) {
 	// replaces is the state event a state event replaced, the one its key held
 	// in the state before it: '' where none, null where not yet known. ts is
 	// the event's origin_server_ts, which the event nearest a time is found by.
-	db.exec("create table if not exists events (id text not null primary key, room text not null, type text not null, key text, membership text not null default '', sender text not null, depth integer not null, body text not null, rejected integer not null default 0, outlier integer not null default 0, redacted integer not null default 0, before integer not null default 0, received integer not null, replaces text, ts integer not null default 0)")
+	// withheld marks a redaction the server would not apply (rooms_redact),
+	// which no client is given.
+	db.exec("create table if not exists events (id text not null primary key, room text not null, type text not null, key text, membership text not null default '', sender text not null, depth integer not null, body text not null, rejected integer not null default 0, outlier integer not null default 0, redacted integer not null default 0, before integer not null default 0, received integer not null, replaces text, ts integer not null default 0, withheld integer not null default 0)")
 	db.exec("create index if not exists events_room on events(room, depth)")
 	db.exec("create index if not exists events_time on events(room, ts)")
 	// What an event relates to, by the event it names: the rel_type of its
@@ -896,8 +898,11 @@ func rooms_deeper(version gomatrixserverlib.IRoomVersion, depth int64) int64 {
 // outside the room's timeline, or one of the timeline with the state before
 // it. An outlier taken into the timeline later is updated. It says whether
 // the event is held redacted: a redaction the room took before applied as it
-// is first kept, or one applied while it was an outlier.
-func rooms_keep(event gomatrixserverlib.PDU, before int64, rejected bool, outlier bool) bool {
+// is first kept, or one applied while it was an outlier, which is told then
+// to the apps out collects for (rooms_redact_late). A redaction is kept
+// withheld from clients until it is found one the server would apply
+// (rooms_redact).
+func rooms_keep(event gomatrixserverlib.PDU, before int64, rejected bool, outlier bool, out *rooms_outbox) bool {
 	var key any
 	membership := ""
 	if event.StateKey() != nil {
@@ -908,8 +913,8 @@ func rooms_keep(event gomatrixserverlib.PDU, before int64, rejected bool, outlie
 	}
 	db := networks_database()
 	held, _ := db.row("select redacted, body from events where id=?", event.EventID())
-	db.exec("insert into events (id, room, type, key, membership, sender, depth, body, rejected, outlier, redacted, before, received, replaces, ts) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict(id) do update set outlier=excluded.outlier, before=excluded.before, rejected=excluded.rejected, replaces=excluded.replaces where events.outlier=1 and excluded.outlier=0",
-		event.EventID(), event.RoomID().String(), event.Type(), key, membership, string(event.SenderID()), event.Depth(), string(event.JSON()), rejected, outlier, event.Redacted(), before, now(), rooms_replaces(event, before), int64(event.OriginServerTS()))
+	db.exec("insert into events (id, room, type, key, membership, sender, depth, body, rejected, outlier, redacted, before, received, replaces, ts, withheld) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict(id) do update set outlier=excluded.outlier, before=excluded.before, rejected=excluded.rejected, replaces=excluded.replaces where events.outlier=1 and excluded.outlier=0",
+		event.EventID(), event.RoomID().String(), event.Type(), key, membership, string(event.SenderID()), event.Depth(), string(event.JSON()), rejected, outlier, event.Redacted(), before, now(), rooms_replaces(event, before), int64(event.OriginServerTS()), event.Type() == spec.MRoomRedaction && event.StateKey() == nil)
 	redacted := row_int(held, "redacted") != 0
 	// What it relates to is read from its body as held, which a redaction may
 	// have stripped since it was first kept.
@@ -919,7 +924,7 @@ func rooms_keep(event gomatrixserverlib.PDU, before int64, rejected bool, outlie
 	}
 	rooms_relate(db, event.EventID(), event.RoomID().String(), event.Type(), event.StateKey() != nil, body)
 	if held == nil {
-		redacted = rooms_redact_late(event)
+		redacted = rooms_redact_late(event, out)
 	}
 	// An event taken into the timeline takes its place in the order the
 	// clients' syncs count in, once.
@@ -939,8 +944,8 @@ func rooms_keep(event gomatrixserverlib.PDU, before int64, rejected bool, outlie
 // built on nor shown, and a point to follow from with the state before it.
 // One held already as an outlier keeps its verdict, and takes that state
 // where it had none.
-func rooms_shelve(event gomatrixserverlib.PDU, before int64) {
-	rooms_keep(event, before, false, true)
+func rooms_shelve(event gomatrixserverlib.PDU, before int64, out *rooms_outbox) {
+	rooms_keep(event, before, false, true, out)
 	networks_database().exec("update events set before=?, replaces=? where id=? and before=0", before, rooms_replaces(event, before), event.EventID())
 }
 
@@ -1028,27 +1033,33 @@ func rooms_advance(event gomatrixserverlib.PDU) {
 // it in the state the redaction was authorised against: from version 3 the
 // auth rules take every redaction into the room and leave each server to
 // apply it only so, which the library does not.
-// It says whether it applied it. One naming an event not held is applied
-// once the event comes (rooms_redact_late).
+// It says whether it applied it, and keeps the redaction withheld from
+// clients unless the server would apply it, as the room versions from 3 have
+// it: one naming an event not held waits for the event, and is applied once
+// it comes (rooms_redact_late); one its sender may not make is never given.
+// Apps are told of it only where it was applied, by the caller.
 func rooms_redact(version gomatrixserverlib.IRoomVersion, redaction gomatrixserverlib.PDU, before rooms_state) bool {
 	target := clients_redacts(redaction)
 	event := rooms_event(target)
-	if event == nil || event.RoomID().String() != redaction.RoomID().String() || event.Redacted() {
-		return false
-	}
-	if !rooms_redactable(version, before, string(redaction.SenderID()), event, true) {
+	withheld := event == nil || event.RoomID().String() != redaction.RoomID().String()
+	if !withheld && !rooms_redactable(version, before, string(redaction.SenderID()), event, true) {
 		debug("Matrix room %s: redaction %s of %s not applied: its sender may not redact it", event.RoomID().String(), redaction.EventID(), target)
-		return false
+		withheld = true
 	}
-	redacted, err := version.RedactEventJSON(event.JSON())
-	if err != nil {
-		return false
-	}
+	applied := false
 	db := networks_database()
-	db.exec("update events set body=?, redacted=1 where id=?", string(redacted), target)
-	// What it related to went with its content.
-	rooms_relate(db, target, event.RoomID().String(), event.Type(), event.StateKey() != nil, redacted)
-	return true
+	if !withheld && !event.Redacted() {
+		if redacted, err := version.RedactEventJSON(event.JSON()); err != nil {
+			withheld = true
+		} else {
+			db.exec("update events set body=?, redacted=1 where id=?", string(redacted), target)
+			// What it related to went with its content.
+			rooms_relate(db, target, event.RoomID().String(), event.Type(), event.StateKey() != nil, redacted)
+			applied = true
+		}
+	}
+	db.exec("update events set withheld=? where id=? and key is null", withheld, redaction.EventID())
+	return applied
 }
 
 // rooms_relate keeps what an event relates to, read from its JSON as stored,
@@ -1109,20 +1120,24 @@ func rooms_redactions(room string, target string) []gomatrixserverlib.PDU {
 // later by backfill, by a gap filled or late in a transaction - which would
 // otherwise never be applied: the first of those naming it whose sender may
 // redact it, read against the state before the redaction as rooms_redact
-// reads it when the event is held. It says whether one was.
-func rooms_redact_late(event gomatrixserverlib.PDU) bool {
+// reads it when the event is held, which is told then to the apps out
+// collects for. Each of them is judged, so a client is given those the
+// server would apply and none other. It says whether one was applied.
+func rooms_redact_late(event gomatrixserverlib.PDU, out *rooms_outbox) bool {
 	room := event.RoomID().String()
 	version := rooms_version(room)
 	if version == nil {
 		return false
 	}
+	applied := false
 	for _, redaction := range rooms_redactions(room, event.EventID()) {
 		row, _ := networks_database().row("select before from events where id=?", redaction.EventID())
 		if rooms_redact(version, redaction, rooms_snapshot_view(row_int(row, "before"))) {
-			return true
+			applied = true
+			rooms_tell(redaction, out)
 		}
 	}
-	return false
+	return applied
 }
 
 // rooms_redactable says whether a member may redact an event of a room, in a
@@ -1537,7 +1552,11 @@ func rooms_auth_held(version gomatrixserverlib.IRoomVersion, event gomatrixserve
 
 // rooms_outliers stores events fetched to check others by: each with good
 // signatures, in auth order, rejected where its own auth events do not allow
-// it.
+// it. One whose auth events are not all held, which the answering server
+// chose to leave out, is not judged, and so not stored: rejecting it would
+// let any server have a room's own state rejected with every event citing
+// it. An outlier stored rejected is judged again as it comes, as one may
+// have been rejected for want of an auth event before that was so.
 func rooms_outliers(ctx context.Context, version gomatrixserverlib.IRoomVersion, events []gomatrixserverlib.PDU) map[string]bool {
 	failures := gomatrixserverlib.VerifyAllEventSignatures(ctx, events, federation_keyring(), federation_sender)
 	good := make([]gomatrixserverlib.PDU, 0, len(events))
@@ -1562,21 +1581,32 @@ func rooms_outliers(ctx context.Context, version gomatrixserverlib.IRoomVersion,
 		good = append(good, create)
 	}
 	for _, event := range gomatrixserverlib.ReverseTopologicalOrdering(good, gomatrixserverlib.TopologicalOrderByAuthEvents) {
-		if stored := rooms_event(event.EventID()); stored != nil {
-			kept[event.EventID()] = !rooms_rejected(event.EventID())
+		held, _ := networks_database().row("select outlier, rejected from events where id=?", event.EventID())
+		stored := held != nil
+		if stored && (row_int(held, "outlier") == 0 || row_int(held, "rejected") == 0) {
+			kept[event.EventID()] = row_int(held, "rejected") == 0
 			continue
 		}
 		ids := rooms_auth_ids(version, event)
 		auth := rooms_events(ids)
-		rejected := len(auth) < len(ids)
-		if !rejected {
-			list := make([]gomatrixserverlib.PDU, 0, len(ids))
-			for _, id := range ids {
-				list = append(list, auth[id])
+		if len(auth) < len(ids) {
+			if stored {
+				kept[event.EventID()] = false
 			}
-			rejected = rooms_authorised(event, list) != nil
+			continue
 		}
-		rooms_keep(event, 0, rejected, true)
+		list := make([]gomatrixserverlib.PDU, 0, len(ids))
+		for _, id := range ids {
+			list = append(list, auth[id])
+		}
+		rejected := rooms_authorised(event, list) != nil
+		if stored {
+			if !rejected {
+				networks_database().exec("update events set rejected=0 where id=? and outlier=1 and rejected=1", event.EventID())
+			}
+		} else {
+			rooms_keep(event, 0, rejected, true, nil)
+		}
 		kept[event.EventID()] = !rejected
 	}
 	return kept
@@ -1711,7 +1741,7 @@ func rooms_accept(version gomatrixserverlib.IRoomVersion, event gomatrixserverli
 				snapshot = id
 			}
 		}
-		rooms_keep(event, snapshot, true, false)
+		rooms_keep(event, snapshot, true, false, out)
 		return rooms_rejection{fmt.Errorf("not allowed by its auth events: %w", err)}
 	}
 
@@ -1728,15 +1758,15 @@ func rooms_accept(version gomatrixserverlib.IRoomVersion, event gomatrixserverli
 		// reject the room's own state, held as outliers since the join, and
 		// with it every event that cites it.
 		if rooms_outlier(event.EventID()) {
-			rooms_shelve(event, snapshot)
+			rooms_shelve(event, snapshot, out)
 			debug("Matrix room %s: event %s soft-failed: not allowed by the state before it: %v", room, event.EventID(), err)
 			return nil
 		}
-		rooms_keep(event, snapshot, true, false)
+		rooms_keep(event, snapshot, true, false, out)
 		return rooms_rejection{fmt.Errorf("not allowed by the state before it: %w", err)}
 	}
 	if err := rooms_allowed(event, current); err != nil {
-		rooms_shelve(event, snapshot)
+		rooms_shelve(event, snapshot, out)
 		debug("Matrix room %s: event %s soft-failed: %v", room, event.EventID(), err)
 		return nil
 	}
@@ -1744,14 +1774,14 @@ func rooms_accept(version gomatrixserverlib.IRoomVersion, event gomatrixserverli
 	// past is: not built on, and shown to no one here. Their state events
 	// are taken, since the room's state is every server's.
 	if event.StateKey() == nil && server_blocked(string(event.SenderID())) {
-		rooms_shelve(event, snapshot)
+		rooms_shelve(event, snapshot, out)
 		debug("Matrix room %s: event %s soft-failed: %s is blocked on this server", room, event.EventID(), event.SenderID())
 		return nil
 	}
 	// One held redacted, by a redaction the room took before it held the
 	// event or applied while it was an outlier, is taken as redacted, and a
 	// message so is told to no one.
-	if rooms_keep(event, snapshot, false, false) {
+	if rooms_keep(event, snapshot, false, false, out) {
 		if stored := rooms_event(event.EventID()); stored != nil {
 			event = stored
 		}
@@ -1762,10 +1792,17 @@ func rooms_accept(version gomatrixserverlib.IRoomVersion, event gomatrixserverli
 		return err
 	}
 	keyring_membership(event)
+	// A redaction is told only where it was applied: from version 3 the room
+	// takes every one, and one naming an event not held, or whose sender may
+	// not redact it, is no one's to act on (rooms_redact_late tells one
+	// applied once its event comes).
+	told := !event.Redacted() || event.StateKey() != nil
 	if event.Type() == spec.MRoomRedaction {
-		rooms_redact(version, event, before)
+		if applied := rooms_redact(version, event, before); event.StateKey() == nil {
+			told = applied
+		}
 	}
-	if !event.Redacted() || event.StateKey() != nil {
+	if told {
 		rooms_tell(event, out)
 	}
 	return nil
@@ -1917,7 +1954,7 @@ func rooms_gap(ctx context.Context, local spec.ServerName, origin spec.ServerNam
 			return
 		}
 		snapshot := rooms_snapshot_save(room, state)
-		rooms_keep(event, snapshot, rejected, true)
+		rooms_keep(event, snapshot, rejected, true, nil)
 		networks_database().exec("update events set before=?, replaces=? where id=? and before=0", snapshot, rooms_replaces(event, snapshot), previous)
 	})
 	return nil
@@ -2244,18 +2281,25 @@ func rooms_commit(version gomatrixserverlib.IRoomVersion, event gomatrixserverli
 	if snapshot == 0 {
 		snapshot = rooms_snapshot_save(room, before)
 	}
-	rooms_keep(event, snapshot, false, false)
+	rooms_keep(event, snapshot, false, false, out)
 	defer out.wake(event)
 	rooms_advance(event)
 	if err := rooms_settle(version, room); err != nil {
 		return err
 	}
 	keyring_membership(event)
+	// A redaction is told only where it was applied, as rooms_accept tells
+	// one: one naming an event not held is told once the event comes.
+	told := true
 	if event.Type() == spec.MRoomRedaction {
-		rooms_redact(version, event, before)
+		if applied := rooms_redact(version, event, before); event.StateKey() == nil {
+			told = applied
+		}
 	}
 	after, _ := rooms_current(room)
-	rooms_tell(event, out)
+	if told {
+		rooms_tell(event, out)
+	}
 	servers := rooms_servers(before, after)
 	// An invitation withdrawn or a knock refused goes to its user's server
 	// too, which has no one joined to hear of it otherwise.
@@ -2816,13 +2860,13 @@ func rooms_joined(joined *gomatrixserverlib.PerformJoinResponse) error {
 		if e.RoomID().String() != room {
 			continue
 		}
-		rooms_keep(e, 0, false, true)
+		rooms_keep(e, 0, false, true, nil)
 		if states[e.EventID()] && e.StateKey() != nil {
 			state[rooms_key(e.Type(), *e.StateKey())] = e.EventID()
 		}
 	}
 	before := rooms_snapshot_save(room, state)
-	rooms_keep(event, before, false, false)
+	rooms_keep(event, before, false, false, nil)
 	defer rooms_wake(event)
 	rooms_advance(event)
 	if err := rooms_settle(version, room); err != nil {
@@ -2949,6 +2993,7 @@ func rooms_older(ctx context.Context, local spec.ServerName, server spec.ServerN
 	// is kept as it is checked, outside the timeline, which needs no hold,
 	// so those after it are checked by it.
 	var shown, fresh []string
+	var redactions []gomatrixserverlib.PDU
 	after := map[string]rooms_state{}
 	for _, event := range gomatrixserverlib.ReverseTopologicalOrdering(good, gomatrixserverlib.TopologicalOrderByPrevEvents) {
 		before, err := rooms_history_before(ctx, local, server, version, room, event, after)
@@ -2965,9 +3010,12 @@ func rooms_older(ctx context.Context, local spec.ServerName, server spec.ServerN
 				continue
 			}
 			rejected = rooms_authorised(event, auth) != nil || rooms_allowed(event, before) != nil
-			rooms_keep(event, 0, rejected, true)
+			rooms_keep(event, 0, rejected, true, nil)
 			if !rejected && event.StateKey() == nil && string(event.SenderID()) != user {
 				fresh = append(fresh, event.EventID())
+			}
+			if !rejected && event.StateKey() == nil && event.Type() == spec.MRoomRedaction {
+				redactions = append(redactions, event)
 			}
 		}
 		if !rejected {
@@ -2980,17 +3028,27 @@ func rooms_older(ctx context.Context, local spec.ServerName, server spec.ServerN
 		after[event.EventID()] = state
 	}
 	// Held only to put the history below the timeline, so no event the room
-	// takes meanwhile is put among it. A message a redaction held here
-	// redacted as it was kept is not told, nor one the user may not read by
-	// the state before it, as a client of theirs would be shown it: the
-	// other server answered as for every member here, and the user joins
-	// after it.
+	// takes meanwhile is put among it. Each redaction of the history is
+	// applied where its sender may redact the event it names in the state
+	// before it, as one of the timeline is (rooms_redact), and told only
+	// then. A message a redaction held here redacted is not told, nor one the
+	// user may not read by the state before it, as a client of theirs would
+	// be shown it: the other server answered as for every member here, and
+	// the user joins after it.
 	var told []map[string]any
 	rooms_hold(room, func() {
+		applied := map[string]bool{}
+		for _, redaction := range redactions {
+			applied[redaction.EventID()] = rooms_redact(version, redaction, after[redaction.EventID()])
+		}
 		current, _ := rooms_current(room)
 		stored := rooms_events(fresh)
 		for _, id := range fresh {
-			if event := stored[id]; event != nil && !event.Redacted() && clients_standing_in(after[id], user).readable(true) {
+			event := stored[id]
+			if event == nil || event.Redacted() || (event.Type() == spec.MRoomRedaction && !applied[id]) {
+				continue
+			}
+			if clients_standing_in(after[id], user).readable(true) {
 				told = append(told, rooms_conversation(user, event, current)...)
 			}
 		}

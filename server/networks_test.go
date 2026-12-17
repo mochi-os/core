@@ -101,6 +101,9 @@ func TestServerNetworksStates(t *testing.T) {
 // the account key or a challenge entry.
 func TestCertificateCacheRecordsNewNames(t *testing.T) {
 	create_handles_test_env(t)
+	// The names' row: the cache stores a certificate only for a name a row
+	// covers.
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('*.example.com', 1, 1, 1)")
 	cache := domains_cache{autocert.DirCache(t.TempDir())}
 	ctx := context.Background()
 	put := func(name string) {
@@ -204,17 +207,24 @@ func TestServerURLInACallForADomain(t *testing.T) {
 			t.Errorf("THE POINT: mochi.server.url() in a call for %q = %q, want none", domain, got)
 		}
 	}
+	// The public URL the owner set stands for the one domain it names.
 	setting_set("oauth_public_url", "https://public.example")
-	if got := call("example.com"); got != "https://public.example" {
-		t.Errorf("the public URL the owner set gave way to the call's domain: %q", got)
+	if got := call("example.com"); got != "https://example.com" {
+		t.Errorf("THE POINT: the public URL the owner set for another domain answered for the call's: %q", got)
+	}
+	setting_set("oauth_public_url", "https://Example.com:8443/")
+	if got := call("example.com"); got != "https://Example.com:8443" {
+		t.Errorf("the public URL the owner set for the call's domain gave way to https on it: %q", got)
 	}
 }
 
 // TestServerPublicURL: the address links back to this server are built from
-// - the configured public URL first, else https on the domain at hand, else
-// nothing. mochi.server.url takes the domain the calling request came by
-// where the server serves it, and none otherwise: no domain is the server's
-// own.
+// - https on the domain at hand, or the configured public URL where it names
+// that domain, else with no domain the configured public URL, else nothing.
+// The public URL stands for its own host alone: answered for every domain, it
+// linked each of them to that host. mochi.server.url takes the domain the
+// calling request came by where the server serves it, and none otherwise: no
+// domain is the server's own.
 func TestServerPublicURL(t *testing.T) {
 	create_handles_test_env(t)
 	if url := server_public_url("Example.com"); url != "https://example.com" {
@@ -223,9 +233,20 @@ func TestServerPublicURL(t *testing.T) {
 	if url := server_public_url(""); url != "" {
 		t.Errorf("THE POINT: with no domain at hand = %q", url)
 	}
-	setting_set("oauth_public_url", "https://public.example/")
-	if url := server_public_url("example.com"); url != "https://public.example" {
-		t.Errorf("with a public URL = %q", url)
+	// A port and a path the host is reached by through a proxy, so the
+	// setting's own answer differs from https on its host.
+	setting_set("oauth_public_url", "https://a.example:8443/mochi/")
+	if url := server_public_url("a.example"); url != "https://a.example:8443/mochi" {
+		t.Errorf("THE POINT: on the domain the public URL names = %q, want the public URL", url)
+	}
+	if url := server_public_url("A.Example."); url != "https://a.example:8443/mochi" {
+		t.Errorf("on that domain written another way = %q, want the public URL", url)
+	}
+	if url := server_public_url("b.example"); url != "https://b.example" {
+		t.Errorf("THE POINT: on another domain = %q, want https on it", url)
+	}
+	if url := server_public_url(""); url != "https://a.example:8443/mochi" {
+		t.Errorf("THE POINT: with no domain at hand = %q, want the public URL", url)
 	}
 	setting_set("oauth_public_url", "")
 	fn := sl.NewBuiltin("mochi.server.url", api_server_url)
@@ -250,6 +271,287 @@ func TestServerPublicURL(t *testing.T) {
 		if text := asked(address); text != "" {
 			t.Errorf("THE POINT: mochi.server.url asked at %q = %q, want none", address, text)
 		}
+	}
+}
+
+// TestOAuthRedirectPublicURL: a sign-in ceremony's callback is on the public
+// URL the owner set where the request came by that URL's host, or with no
+// request at hand, and is none with neither. Otherwise an ordinary provider's
+// is on the host the request came by, whatever it is, so one begun on another
+// domain comes back to that domain, not to the setting's host: the provider
+// refuses a redirect not registered with it. A network provider's - one whose
+// redirect the server itself registers or publishes - is only ever on a host
+// the server answers for: a domain it serves, or plain HTTP on a loopback name
+// asked from the machine itself, as a development instance is reached. Any
+// other host has none: the client writes the Host header, and Mastodon would
+// register a callback on it and hand the code to whoever wrote it - behind a
+// proxy on the same machine too, where every request comes from the machine
+// itself.
+func TestOAuthRedirectPublicURL(t *testing.T) {
+	create_handles_test_env(t)
+	saved := web_https
+	web_https = true
+	t.Cleanup(func() { web_https = saved })
+	from := func(host string, peer string) *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("GET", "http://"+host+"/_/auth/oauth/github/begin", nil)
+		if peer != "" {
+			c.Request.RemoteAddr = peer
+		}
+		return c
+	}
+	at := func(host string) *gin.Context { return from(host, "") }
+	for _, provider := range []string{"github", "mastodon"} {
+		if got := oauth_redirect(at("example.com"), provider); got != "https://example.com/_/auth/oauth/"+provider+"/callback" {
+			t.Errorf("THE POINT: %s begun on a served domain with no public URL = %q, want that domain", provider, got)
+		}
+		if got := oauth_redirect(nil, provider); got != "" {
+			t.Errorf("%s with no request at hand and no public URL = %q, want none", provider, got)
+		}
+	}
+	if got := oauth_redirect(at("b.example"), "github"); got != "https://b.example/_/auth/oauth/github/callback" {
+		t.Errorf("THE POINT: an ordinary provider begun on a host the server does not serve = %q, want that host", got)
+	}
+	if got := oauth_redirect(at("b.example"), "mastodon"); got != "" {
+		t.Errorf("THE POINT: a network provider begun on a host the server does not serve = %q, want none", got)
+	}
+	setting_set("oauth_public_url", "https://a.example:8443/")
+	t.Cleanup(func() { setting_set("oauth_public_url", "") })
+	for _, provider := range []string{"github", "mastodon"} {
+		if got := oauth_redirect(at("a.example"), provider); got != "https://a.example:8443/_/auth/oauth/"+provider+"/callback" {
+			t.Errorf("THE POINT: %s begun on the public URL's host = %q, want the public URL", provider, got)
+		}
+		if got := oauth_redirect(at("example.com:80"), provider); got != "https://example.com:80/_/auth/oauth/"+provider+"/callback" {
+			t.Errorf("THE POINT: %s begun on another domain the server serves = %q, want that domain", provider, got)
+		}
+		if got := oauth_redirect(nil, provider); got != "https://a.example:8443/_/auth/oauth/"+provider+"/callback" {
+			t.Errorf("%s with no request at hand = %q, want the public URL", provider, got)
+		}
+	}
+	if got := oauth_redirect(at("b.example:80"), "github"); got != "https://b.example:80/_/auth/oauth/github/callback" {
+		t.Errorf("THE POINT: an ordinary provider begun on another domain = %q, want that domain", got)
+	}
+	if got := oauth_redirect(at("b.example:80"), "mastodon"); got != "" {
+		t.Errorf("THE POINT: a network provider begun on another domain the server does not serve = %q, want none", got)
+	}
+
+	// A development instance reached from the machine itself, over plain
+	// HTTP on a loopback name.
+	setting_set("oauth_public_url", "")
+	for host, want := range map[string]string{
+		"localhost:8081":       "http://localhost:8081/_/auth/oauth/mastodon/callback",
+		"127.0.0.1:8081":       "http://127.0.0.1:8081/_/auth/oauth/mastodon/callback",
+		"[::1]:8081":           "http://[::1]:8081/_/auth/oauth/mastodon/callback",
+		"mochi.localhost:8081": "http://mochi.localhost:8081/_/auth/oauth/mastodon/callback",
+	} {
+		if got := oauth_redirect(from(host, "127.0.0.1:50000"), "mastodon"); got != want {
+			t.Errorf("THE POINT: a network provider begun from the machine itself on %s = %q, want %q", host, got, want)
+		}
+	}
+	if got := oauth_redirect(from("localhost:8081", "[::1]:50000"), "mastodon"); got != "http://localhost:8081/_/auth/oauth/mastodon/callback" {
+		t.Errorf("begun from the machine itself by IPv6 = %q", got)
+	}
+	if got := oauth_redirect(from("localhost:8081", "127.0.0.1:50000"), "github"); got != "http://localhost:8081/_/auth/oauth/github/callback" {
+		t.Errorf("an ordinary provider begun from the machine itself = %q", got)
+	}
+	if got := oauth_redirect(from("evil.example", "127.0.0.1:50000"), "mastodon"); got != "" {
+		t.Errorf("THE POINT: a network provider on a host the server does not serve, through a proxy on the machine itself = %q, want none", got)
+	}
+	if got := oauth_redirect(from("localhost:8081", "192.0.2.1:50000"), "mastodon"); got != "" {
+		t.Errorf("THE POINT: a network provider on a loopback name asked from elsewhere = %q, want none", got)
+	}
+}
+
+// TestAppAddress: mochi.app.address(domain) is where the calling app answers
+// on a domain, as a request to the app's own path there is routed: the
+// server's address on the domain and the app's path where no route takes the
+// path; the route's own path where a route to the app takes it, none for a
+// route over the whole domain, as there the app is handed the rest of the
+// path; nothing where a route sends the path to another app, a redirect or an
+// entity - even one of the app's own, whose route serves that entity's pages
+// alone, where the address is built on for a link to any of the app's - or
+// where the server does not serve the domain. The server's address is the
+// public URL the owner set on the domain it names. Given an entity, by id or
+// fingerprint, a route to that entity, served with the app, answers its path
+// as a route to the app does; a route to another entity, or to the entity
+// where another app serves it, still answers nothing, and the rest answers as
+// with no entity.
+func TestAppAddress(t *testing.T) {
+	alice, _ := create_handles_test_env(t)
+	feeds := &App{id: "feedsapp", internal: &AppVersion{Paths: []string{"feeds"}, Classes: []string{"feed"}}}
+	people := &App{id: "peopleapp", internal: &AppVersion{Paths: []string{"people"}, Classes: []string{"person"}}}
+	apps_lock.Lock()
+	apps["feedsapp"], apps["peopleapp"] = feeds, people
+	apps_lock.Unlock()
+	resolution_invalidate()
+	t.Cleanup(func() {
+		apps_lock.Lock()
+		delete(apps, "feedsapp")
+		delete(apps, "peopleapp")
+		apps_lock.Unlock()
+		resolution_invalidate()
+		setting_set("oauth_public_url", "")
+	})
+	db_open("db/users.db").exec("insert into entities (id, fingerprint, user, class, name) values ('e-feed', 'fp-feed12', 'u-alice', 'feed', 'News'), ('e-other', 'fp-other1', 'u-alice', 'feed', 'Other')")
+	if a := class_app_for(alice, "feed"); a != feeds {
+		t.Fatalf("CONTROL: alice's feed class is served by %v", a)
+	}
+	thread := create_test_thread(alice, feeds)
+	fn := sl.NewBuiltin("mochi.app.address", api_app_address)
+	addressed := func(domain string, entity string) string {
+		t.Helper()
+		var kwargs []sl.Tuple
+		if entity != "" {
+			kwargs = []sl.Tuple{{sl.String("entity"), sl.String(entity)}}
+		}
+		value, err := api_app_address(thread, fn, sl.Tuple{sl.String(domain)}, kwargs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text, _ := sl.AsString(value)
+		return text
+	}
+	address := func(domain string) string {
+		t.Helper()
+		return addressed(domain, "")
+	}
+	// entities checks the address given each entity, against want.
+	entities := func(when string, want map[string]string) {
+		t.Helper()
+		for _, entity := range []string{"e-feed", "fp-feed12", "e-other", "e-alice"} {
+			if got := addressed("example.com", entity); got != want[entity] {
+				t.Errorf("THE POINT: %s, given %s = %q, want %q", when, entity, got, want[entity])
+			}
+		}
+	}
+	every := func(address string) map[string]string {
+		return map[string]string{"e-feed": address, "fp-feed12": address, "e-other": address, "e-alice": address}
+	}
+	update := func(path string, updates map[string]any) {
+		t.Helper()
+		if err := route_update("example.com", path, updates); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := address("Example.com"); got != "https://example.com/feeds" {
+		t.Errorf("with no route = %q", got)
+	}
+	if got := address("example.com:8443"); got != "https://example.com/feeds" {
+		t.Errorf("THE POINT: a served domain given with a port = %q, want the domain's address", got)
+	}
+	entities("with no route", every("https://example.com/feeds"))
+	if _, err := route_create("example.com", "/blog", "app", "peopleapp", "", alice.UID, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := address("example.com"); got != "https://example.com/feeds" {
+		t.Errorf("with a route over another path = %q", got)
+	}
+	if _, err := route_create("example.com", "/feeds", "app", "feeds", "", alice.UID, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := address("example.com"); got != "https://example.com/feeds" {
+		t.Errorf("THE POINT: with a route over /feeds to the app, named by its path = %q", got)
+	}
+	entities("with a route over /feeds to the app", every("https://example.com/feeds"))
+	update("/feeds", map[string]any{"target": "peopleapp"})
+	if got := address("example.com"); got != "" {
+		t.Errorf("THE POINT: with a route over /feeds to another app = %q, want none", got)
+	}
+	entities("with a route over /feeds to another app", every(""))
+	update("/feeds", map[string]any{"method": "entity", "target": "e-feed"})
+	if got := address("example.com"); got != "" {
+		t.Errorf("THE POINT: with a route over /feeds to one of the app's entities = %q, want none: a link to another of its entities would land on that one's page", got)
+	}
+	entities("with a route over /feeds to one of the app's entities", map[string]string{"e-feed": "https://example.com/feeds", "fp-feed12": "https://example.com/feeds"})
+	update("/feeds", map[string]any{"target": "e-alice"})
+	if got := address("example.com"); got != "" {
+		t.Errorf("THE POINT: with a route over /feeds to another app's entity = %q, want none", got)
+	}
+	entities("with a route over /feeds to another app's entity", every(""))
+	if err := route_delete("example.com", "/feeds"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := route_create("example.com", "/", "app", "feedsapp", "", alice.UID, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := address("example.com"); got != "https://example.com" {
+		t.Errorf("THE POINT: with a route over the whole domain to the app = %q, want the domain's root", got)
+	}
+	entities("with a route over the whole domain to the app", every("https://example.com"))
+	update("/", map[string]any{"target": "peopleapp"})
+	if got := address("example.com"); got != "" {
+		t.Errorf("THE POINT: with a route over the whole domain to another app = %q, want none", got)
+	}
+	entities("with a route over the whole domain to another app", every(""))
+	update("/", map[string]any{"method": "entity", "target": "e-feed"})
+	if got := address("example.com"); got != "" {
+		t.Errorf("THE POINT: with a route over the whole domain to one of the app's entities = %q, want none: a link to another of its entities would land on that one's page", got)
+	}
+	entities("with a route over the whole domain to one of the app's entities", map[string]string{"e-feed": "https://example.com", "fp-feed12": "https://example.com"})
+	update("/", map[string]any{"target": "e-alice"})
+	if got := address("example.com"); got != "" {
+		t.Errorf("THE POINT: with a route over the whole domain to another app's entity = %q, want none", got)
+	}
+	entities("with a route over the whole domain to another app's entity", every(""))
+	update("/", map[string]any{"method": "redirect", "target": "https://elsewhere.example"})
+	if got := address("example.com"); got != "" {
+		t.Errorf("with a route over the whole domain redirecting = %q, want none", got)
+	}
+	entities("with a route over the whole domain redirecting", every(""))
+	update("/", map[string]any{"enabled": 0})
+	if got := address("example.com"); got != "https://example.com/feeds" {
+		t.Errorf("with the route over the whole domain disabled = %q", got)
+	}
+	entities("with the route over the whole domain disabled", every("https://example.com/feeds"))
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('unverified.example', 0, 1, 1), ('a.example', 1, 1, 1)")
+	for _, domain := range []string{"elsewhere.example", "unverified.example", ""} {
+		if got := address(domain); got != "" {
+			t.Errorf("THE POINT: on %q, which the server does not serve = %q, want none", domain, got)
+		}
+	}
+	// Where the owner has switched verification off, routing serves a merely
+	// registered domain, so the app answers there as on a verified one.
+	setting_set("domains_verification", "false")
+	if got := address("unverified.example"); got != "https://unverified.example/feeds" {
+		t.Errorf("THE POINT: on an unverified domain with verification off = %q, want the app's path there", got)
+	}
+	if got := address("elsewhere.example"); got != "" {
+		t.Errorf("on a domain with no row, verification off = %q, want none", got)
+	}
+	setting_set("domains_verification", "true")
+	setting_set("oauth_public_url", "https://a.example:8443/")
+	if got := address("a.example"); got != "https://a.example:8443/feeds" {
+		t.Errorf("THE POINT: on the domain the public URL names = %q, want the public URL's", got)
+	}
+	if got := address("example.com"); got != "https://example.com/feeds" {
+		t.Errorf("on another domain with a public URL set = %q", got)
+	}
+	// A server with a public address and no domain row for its host serves
+	// every path there as its own, so the app answers on it, and on no other
+	// host without a row.
+	setting_set("oauth_public_url", "http://own.example:8081")
+	if got := address("own.example"); got != "http://own.example:8081/feeds" {
+		t.Errorf("THE POINT: on the public URL's host, which has no row = %q, want the public URL's", got)
+	}
+	if got := addressed("own.example", "e-feed"); got != "http://own.example:8081/feeds" {
+		t.Errorf("THE POINT: on the public URL's host, given a feed = %q, want the public URL's", got)
+	}
+	if got := address("own.example:8081"); got != "http://own.example:8081/feeds" {
+		t.Errorf("THE POINT: on the public URL's host given with its port = %q, want the public URL's", got)
+	}
+	setting_set("oauth_public_url", "http://[2001:db8::1]:8081")
+	for _, host := range []string{"2001:db8::1", "[2001:db8::1]:8081", "[2001:db8::1]"} {
+		if got := address(host); got != "http://[2001:db8::1]:8081/feeds" {
+			t.Errorf("on the public URL's address %s, an IPv6 one = %q, want the public URL's", host, got)
+		}
+	}
+	setting_set("oauth_public_url", "http://own.example:8081")
+	if got := address("elsewhere.example"); got != "" {
+		t.Errorf("on another host with no row, a public URL set = %q, want none", got)
+	}
+
+	if _, err := api_app_address(&sl.Thread{}, fn, sl.Tuple{sl.String("example.com")}, nil); err == nil {
+		t.Error("a call with no app answered")
 	}
 }
 
@@ -390,6 +692,7 @@ func TestAccountProfileChat(t *testing.T) {
 	set("m1", "profile", sl.True)
 	expect("showing the Matrix account again", true)
 	remove := sl.NewBuiltin("mochi.account.remove", api_account_remove)
+	reauthentication_mark(thread)
 	if _, err := api_account_remove(thread, remove, sl.Tuple{sl.String("n1")}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -573,7 +876,7 @@ func TestXMPPAccountGoneTakesItsState(t *testing.T) {
 			case "removed":
 				app := create_external_app("remover")
 				permission_grant(env.bob, app.id, "accounts/write")
-				if _, err := api_account_remove(create_test_thread(env.bob, app), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("x2")}, nil); err != nil {
+				if _, err := api_account_remove(reauthenticated_thread(create_test_thread(env.bob, app)), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("x2")}, nil); err != nil {
 					t.Fatal(err)
 				}
 			case "released":
@@ -1430,6 +1733,10 @@ func TestNetworkProvokedBudget(t *testing.T) {
 // acts as it.
 func TestHostedAddressKept(t *testing.T) {
 	alice, _ := create_atproto_test_env(t)
+	// Registered after the data directory, so it runs first: each XMPP
+	// account's device is published away from its making (omemo_start), and
+	// finishes with its writes before the directory goes.
+	t.Cleanup(encryption_running.Wait)
 	users := db_open("db/users.db")
 	users.exec("insert into handles (domain, name, user, parent, kind, created) values ('example.com', 'alicia', ?, '', 'handle', 1)", alice.UID)
 	users.exec("insert into handles (domain, name, user, parent, kind, created) values ('example.com', 'alicia_news', ?, 'alicia', 'handle', 1)", alice.UID)

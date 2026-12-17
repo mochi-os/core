@@ -792,12 +792,12 @@ func TestRoomsReplacedSetOnPromotion(t *testing.T) {
 	room, r := replaced_test_room(t)
 	empty := ""
 	topic := r.event(room, r.user("bob"), "m.room.topic", &empty, map[string]any{"topic": "third"})
-	rooms_keep(topic, 0, false, true)
+	rooms_keep(topic, 0, false, true, nil)
 	if row, _ := networks_database().row("select replaces from events where id=?", topic.EventID()); row["replaces"] != nil {
 		t.Fatalf("an outlier was kept as replacing %v", row["replaces"])
 	}
 	before := rooms_current_id(room)
-	rooms_keep(topic, before, false, false)
+	rooms_keep(topic, before, false, false, nil)
 	row, _ := networks_database().row("select replaces from events where id=?", topic.EventID())
 	want := rooms_snapshot_view(before)[rooms_key("m.room.topic", "")]
 	if got, _ := row["replaces"].(string); got == "" || got != want {

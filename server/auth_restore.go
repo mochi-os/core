@@ -371,8 +371,7 @@ func web_auth_restore(c *gin.Context) {
 	// Synchronous validation passed. Issue a session and apply the rest in
 	// the background; the client polls /_/identity and the progress route
 	// from the /restoring page.
-	session := login_create(uid, c.ClientIP(), c.Request.UserAgent())
-	web_cookie_set(c, "session", session)
+	login_issue(c, uid)
 	restore_progress(uid, "validated", 5, "")
 	// secrets.age (authenticator secret + recovery hashes) is optional —
 	// absent from pre-secrets bundles. Decrypted with the same passphrase;
@@ -867,8 +866,27 @@ func restore_complete(user *User) {
 		}
 		restore_unmark(user.UID)
 	}()
+	// The devices signed out while the user was suspended mid-restore, which
+	// an activation leaves for the settling (user_activate), go now their
+	// accounts are settled; a user suspended again keeps them for the next
+	// activation. The closure is held across the reading of the suspension
+	// and the settling, as an activation holds it, so a suspension cannot
+	// land between them and have keys deleted, and told of, while it holds.
+	func() {
+		unlock := closure_holding(user.UID)
+		defer unlock()
+		restore_reading()
+		if !user_suspended(user.UID) {
+			guard("restore departed devices", nil, func() { clients_departed(user) })
+		}
+	}()
 	guard("restore linked accounts", nil, func() { linked_resume_user(user) })
 }
+
+// restore_reading runs as a restore's settling is about to read whether its
+// user is suspended before taking the devices signed out meanwhile; tests
+// suspend the user there.
+var restore_reading = func() {}
 
 // restore_blocking holds a user's settling's application of the blocks and
 // removal of their mark (restore_complete) apart from a server block's
@@ -1600,7 +1618,7 @@ func restore_moving(user *User, row map[string]any, domain string, name string) 
 	}
 	name = handle_normalise(name)
 	h := handle_get(domain, name)
-	if h != nil && (h.User != user.UID || h.Kind != "handle") {
+	if (h != nil && (h.User != user.UID || h.Kind != "handle")) || handle_releasing(domain, name) {
 		return refuse(http.StatusForbidden, "errors.handle_not_held", map[string]any{"handle": name, "domain": domain})
 	}
 	if restore_other(user, id, domain, name) {
@@ -1636,15 +1654,26 @@ func restore_moving(user *User, row map[string]any, domain string, name string) 
 	// The name may have been released, or another account put on it, while
 	// the directory was asked: the account is then left as it is, its
 	// identity naming this server, for its user to move onto another name.
-	if h := handle_get(domain, name); h == nil || h.User != user.UID || h.Kind != "handle" {
-		return refuse(http.StatusForbidden, "errors.handle_not_held", map[string]any{"handle": name, "domain": domain})
-	}
-	if restore_other(user, id, domain, name) {
-		return refuse(http.StatusConflict, "errors.account_exists", nil).named("network", "account.display.bluesky")
-	}
-	if err := restore_arrived(user, id, did, domain, name, address, apex); err != nil {
-		warn("Restore %s: Bluesky account %s moved here, not recorded: %v", user.UID, did, err)
-		return refuse(http.StatusInternalServerError, "errors.account_unreadable", nil)
+	// The name is read again, and the account put on it, under the handle's
+	// lock (handle_hold), taken after the identity's hold as a reservation
+	// takes it here, so no release frees the name between the two; and one
+	// being freed (handle_releasing), whose release let the lock go to remove
+	// the accounts its look found, takes none meanwhile.
+	if err := restore_onto(domain, name, func() error {
+		if h := handle_get(domain, name); h == nil || h.User != user.UID || h.Kind != "handle" || handle_releasing(domain, name) {
+			return refuse(http.StatusForbidden, "errors.handle_not_held", map[string]any{"handle": name, "domain": domain})
+		}
+		if restore_other(user, id, domain, name) {
+			return refuse(http.StatusConflict, "errors.account_exists", nil).named("network", "account.display.bluesky")
+		}
+		restore_checked()
+		if err := restore_arrived(user, id, did, domain, name, address, apex); err != nil {
+			warn("Restore %s: Bluesky account %s moved here, not recorded: %v", user.UID, did, err)
+			return refuse(http.StatusInternalServerError, "errors.account_unreadable", nil)
+		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	if err := atproto_key_settle(ctx, user, id); err != nil {
 		debug("Restore %s: Bluesky account %s's pending signing key not settled: %v", user.UID, did, err)
@@ -1725,6 +1754,21 @@ func restore_other(user *User, id string, domain string, name string) bool {
 	return false
 }
 
+// restore_onto runs a restore's move's last look at the name an account
+// moves onto, and the account's arriving on it, under the handle's lock
+// (handle_hold): restore_moving's under the identity's hold (plc_hold), which
+// is taken first, and restore_fediverse's.
+func restore_onto(domain string, name string, move func() error) error {
+	release := handle_hold(strings.ToLower(strings.TrimSpace(domain)), handle_normalise(name))
+	defer release()
+	return move()
+}
+
+// restore_checked runs between a restore's move's last look at the name an
+// account moves onto and the account's arriving on it, holding the handle's
+// lock; tests hold one there.
+var restore_checked = func() {}
+
 // restore_release releases a name restore_carry reserved for a move that then
 // failed, unless an account of the user's - the one that failed to move
 // included - is on it, or a name sits under it, by now: releasing a name
@@ -1733,8 +1777,11 @@ func restore_other(user *User, id string, domain string, name string) bool {
 // and reserved by someone else, whose name and accounts are not this move's
 // to end. With no account and no name under it, releasing it is removing its
 // row alone, which is done in one statement holding it to the user and the
-// kind.
+// kind, under the handle's lock, so no name is reserved under it meanwhile
+// (handle_hold).
 func restore_release(user *User, domain string, name string) {
+	release := handle_hold(strings.ToLower(strings.TrimSpace(domain)), handle_normalise(name))
+	defer release()
 	for _, row := range accounts_hosted(user, "") {
 		data := account_data(row)
 		if handle, _ := data["handle"].(string); data["domain"] == domain && handle_normalise(handle) == name {
@@ -1997,7 +2044,7 @@ func restore_fediverse_ask(user *User, row map[string]any, name string, domain s
 		return refuse(http.StatusBadRequest, "errors.domain_unavailable", map[string]any{"domain": domain})
 	}
 	h := handle_get(domain, name)
-	if h != nil && (h.User != user.UID || h.Kind != "handle") {
+	if (h != nil && (h.User != user.UID || h.Kind != "handle")) || handle_releasing(domain, name) {
 		return refuse(http.StatusForbidden, "errors.handle_not_held", map[string]any{"handle": name, "domain": domain})
 	}
 	if account_hosted(user, "fediverse", domain, name) != nil {
@@ -2060,9 +2107,6 @@ func restore_fediverse(user *User, row map[string]any, name string, domain strin
 		info("Restore %s: fediverse account %s not moved here, its old server not serving it: %v", user.UID, former, err)
 		return refuse(http.StatusConflict, "errors.account_elsewhere", nil)
 	}
-	if h := handle_get(domain, handle_normalise(name)); h == nil || h.User != user.UID || h.Kind != "handle" {
-		return refuse(http.StatusForbidden, "errors.handle_not_held", map[string]any{"handle": name, "domain": domain})
-	}
 	db := db_user(user, "user")
 	defer db.close()
 	inboxes := []string{}
@@ -2089,20 +2133,37 @@ func restore_fediverse(user *User, row map[string]any, name string, domain strin
 			aliases = append(aliases, alias)
 		}
 	}
-	// Its actor is registered before it is marked moved, so one that cannot
-	// be registered, or recorded, leaves it waiting as it was.
-	if err := actor_register(user, id, "fediverse", domain, name); err != nil {
-		info("Restore %s: fediverse account %s not moved here: %v", user.UID, former, err)
-		return refuse(http.StatusInternalServerError, "errors.account_unreadable", nil)
-	}
-	if err := db.account_data_set(id, map[string]any{"domain": domain, "handle": name, "former": former, "aliases": append(aliases, former), "apex": nil, "moved": nil, "restoring": nil}); err != nil {
-		info("Restore %s: fediverse account %s not moved here: %v", user.UID, former, err)
-		if failed := networks_database().exec_e("delete from actors where id=? and user=?", id, user.UID); failed != nil {
-			warn("Restore %s: actor of fediverse account %s, not moved, not removed: %v", user.UID, id, failed)
+	// The name is read, and the account put on it, under the handle's lock
+	// (restore_onto), so no release frees it between the two, and none being
+	// freed (handle_releasing) takes it: the old server was asked with the
+	// lock let go, so a fediverse account of the user's made on the name
+	// meanwhile refuses it too.
+	if err := restore_onto(domain, name, func() error {
+		if h := handle_get(domain, handle_normalise(name)); h == nil || h.User != user.UID || h.Kind != "handle" || handle_releasing(domain, handle_normalise(name)) {
+			return refuse(http.StatusForbidden, "errors.handle_not_held", map[string]any{"handle": name, "domain": domain})
 		}
-		return refuse(http.StatusInternalServerError, "errors.account_unreadable", nil)
+		if account_hosted(user, "fediverse", domain, name) != nil {
+			return refuse(http.StatusConflict, "errors.account_exists", nil).named("network", "account.display.fediverse")
+		}
+		restore_checked()
+		// Its actor is registered before it is marked moved, so one that
+		// cannot be registered, or recorded, leaves it waiting as it was.
+		if err := actor_register(user, id, "fediverse", domain, name); err != nil {
+			info("Restore %s: fediverse account %s not moved here: %v", user.UID, former, err)
+			return refuse(http.StatusInternalServerError, "errors.account_unreadable", nil)
+		}
+		if err := db.account_data_set(id, map[string]any{"domain": domain, "handle": name, "former": former, "aliases": append(aliases, former), "apex": nil, "moved": nil, "restoring": nil}); err != nil {
+			info("Restore %s: fediverse account %s not moved here: %v", user.UID, former, err)
+			if failed := networks_database().exec_e("delete from actors where id=? and user=?", id, user.UID); failed != nil {
+				warn("Restore %s: actor of fediverse account %s, not moved, not removed: %v", user.UID, id, failed)
+			}
+			return refuse(http.StatusInternalServerError, "errors.account_unreadable", nil)
+		}
+		db.account_set(id, map[string]any{"identifier": network_address("fediverse", name, domain)})
+		return nil
+	}); err != nil {
+		return err
 	}
-	db.account_set(id, map[string]any{"identifier": network_address("fediverse", name, domain)})
 	actor := account_url(domain, id)
 
 	// The followers follow the new address once their servers take the
@@ -2174,10 +2235,30 @@ func restore_handles(uid string, bundle string) {
 // counts, so the entry cap is what bounds those.
 const restore_entries_maximum = 100_000
 
+// restore_metadata_maximum bounds each metadata file at a bundle's root (its
+// *.json and *.age), which restore reads whole into memory (restore_read_json,
+// restore_decrypt): an export's are kilobytes. The manifest names every file
+// in the bundle, up to restore_entries_maximum of them, so it has
+// restore_manifest_maximum, room for over 300 bytes a file.
+const (
+	restore_metadata_maximum int64 = 8 << 20
+	restore_manifest_maximum int64 = 32 << 20
+)
+
+// restore_metadata_limit is the most a metadata file at a bundle's root,
+// named name, may hold.
+func restore_metadata_limit(name string) int64 {
+	if name == "manifest.json" {
+		return restore_manifest_maximum
+	}
+	return restore_metadata_maximum
+}
+
 // restore_unzip extracts zip_path into dest and returns the bundle root
 // (the single top-level directory inside the archive). Guards against path
 // traversal in entry names and against decompression-bomb exhaustion (total
-// decompressed bytes capped at maximum_bytes, entry count at restore_entries_maximum).
+// decompressed bytes capped at maximum_bytes, entry count at restore_entries_maximum,
+// each metadata file at restore_metadata_limit).
 func restore_unzip(zip_path, dest string, maximum_bytes int64) (string, error) {
 	r, err := zip.OpenReader(zip_path)
 	if err != nil {
@@ -2223,11 +2304,24 @@ func restore_unzip(zip_path, dest string, maximum_bytes int64) (string, error) {
 		// Cap each copy at the remaining budget (+1 to detect overflow): a
 		// zip-bomb declaring a small compressed size can still decompress to
 		// petabytes, so bound the running total rather than trust the header.
-		n, copy_error := io.Copy(out, io.LimitReader(in, maximum_bytes-total+1))
+		// A metadata file at a root is read whole later, so it is held to its
+		// own maximum here and never written past it.
+		budget := maximum_bytes - total
+		relative, _ := filepath.Rel(dest, target)
+		parts := strings.Split(filepath.ToSlash(relative), "/")
+		metadata := int64(-1)
+		if extension := strings.ToLower(filepath.Ext(target)); len(parts) == 2 && (extension == ".json" || extension == ".age") {
+			metadata = restore_metadata_limit(parts[1])
+			budget = min(budget, metadata)
+		}
+		n, copy_error := io.Copy(out, io.LimitReader(in, budget+1))
 		in.Close()
 		out.Close()
 		if copy_error != nil {
 			return "", copy_error
+		}
+		if metadata >= 0 && n > metadata {
+			return "", fmt.Errorf("bundle's %s exceeds %d bytes", f.Name, metadata)
 		}
 		total += n
 		if total > maximum_bytes {
@@ -2263,7 +2357,14 @@ func restore_decrypt(path, passphrase string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return io.ReadAll(reader)
+	plain, err := io.ReadAll(io.LimitReader(reader, restore_metadata_maximum+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(plain)) > restore_metadata_maximum {
+		return nil, fmt.Errorf("%s exceeds %d bytes", filepath.Base(path), restore_metadata_maximum)
+	}
+	return plain, nil
 }
 
 // restore_decrypt_keys decrypts keys.age with the passphrase and returns
@@ -2518,8 +2619,8 @@ func restore_schema_guard(bundle string) (string, error) {
 }
 
 // restore_integrity_guard returns the name of the first database in the bundle
-// that fails quick_check or holds a schema object beyond tables and indexes
-// (database_schema_plain), or "". The manifest file-hash is self-attested, so
+// that holds a schema object beyond tables and indexes (database_schema_plain)
+// or fails quick_check (restore_database_refused), or "". The manifest file-hash is self-attested, so
 // it cannot prove a DB is sound. A database is any *.db, or any file that is
 // SQLite by its header, where databases live (database_user_directory: the
 // bundle's root, an app's directory, an app's db/); a file anywhere else is a
@@ -2548,11 +2649,7 @@ func restore_integrity_guard(bundle string) (string, error) {
 		if filepath.Ext(d.Name()) != ".db" && !database_magic(path) {
 			return nil
 		}
-		if !snapshot_integrity_ok(path) {
-			bad = d.Name()
-			return io.EOF
-		}
-		if err := database_schema_plain(path); err != nil {
+		if err := restore_database_refused(path); err != nil {
 			warn("Restore refusing %s: %v", d.Name(), err)
 			bad = d.Name()
 			return io.EOF
@@ -2563,6 +2660,21 @@ func restore_integrity_guard(bundle string) (string, error) {
 		err = nil
 	}
 	return bad, err
+}
+
+// restore_database_refused answers why restore_integrity_guard refuses one
+// bundled database, or nil. The schema is judged first, from its SQL text
+// (database_schema_plain); only a file it passed is quick-checked, which reads
+// every row and would compute whatever the schema has it compute, and then
+// as a file from outside (db_quick_check_foreign).
+func restore_database_refused(path string) error {
+	if err := database_schema_plain(path); err != nil {
+		return err
+	}
+	if result, ran := db_quick_check_foreign(path); !ran || result != "ok" {
+		return fmt.Errorf("quick_check failed: %q", result)
+	}
+	return nil
 }
 
 // A restore_column is a column of a table restore_shape holds a restored
@@ -2704,10 +2816,21 @@ func restore_db_version(path string) (int, error) {
 	return version, nil
 }
 
+// restore_read_json decodes a metadata file at a bundle's root into value. It
+// is read whole, so one past its restore_metadata_limit is refused unread.
 func restore_read_json(path string, value any) error {
-	data, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
 		return err
+	}
+	defer file.Close()
+	maximum := restore_metadata_limit(filepath.Base(path))
+	data, err := io.ReadAll(io.LimitReader(file, maximum+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(data)) > maximum {
+		return fmt.Errorf("%s exceeds %d bytes", filepath.Base(path), maximum)
 	}
 	return json.Unmarshal(data, value)
 }

@@ -275,7 +275,7 @@ func TestEntryStoreOrdering(t *testing.T) {
 // --- delete event ---
 
 // dir_delete_event builds a directory/delete event with a host-key
-// attestation, as directory_delete_event receives it.
+// attestation, as directory_delete_event receives it from the peer it names.
 func dir_delete_event(t *testing.T, entity, peer string, host p2p_crypto.PrivKey, when int64) *Event {
 	t.Helper()
 	signable, err := entry_delete_signable(entity, peer, when)
@@ -289,6 +289,7 @@ func dir_delete_event(t *testing.T, entity, peer string, host p2p_crypto.PrivKey
 	return &Event{
 		service: "directory",
 		event:   "delete",
+		origin:  peer,
 		content: map[string]any{
 			"entity":      entity,
 			"peer":        peer,
@@ -1333,6 +1334,118 @@ func TestEntryStoreBoundsTheRowsOfAPeer(t *testing.T) {
 	other, other_host := test_host(t)
 	if !entry_store(test_entry(t, entity, key, other, other_host, "Alice", 100, 50, now()-100), "test") {
 		t.Error("CONTROL: a row of another peer was refused")
+	}
+}
+
+// TestEntryWithdrawnBoundsTheWithdrawalsOfAPeer is #68: a peer's host key
+// signs a withdrawal for any entity id, so a peer keeps at most
+// directory_peer_rows_maximum withdrawals, flooded or synced alike, while one
+// replacing a withdrawal it holds is taken, as is another peer's; and a
+// flooded withdrawal is taken only from the peer it names.
+func TestEntryWithdrawnBoundsTheWithdrawalsOfAPeer(t *testing.T) {
+	setup_directory_test(t)
+	full, host := test_host(t)
+	db := db_open("db/directory.db")
+	db.exec("with recursive n(i) as (select 1 union all select i+1 from n where i<?) insert into tombstones (entity, peer, time, attestation, received) select printf('%050d', i), ?, ?, 'a', 0 from n", directory_peer_rows_maximum, full, now()-1000)
+	withdrawn := func(entity, peer string) bool {
+		found, _ := db.exists("select 1 from tombstones where entity=? and peer=?", entity, peer)
+		return found
+	}
+
+	flooded, _ := test_identity(t)
+	directory_delete_event(dir_delete_event(t, flooded, full, host, now()-10))
+	if withdrawn(flooded, full) {
+		t.Errorf("THE POINT: a flooded withdrawal was kept for a peer holding %d", directory_peer_rows_maximum)
+	}
+	synced, _ := test_identity(t)
+	signable, err := entry_delete_signable(synced, full, now()-10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signature, err := host.Sign(signable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var answer bytes.Buffer
+	if err := cbor.NewEncoder(&answer).Encode(Entry{Entity: synced, Peer: full, Withdrawn: now() - 10, Attestation: base58_encode(signature)}); err != nil {
+		t.Fatal(err)
+	}
+	directory_sync_read(stream_rw(io.NopCloser(bytes.NewReader(answer.Bytes())), nil), directory_test_peer(9), false, now())
+	if withdrawn(synced, full) {
+		t.Errorf("THE POINT: a synced withdrawal was kept for a peer holding %d", directory_peer_rows_maximum)
+	}
+
+	held := fmt.Sprintf("%050d", 1)
+	directory_delete_event(dir_delete_event(t, held, full, host, now()-10))
+	if row, _ := db.row("select time from tombstones where entity=? and peer=?", held, full); row_int(row, "time") < now()-100 {
+		t.Errorf("THE POINT: a later withdrawal replacing one the full peer holds was refused: %v", row)
+	}
+	other, other_host := test_host(t)
+	directory_delete_event(dir_delete_event(t, flooded, other, other_host, now()-10))
+	if !withdrawn(flooded, other) {
+		t.Error("CONTROL: another peer's withdrawal was refused")
+	}
+
+	named, named_host := test_host(t)
+	relayed := dir_delete_event(t, flooded, named, named_host, now()-10)
+	for _, origin := range []string{other, ""} {
+		relayed.origin = origin
+		directory_delete_event(relayed)
+		if withdrawn(flooded, named) {
+			t.Errorf("THE POINT: a withdrawal naming %q was taken from originator %q", named, origin)
+		}
+	}
+	relayed.origin = named
+	directory_delete_event(relayed)
+	if !withdrawn(flooded, named) {
+		t.Error("CONTROL: a withdrawal from the peer it names was refused")
+	}
+}
+
+// TestEntryWithdrawnBoundsUnlistedWithdrawals is #68's bound across keys: a
+// host key costs nothing, so withdrawals of rows this node never listed are
+// held to directory_unlisted_maximum from all peers together, the oldest
+// giving way to a new one, while a withdrawal of a row this node listed is
+// kept whatever that count and is not counted in it.
+func TestEntryWithdrawnBoundsUnlistedWithdrawals(t *testing.T) {
+	setup_directory_test(t)
+	db := db_open("db/directory.db")
+	db.exec("with recursive n(i) as (select 1 union all select i+1 from n where i<?) insert into tombstones (entity, peer, time, attestation, received) select printf('%050d', i), 'p' || (i % 1000), ?, 'a', i from n", directory_unlisted_maximum, now()-1000)
+	unlisted := func() int { return db.integer("select count(*) from tombstones where listed=0") }
+	withdrawn := func(entity, peer string) (bool, int64) {
+		row, _ := db.row("select listed from tombstones where entity=? and peer=?", entity, peer)
+		if row == nil {
+			return false, 0
+		}
+		return true, row_int(row, "listed")
+	}
+
+	minted, minted_host := test_host(t)
+	stranger, _ := test_identity(t)
+	directory_delete_event(dir_delete_event(t, stranger, minted, minted_host, now()-10))
+	if kept, _ := withdrawn(stranger, minted); !kept {
+		t.Fatal("CONTROL: a fresh key's first withdrawal was refused")
+	}
+	if found, _ := db.exists("select 1 from tombstones where entity=?", fmt.Sprintf("%050d", 1)); found {
+		t.Error("THE POINT: the oldest unlisted withdrawal did not give way past the bound")
+	}
+	if n := unlisted(); n != directory_unlisted_maximum {
+		t.Errorf("THE POINT: %d unlisted withdrawals held, want the bound %d", n, directory_unlisted_maximum)
+	}
+
+	lister, lister_host := test_host(t)
+	entity, _ := test_identity(t)
+	db.exec("insert into entries (entity, peer, name, class, created, seen) values (?, ?, 'Alice', 'person', ?, ?)", entity, lister, now()-500, now()-500)
+	directory_delete_event(dir_delete_event(t, entity, lister, lister_host, now()-10))
+	kept, listed := withdrawn(entity, lister)
+	if !kept || listed != 1 {
+		t.Errorf("THE POINT: the withdrawal of a listed row was not kept as listed: kept %v, listed %d", kept, listed)
+	}
+	if n := unlisted(); n != directory_unlisted_maximum {
+		t.Errorf("THE POINT: a listed withdrawal changed the unlisted count to %d", n)
+	}
+	if found, _ := db.exists("select 1 from tombstones where entity=?", fmt.Sprintf("%050d", 2)); !found {
+		t.Error("THE POINT: a listed withdrawal made an unlisted one give way")
 	}
 }
 

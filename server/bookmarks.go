@@ -16,6 +16,7 @@
 package main
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -35,6 +36,14 @@ const (
 	xmpp_pep_size  = 65536
 )
 
+// xmpp_pep_private are the nodes the account alone reads, and that keep as
+// many items as any node may, whatever access and number of items they were
+// made or set with (xmpp_node_access, xmpp_node_maximum), as their
+// specifications have them: its bookmarks, as XEP-0402 keeps them and as
+// XEP-0048 keeps them through PEP (XEP-0223), and what it has displayed of
+// each conversation (XEP-0490), an item for each room or conversation.
+var xmpp_pep_private = []string{xmpp_ns_bookmarks, "storage:bookmarks", "urn:xmpp:mds:displayed:0"}
+
 // An xmpp_node is how a node is set up: who may read it, and how many items
 // it keeps.
 type xmpp_node_config struct {
@@ -51,6 +60,35 @@ func xmpp_node_of(a *xmpp_account, node string) *xmpp_node_config {
 	return &xmpp_node_config{access: row_string(row, "access"), maximum: int(row_int(row, "maximum"))}
 }
 
+// xmpp_node_access is who may read a node of the account's as its
+// configuration has it, or "" where it has none. A node kept private
+// (xmpp_pep_private) is read by the account alone whatever its configuration
+// says - one made before such nodes were made private by default, or set
+// otherwise by a publish or a configuring - as one its contacts read gives
+// them its bookmarks, room passwords among them.
+func xmpp_node_access(node string, config *xmpp_node_config) string {
+	switch {
+	case config == nil:
+		return ""
+	case slices.Contains(xmpp_pep_private, node):
+		return "whitelist"
+	}
+	return config.access
+}
+
+// xmpp_node_maximum is how many items a node of the account's keeps as its
+// configuration has it. A node kept private (xmpp_pep_private) keeps as many
+// as any node may whatever its configuration says - one made before such
+// nodes kept that many by default, which keeps one, or set otherwise by a
+// publish or a configuring - as one that keeps fewer loses the account's
+// other bookmarks with each publish.
+func xmpp_node_maximum(node string, config *xmpp_node_config) int {
+	if slices.Contains(xmpp_pep_private, node) {
+		return xmpp_pep_items
+	}
+	return config.maximum
+}
+
 // xmpp_pep_options reads what a publish asks of its node: who may read it
 // and how many items it keeps.
 func xmpp_pep_options(fields map[string]string, config *xmpp_node_config) {
@@ -65,14 +103,20 @@ func xmpp_pep_options(fields map[string]string, config *xmpp_node_config) {
 }
 
 // xmpp_pep_publish keeps an item of a node, made where it is new with the
-// options given, and tells the account's clients. Only the newest items the
-// node keeps stay.
+// options given, and tells the account's clients. A node made with no
+// options asked for is read by the account's contacts and keeps one item,
+// unless it is one the account alone reads, which keeps as many as any node
+// may (xmpp_pep_private). Only the newest items the node keeps stay
+// (xmpp_node_maximum).
 func xmpp_pep_publish(a *xmpp_account, node string, item string, payload string, fields map[string]string) {
 	config := xmpp_node_of(a, node)
 	db := db_user(a.user, "networks")
 	defer db.close()
 	if config == nil {
 		config = &xmpp_node_config{access: "presence", maximum: 1}
+		if slices.Contains(xmpp_pep_private, node) {
+			config = &xmpp_node_config{access: "whitelist", maximum: xmpp_pep_items}
+		}
 		xmpp_pep_options(fields, config)
 		db.exec("insert into nodes (account, node, access, maximum, created) values (?, ?, ?, ?, ?)", a.id, node, config.access, config.maximum, now())
 	} else if len(fields) > 0 {
@@ -80,10 +124,10 @@ func xmpp_pep_publish(a *xmpp_account, node string, item string, payload string,
 		db.exec("update nodes set access=?, maximum=? where account=? and node=?", config.access, config.maximum, a.id, node)
 	}
 	db.exec("insert into items (account, node, item, payload, updated) values (?, ?, ?, ?, ?) on conflict(account, node, item) do update set payload=excluded.payload, updated=excluded.updated", a.id, node, item, payload, now())
-	db.exec("delete from items where account=? and node=? and rowid not in (select rowid from items where account=? and node=? order by updated desc, rowid desc limit ?)", a.id, node, a.id, node, config.maximum)
+	db.exec("delete from items where account=? and node=? and rowid not in (select rowid from items where account=? and node=? order by updated desc, rowid desc limit ?)", a.id, node, a.id, node, xmpp_node_maximum(node, config))
 	inner := `<items node="` + xmpp_escape(node) + `"><item id="` + xmpp_escape(item) + `">` + payload + `</item></items>`
 	xmpp_pep_notify(a, inner)
-	xmpp_pep_tell(a, config, inner)
+	xmpp_pep_tell(a, node, config, inner)
 	if node == xmpp_ns_bookmarks {
 		xmpp_bookmark_published(a, item, payload)
 	}
@@ -112,10 +156,16 @@ func xmpp_pep_remove(a *xmpp_account, node string, item string) bool {
 		return false
 	}
 	db.exec("delete from items where account=? and node=? and item=?", a.id, node, item)
+	xmpp_pep_removed(a, node, item)
+	return true
+}
+
+// xmpp_pep_removed tells the account's clients, and the contacts who may
+// read the node, that an item of it was withdrawn (xmpp_pep_remove).
+func xmpp_pep_removed(a *xmpp_account, node string, item string) {
 	inner := `<items node="` + xmpp_escape(node) + `"><retract id="` + xmpp_escape(item) + `"/></items>`
 	xmpp_pep_notify(a, inner)
-	xmpp_pep_tell(a, xmpp_node_of(a, node), inner)
-	return true
+	xmpp_pep_tell(a, node, xmpp_node_of(a, node), inner)
 }
 
 // xmpp_pep_notify tells each of the account's clients of a change to a node.
@@ -134,9 +184,9 @@ func xmpp_pep_notify(a *xmpp_account, inner string) {
 // read - an OMEMO device list or bundle above all, which their clients
 // follow - as the account's own clients are told: each contact who sees the
 // account's presence, at their address, which their server gives each of
-// their clients.
-func xmpp_pep_tell(a *xmpp_account, config *xmpp_node_config, inner string) {
-	if config == nil || (config.access != "open" && config.access != "presence" && config.access != "roster") {
+// their clients. Who may read it is as xmpp_node_access has it.
+func xmpp_pep_tell(a *xmpp_account, node string, config *xmpp_node_config, inner string) {
+	if access := xmpp_node_access(node, config); access != "open" && access != "presence" && access != "roster" {
 		return
 	}
 	for _, item := range xmpp_roster(a) {
@@ -267,8 +317,8 @@ func xmpp_pep_iq(a *xmpp_account, s *xmpp_stanza) *xmpp_stanza {
 			return xmpp_failure(s, "item-not-found", "cancel", "")
 		}
 		if kind == "get" {
-			maximum := strconv.Itoa(config.maximum)
-			return xmpp_result(s, `<pubsub xmlns="`+xmpp_ns_pubsub_owner+`"><configure node="`+xmpp_escape(c.Node)+`"><x xmlns="`+xmpp_ns_forms+`" type="form"><field var="FORM_TYPE" type="hidden"><value>http://jabber.org/protocol/pubsub#node_config</value></field><field var="pubsub#access_model" type="list-single"><value>`+config.access+`</value></field><field var="pubsub#max_items" type="text-single"><value>`+maximum+`</value></field></x></configure></pubsub>`)
+			maximum := strconv.Itoa(xmpp_node_maximum(c.Node, config))
+			return xmpp_result(s, `<pubsub xmlns="`+xmpp_ns_pubsub_owner+`"><configure node="`+xmpp_escape(c.Node)+`"><x xmlns="`+xmpp_ns_forms+`" type="form"><field var="FORM_TYPE" type="hidden"><value>http://jabber.org/protocol/pubsub#node_config</value></field><field var="pubsub#access_model" type="list-single"><value>`+xmpp_node_access(c.Node, config)+`</value></field><field var="pubsub#max_items" type="text-single"><value>`+maximum+`</value></field></x></configure></pubsub>`)
 		}
 		fields := map[string]string{}
 		for _, f := range c.Fields {
@@ -315,8 +365,8 @@ func xmpp_pep_items_answer(a *xmpp_account, s *xmpp_stanza, node string, maximum
 }
 
 // xmpp_pep_iq_from answers someone else reading one of the account's nodes,
-// where its access lets them: anyone, or a contact who may see the account's
-// presence. A node they may not read is not found.
+// where its access (xmpp_node_access) lets them: anyone, or a contact who may
+// see the account's presence. A node they may not read is not found.
 func xmpp_pep_iq_from(a *xmpp_account, s *xmpp_stanza, from jid.JID) *xmpp_stanza {
 	if from.Bare().Equal(a.address) {
 		return xmpp_pep_iq(a, s)
@@ -326,16 +376,13 @@ func xmpp_pep_iq_from(a *xmpp_account, s *xmpp_stanza, from jid.JID) *xmpp_stanz
 		return xmpp_failure(s, "forbidden", "auth", "")
 	}
 	node := request.Pubsub.Items.Node
-	config := xmpp_node_of(a, node)
 	allowed := false
-	if config != nil {
-		switch config.access {
-		case "open":
-			allowed = true
-		case "presence", "roster":
-			item := xmpp_roster_item(a, from.Bare().String())
-			allowed = item != nil && (item.subscription == "from" || item.subscription == "both")
-		}
+	switch xmpp_node_access(node, xmpp_node_of(a, node)) {
+	case "open":
+		allowed = true
+	case "presence", "roster":
+		item := xmpp_roster_item(a, from.Bare().String())
+		allowed = item != nil && (item.subscription == "from" || item.subscription == "both")
 	}
 	if !allowed {
 		return xmpp_failure(s, "item-not-found", "cancel", "")
@@ -365,15 +412,33 @@ func xmpp_bookmark_drop(a *xmpp_account, room string) {
 // address is the same in any case, its letters folded as its rules fold them
 // (xmpp_folded), beyond ASCII too.
 func xmpp_bookmarked(a *xmpp_account, room string) []string {
-	folded := xmpp_folded(room)
-	rows, _ := db_user_brief(a.user, "networks").rows("select item from items where account=? and node=? order by updated desc, rowid desc", a.id, xmpp_ns_bookmarks)
 	var items []string
-	for _, row := range rows {
-		if item := row_string(row, "item"); xmpp_folded(item) == folded {
-			items = append(items, item)
-		}
+	for _, b := range xmpp_bookmarks(a, room) {
+		items = append(items, b.item)
 	}
 	return items
+}
+
+// An xmpp_published is an item of a node as read, with when it was last
+// published, so that it goes only as it was then (xmpp_room_over): one
+// published again since stays.
+type xmpp_published struct {
+	item    string
+	updated int64
+}
+
+// xmpp_bookmarks is the account's bookmarks of a room as xmpp_bookmarked has
+// them, each with when it was last published.
+func xmpp_bookmarks(a *xmpp_account, room string) []xmpp_published {
+	folded := xmpp_folded(room)
+	rows, _ := db_user_brief(a.user, "networks").rows("select item, updated from items where account=? and node=? order by updated desc, rowid desc", a.id, xmpp_ns_bookmarks)
+	var bookmarks []xmpp_published
+	for _, row := range rows {
+		if item := row_string(row, "item"); xmpp_folded(item) == folded {
+			bookmarks = append(bookmarks, xmpp_published{item: item, updated: row_int(row, "updated")})
+		}
+	}
+	return bookmarks
 }
 
 // xmpp_folded is an address as its rules have it (jid.Parse), its case
@@ -436,9 +501,11 @@ func xmpp_bookmark_published(a *xmpp_account, item string, payload string) {
 	xmpp_running.Add(1)
 	go func() {
 		defer xmpp_running.Done()
-		if _, err := xmpp_room_seat(a, room, nicks, name, 0, false); err != nil {
-			debug("XMPP account %s: bookmarked room %s not joined: %v", a.address, room, err)
-		}
+		guard("bookmarked room", nil, func() {
+			if _, err := xmpp_room_seat(a, room, nicks, name, 0, false); err != nil {
+				debug("XMPP account %s: bookmarked room %s not joined: %v", a.address, room, err)
+			}
+		})
 	}()
 }
 

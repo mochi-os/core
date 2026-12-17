@@ -630,7 +630,7 @@ func TestJwtAppClaim(t *testing.T) {
 
 	// Create a session with a secret
 	db := db_open("db/sessions.db")
-	db.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
+	db.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', host text not null default '', primary key (user, code))")
 	db.exec("create unique index if not exists sessions_code on sessions(code)")
 	n := now()
 	db.exec("insert into sessions (user, code, secret, expires, created, address, agent) values (?, ?, 'test-secret-1234567890123456', ?, ?, '127.0.0.1', 'test')", "u1", "test-session-code", n+86400, n)
@@ -658,7 +658,7 @@ func TestJwtAppClaimDifferentApps(t *testing.T) {
 	create_web_test_env(t)
 
 	db := db_open("db/sessions.db")
-	db.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
+	db.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', host text not null default '', primary key (user, code))")
 	db.exec("create unique index if not exists sessions_code on sessions(code)")
 	n := now()
 	db.exec("insert into sessions (user, code, secret, expires, created, address, agent) values (?, ?, 'test-secret-app-claim-diff-1234', ?, ?, '127.0.0.1', 'test')", "u1", "session-app-test", n+86400, n)
@@ -702,7 +702,7 @@ func shell_token_test_env(t *testing.T) {
 	db_users.exec("insert into entities (id, fingerprint, user, class, name, privacy) values (?, ?, ?, ?, ?, ?)", "wiki1", "wkfp12345", "u1", "wiki", "Notes", "private")
 
 	db_sessions := db_open("db/sessions.db")
-	db_sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
+	db_sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', host text not null default '', primary key (user, code))")
 	db_sessions.exec("create unique index if not exists sessions_code on sessions(code)")
 	db_sessions.exec("insert into sessions (user, code, secret, expires, created, address, agent) values (?, ?, 'secret-for-token-test-12345678', ?, ?, '127.0.0.1', 'test')", "u1", session_hash("token-test-session"), n+86400, n)
 
@@ -971,7 +971,7 @@ func TestShellInitReturnsTheme(t *testing.T) {
 	db_users.exec("insert into users (uid, username, role, created, updated) values (?, ?, ?, ?, ?)", "u1", "test@example.com", "user", n, n)
 
 	db_sessions := db_open("db/sessions.db")
-	db_sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
+	db_sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', host text not null default '', primary key (user, code))")
 	db_sessions.exec("create unique index if not exists sessions_code on sessions(code)")
 	db_sessions.exec("insert into sessions (user, code, secret, expires, created, address, agent) values (?, ?, 'secret-for-theme-test-12345678', ?, ?, '127.0.0.1', 'test')", "u1", session_hash("theme-test-session"), n+86400, n)
 
@@ -1041,7 +1041,7 @@ func TestShellInitReturnsIdentity(t *testing.T) {
 	db_users.exec("insert into entities (id, private, fingerprint, user, class, name, privacy) values (?, 'secret', ?, 'u1', 'person', 'Alice', 'public')", "identity-alice", "alicefp12")
 
 	db_sessions := db_open("db/sessions.db")
-	db_sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
+	db_sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', host text not null default '', primary key (user, code))")
 	db_sessions.exec("create unique index if not exists sessions_code on sessions(code)")
 	db_sessions.exec("insert into sessions (user, code, secret, expires, created, address, agent) values ('u1', ?, 'secret-for-identity-test-1234', ?, ?, '127.0.0.1', 'test')", session_hash("identity-session"), n+86400, n)
 	db_sessions.exec("insert into sessions (user, code, secret, expires, created, address, agent) values ('u2', ?, 'secret-for-nobody-test-123456', ?, ?, '127.0.0.1', 'test')", session_hash("nobody-session"), n+86400, n)
@@ -1308,10 +1308,16 @@ func TestShellTokenFollowsATwoSegmentRoute(t *testing.T) {
 	}
 	// An address that cannot be read is refused, not answered on the segment,
 	// which would mint the token for whatever a route there serves.
-	for _, address := range []string{"feeds/x", "/feeds/%zz", "/" + strings.Repeat("a", shell_address_maximum)} {
+	for _, address := range []string{"feeds/x", "/feeds/%zz"} {
 		if code, answer := token(`{"app":"feeds","address":"` + address + `"}`); code != http.StatusBadRequest {
 			t.Errorf("THE POINT: a token for the unreadable address %.40q: %d %v, want a refusal", address, code, answer["app"])
 		}
+	}
+	// A long address is a page's like any other: net/http serves a request
+	// line of up to a megabyte, so the page at it is given its token.
+	long := "/feeds/x/" + strings.Repeat("%E6%96%87", 2000)
+	if code, answer := token(`{"app":"feeds","address":"` + long + `"}`); code != http.StatusOK || answer["app"] != nested.id {
+		t.Errorf("THE POINT: a token for the frame at an address of %d bytes: %d %v, want %s's", len(long), code, answer["app"], nested.id)
 	}
 }
 
@@ -1382,5 +1388,78 @@ func TestShellNotServedWhereTheDomainRedirects(t *testing.T) {
 	r.ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusFound || !strings.HasPrefix(recorder.Header().Get("Location"), "https://elsewhere.example") {
 		t.Errorf("THE POINT: a signed-in visit to a redirecting host answered %d %q, want the redirect itself", recorder.Code, recorder.Header().Get("Location"))
+	}
+}
+
+// TestShellNeitherWrapsNorTokensASite: a page a "site" action serves is the
+// route owner's, script and all. Wrapped in the shell, its frame's handshake
+// handed that script the visitor's token for the app, their identity and the
+// shell's services; so it is served at the top, and a shell asked for its
+// frame's token answers none.
+func TestShellNeitherWrapsNorTokensASite(t *testing.T) {
+	session := shell_routed(t)
+	version := &AppVersion{Version: "1.0", Paths: []string{"siteapp"}, Actions: map[string]AppAction{
+		"": {Function: "action_serve", Public: true, Site: true, Read: true},
+	}}
+	site := &App{id: "siteapp", internal: version}
+	version.app = site
+	apps_lock.Lock()
+	apps[site.id] = site
+	apps_lock.Unlock()
+	resolution_invalidate()
+	if _, err := route_create("site.test", "/docs", "app", site.id, "", "", 0); err != nil {
+		t.Fatalf("route site.test/docs: %v", err)
+	}
+	gin.SetMode(gin.TestMode)
+
+	wrapped := gin.New()
+	wrapped.Use(domains_middleware())
+	wrapped.NoRoute(func(c *gin.Context) {
+		if web_should_serve_shell(c) {
+			c.String(http.StatusOK, "shell")
+			return
+		}
+		c.String(http.StatusOK, "page")
+	})
+	navigate := func(path string) string {
+		request := httptest.NewRequest("GET", path, nil)
+		request.Host = "site.test"
+		request.Header.Set("Accept", "text/html")
+		request.Header.Set("Sec-Fetch-Dest", "document")
+		request.AddCookie(&http.Cookie{Name: "session", Value: session})
+		recorder := httptest.NewRecorder()
+		wrapped.ServeHTTP(recorder, request)
+		return recorder.Body.String()
+	}
+	if got := navigate("/feeds/"); got != "shell" {
+		t.Fatalf("CONTROL: an app's page on the routed host was not wrapped: %q", got)
+	}
+	for _, path := range []string{"/docs/", "/docs/index.html"} {
+		if got := navigate(path); got != "page" {
+			t.Errorf("THE POINT: the site's page at %s was wrapped in the shell", path)
+		}
+	}
+
+	tokens := gin.New()
+	tokens.Use(domains_middleware())
+	tokens.POST("/_/token", web_shell_token)
+	token := func(body string) (int, map[string]any) {
+		request := httptest.NewRequest("POST", "/_/token", strings.NewReader(body))
+		request.Host = "site.test"
+		request.Header.Set("Content-Type", "application/json")
+		request.AddCookie(&http.Cookie{Name: "session", Value: session})
+		recorder := httptest.NewRecorder()
+		tokens.ServeHTTP(recorder, request)
+		answer := map[string]any{}
+		_ = json.Unmarshal(recorder.Body.Bytes(), &answer)
+		return recorder.Code, answer
+	}
+	if code, answer := token(`{"app":"feeds","address":"/feeds/"}`); code != http.StatusOK || answer["app"] != "bearertest" {
+		t.Fatalf("CONTROL: a token for an app's frame on the routed host: %d %v", code, answer)
+	}
+	for _, body := range []string{`{"app":"docs","address":"/docs/index.html"}`, `{"app":"docs"}`} {
+		if code, answer := token(body); code != http.StatusNotFound || answer["token"] != nil {
+			t.Errorf("THE POINT: a token for the site's frame, asked as %s: %d %v", body, code, answer)
+		}
 	}
 }

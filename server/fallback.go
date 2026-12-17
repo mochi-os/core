@@ -213,8 +213,20 @@ func (l *fallback_listener) offer(c manet.Conn) bool {
 // binary messages, at the client socket's own address.
 type fallback_connection struct {
 	net.Conn
+	socket *websocket.Conn
 	local  multiaddr.Multiaddr
 	remote multiaddr.Multiaddr
+}
+
+// Close drops the socket without the WebSocket close handshake, as libp2p's own
+// WebSocket connection does. The stream's Close waits up to five seconds for the
+// client's close frame, and libp2p closes a connection its gater or resource
+// manager refuses inline in the bridge's one accept loop, so a client that never
+// answered held every other peer off the bridge.
+func (c *fallback_connection) Close() error {
+	err := c.socket.CloseNow()
+	c.Conn.Close()
+	return err
 }
 
 func (c *fallback_connection) LocalMultiaddr() multiaddr.Multiaddr {
@@ -244,19 +256,21 @@ func fallback_accept(w http.ResponseWriter, r *http.Request) (*fallback_connecti
 	if err != nil {
 		return nil, err
 	}
-	stream := websocket.NetConn(net_context, socket, websocket.MessageBinary)
+	connection := &fallback_connection{Conn: websocket.NetConn(net_context, socket, websocket.MessageBinary), socket: socket}
 	secure := r.TLS != nil
-	local, err := fallback_websocket_address(stream.LocalAddr(), secure)
+	local, err := fallback_websocket_address(connection.LocalAddr(), secure)
 	if err != nil {
-		stream.Close()
+		connection.Close()
 		return nil, err
 	}
-	remote, err := fallback_websocket_address(stream.RemoteAddr(), secure)
+	remote, err := fallback_websocket_address(connection.RemoteAddr(), secure)
 	if err != nil {
-		stream.Close()
+		connection.Close()
 		return nil, err
 	}
-	return &fallback_connection{Conn: stream, local: local, remote: remote}, nil
+	connection.local = local
+	connection.remote = remote
+	return connection, nil
 }
 
 // fallback_middleware hands a root-path WebSocket upgrade on the web server to

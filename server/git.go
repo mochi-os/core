@@ -16,6 +16,7 @@ import (
 	"container/heap"
 	"context"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -24,6 +25,7 @@ import (
 	"hash/fnv"
 	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -49,6 +51,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/cache"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/format/idxfile"
+	"github.com/go-git/go-git/v5/plumbing/format/objfile"
 	"github.com/go-git/go-git/v5/plumbing/format/packfile"
 	"github.com/go-git/go-git/v5/plumbing/format/pktline"
 	"github.com/go-git/go-git/v5/plumbing/object"
@@ -132,7 +135,7 @@ func (l *git_loader) Load(ep *transport.Endpoint) (storer.Storer, error) {
 		return nil, transport.ErrRepositoryNotFound
 	}
 	wrapped := &git_storage{
-		Storer: filesystem.NewStorageWithOptions(fs, cache.NewObjectLRUDefault(), filesystem.Options{KeepDescriptors: l.keep, LargeObjectThreshold: git_held_maximum}),
+		Storer: git_large_open(fs, filesystem.Options{KeepDescriptors: l.keep, LargeObjectThreshold: git_held_maximum}),
 		meter:  git_meter{remaining: l.budget, metered: l.budget > 0},
 		path:   ep.Path,
 	}
@@ -333,6 +336,18 @@ func (m *git_meter) charge(size int64) error {
 	return nil
 }
 
+// entry counts one entry of a pushed pack at git_entry_cost, whatever it holds.
+func (m *git_meter) entry() error {
+	if !m.metered {
+		return nil
+	}
+	m.remaining -= git_entry_cost
+	if m.remaining < 0 {
+		return &git_refusal{reason: "push exceeds the storage available to this account"}
+	}
+	return nil
+}
+
 // git_refusal is a push refused outright, rather than left to be stored object
 // by object: for what it would store, however it were stored, or for a pack no
 // parse stores soundly.
@@ -358,17 +373,34 @@ func (r *git_refusal) Error() string {
 // that package can satisfy it - `filesystem.Storage`, which has the method with
 // the identical underlying signature, does not either. Verified by assertion
 // against go-git v5.19.2, not inferred.
-const git_object_maximum int64 = 2 << 30 // 2GB
+//
+// The parse holds each object whole while it hashes it, and a base with deltas
+// a second time for its cache, so this is what one object of a push may cost
+// in memory, about three times over, however well it compresses: the size of
+// git_delta_maximum, over the 100 MB at which GitHub refuses a file.
+const git_object_maximum int64 = 128 << 20 // 128MB
 
 // git_delta_maximum is the largest object a pushed delta may make, the largest
 // base it may apply to and the most instructions it may carry. go-git's parse
 // resolves a delta in memory - its instructions, its base and what it makes,
 // beside a cache of up to 96 MiB of resolved bases - so one delta costs about
-// three times this: some 400 MiB, against the 2 GiB a whole object may already
-// take in the same parse. It is over the 100 MB at which GitHub refuses a
-// file, so a repository GitHub holds pushes here, and git itself makes no
-// delta of a file over its own 512 MiB core.bigFileThreshold.
+// three times this: some 400 MiB, as a whole object of git_object_maximum does
+// in the same parse. It is over the 100 MB at which GitHub refuses a file, so a
+// repository GitHub holds pushes here, and git itself makes no delta of a file
+// over its own 512 MiB core.bigFileThreshold.
 const git_delta_maximum int64 = 128 << 20 // 128MB
+
+// git_entries_maximum is the most entries a pushed pack may hold, of the order
+// of the largest packs git makes (some ten million objects for the Linux
+// kernel's history). The parse keeps a record of every entry, whatever its
+// size, so the count is refused from the pack's header before any is read.
+const git_entries_maximum = 20_000_000
+
+// git_entry_cost is what the meter charges each entry of a pushed pack beyond
+// its size: an object stored one by one takes at least a block of disk, and
+// the parse a record of its own, so a pack of empty objects is not free. With
+// it the room an account has bounds how many entries its push may hold.
+const git_entry_cost int64 = 4 << 10 // 4KB
 
 // git_delta_sizes keeps the first bytes of a delta as it is inflated, which
 // say the size of the object it applies to and of the object it makes, and
@@ -532,8 +564,417 @@ func git_open(owner *User, app *App, entity string) (*git.Repository, error) {
 // every object read, resolving its path afresh each time: 40-45% of a history
 // walk, a fetch or a clone. A kept pack is one file position, so the store
 // serves one goroutine at a time (git_serial for the pack encoder's).
-func git_kept(path string) *filesystem.Storage {
-	return filesystem.NewStorageWithOptions(git_live{Filesystem: osfs.New(path)}, cache.NewObjectLRUDefault(), filesystem.Options{KeepDescriptors: true, LargeObjectThreshold: git_held_maximum})
+func git_kept(path string) *git_large {
+	return git_large_open(git_live{Filesystem: osfs.New(path)}, filesystem.Options{KeepDescriptors: true, LargeObjectThreshold: git_held_maximum})
+}
+
+// git_large is a repository's store as go-git keeps it, but that an object
+// over git_held_maximum a pack holds is read through git_patched. context ends
+// such a read (git_bind). A kept store, which holds its packs open and is
+// closed by whoever opened it, reads its packs' entries (git_stored) once and
+// holds them until it closes; any other reads them for each object it reads.
+type git_large struct {
+	*filesystem.Storage
+	context context.Context
+	kept    bool
+	lock    sync.Mutex
+	stored  *git_stored
+	read    bool
+}
+
+// git_large_open opens the store of the repository whose files are fs.
+func git_large_open(fs billy.Filesystem, options filesystem.Options) *git_large {
+	return &git_large{Storage: filesystem.NewStorageWithOptions(fs, cache.NewObjectLRUDefault(), options), context: context.Background(), kept: options.KeepDescriptors}
+}
+
+func (s *git_large) EncodedObject(kind plumbing.ObjectType, hash plumbing.Hash) (plumbing.EncodedObject, error) {
+	object, err := s.Storage.EncodedObject(kind, hash)
+	if err != nil || object.Size() <= git_held_maximum {
+		return object, err
+	}
+	// A loose object is whole, and go-git streams it.
+	if _, packed := object.(*packfile.FSObject); !packed {
+		return object, nil
+	}
+	return &git_patched{EncodedObject: object, store: s}, nil
+}
+
+// packs answers the entries of the store's packs, nil for none, and what to
+// call once done with them.
+func (s *git_large) packs() (*git_stored, func()) {
+	if !s.kept {
+		stored := git_stored_open(s.Storage)
+		if stored == nil {
+			return nil, func() {}
+		}
+		return stored, stored.close
+	}
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if !s.read {
+		s.stored = git_stored_open(s.Storage)
+		s.read = true
+	}
+	return s.stored, func() {}
+}
+
+// Close releases the packs' entries the store read, then the store.
+func (s *git_large) Close() error {
+	s.lock.Lock()
+	if s.stored != nil {
+		s.stored.close()
+	}
+	s.stored, s.read = nil, false
+	s.lock.Unlock()
+	return s.Storage.Close()
+}
+
+// git_bind has the reads of storage's objects over git_held_maximum stop once
+// ctx ends: a builtin's, so its call's timeout stops the builtin.
+func git_bind(storage storer.EncodedObjectStorer, ctx context.Context) {
+	if wrapped, ok := storage.(*git_storage); ok {
+		storage = wrapped.Storer
+	}
+	if large, ok := storage.(*git_large); ok {
+		large.context = ctx
+	}
+}
+
+// git_unwrap answers go-git's own store under storage's wrappers, or nil for a
+// store of another kind.
+func git_unwrap(storage storer.Storer) *filesystem.Storage {
+	if wrapped, ok := storage.(*git_storage); ok {
+		storage = wrapped.Storer
+	}
+	if large, ok := storage.(*git_large); ok {
+		return large.Storage
+	}
+	store, _ := storage.(*filesystem.Storage)
+	return store
+}
+
+// git_patched is an object over git_held_maximum. One a pack holds as a delta
+// is read by applying the delta to its base as the object is read, the base
+// resolved once into memory or a temporary file and read where each copy
+// names (git_chain): linear in the object and its bases however the copies
+// are ordered. go-git's own stream of it went back to the start of its base
+// at every copy from before where the last ended, so a pushed delta of
+// one-byte copies alternating between two ends of a large base cost a core
+// minutes for a page showing the file, and hours for its download, with the
+// base held whole meanwhile.
+type git_patched struct {
+	plumbing.EncodedObject
+	store *git_large
+}
+
+func (o *git_patched) Reader() (io.ReadCloser, error) {
+	stored, done := o.store.packs()
+	if stored == nil {
+		return o.EncodedObject.Reader()
+	}
+	entry, found := stored.entry(o.Hash())
+	if !found || (entry.Type != plumbing.OFSDeltaObject && entry.Type != plumbing.REFDeltaObject) {
+		done()
+		return o.EncodedObject.Reader()
+	}
+	chain := &git_chain{context: o.store.context, stored: stored, files: o.store.Storage.Filesystem()}
+	reader, size, err := chain.open(o.Hash(), 0)
+	if err == nil && size != o.Size() {
+		reader.Close()
+		err = fmt.Errorf("%s resolves to %d bytes, not the %d its store holds", o.Hash(), size, o.Size())
+	}
+	if err != nil {
+		done()
+		return nil, err
+	}
+	return &git_closing{Reader: reader, close: func() error {
+		reader.Close()
+		done()
+		return nil
+	}}, nil
+}
+
+// git_closing is a reader with a close of its own.
+type git_closing struct {
+	io.Reader
+	close func() error
+}
+
+func (c *git_closing) Close() error {
+	return c.close()
+}
+
+// git_chain_maximum is the longest chain of deltas git_chain follows to an
+// object's root; git writes none longer than 4095.
+const git_chain_maximum = 4096
+
+// git_chain reads objects of a repository from its packs (stored) and its
+// loose files, each delta applied as it is read (git_patcher) to its base
+// resolved first. It goes through no go-git store: a kept store serves one
+// goroutine at a time, and a read runs beside the lookups of the store it
+// came from.
+type git_chain struct {
+	context context.Context
+	stored  *git_stored
+	files   billy.Filesystem
+}
+
+// open answers a reader of the object hash, and its size. depth is how many
+// deltas lead to it.
+func (c *git_chain) open(hash plumbing.Hash, depth int) (io.ReadCloser, int64, error) {
+	if depth > git_chain_maximum {
+		return nil, 0, fmt.Errorf("%s is past a chain of %d deltas", hash, git_chain_maximum)
+	}
+	entry, found := c.stored.entry(hash)
+	if !found {
+		return c.loose(hash)
+	}
+	switch entry.Type {
+	case plumbing.CommitObject, plumbing.TreeObject, plumbing.BlobObject, plumbing.TagObject:
+		inflated, err := git_inflate(entry)
+		if err != nil {
+			return nil, 0, err
+		}
+		return &git_closing{Reader: io.LimitReader(inflated, entry.Size), close: inflated.Close}, entry.Size, nil
+	case plumbing.OFSDeltaObject, plumbing.REFDeltaObject:
+		// The base first, so each delta along the chain holds nothing open
+		// until its base is whole.
+		base, err := c.base(entry.Base, depth+1)
+		if err != nil {
+			return nil, 0, err
+		}
+		inflated, err := git_inflate(entry)
+		if err != nil {
+			base.release()
+			return nil, 0, err
+		}
+		patcher := &git_patcher{context: c.context, delta: bufio.NewReaderSize(io.LimitReader(inflated, entry.Size), 64<<10), base: base.reader, release: func() {
+			inflated.Close()
+			base.release()
+		}}
+		source, err := git_varint(patcher.delta)
+		if err == nil && source != uint64(base.size) {
+			err = packfile.ErrInvalidDelta
+		}
+		target, failure := git_varint(patcher.delta)
+		if err == nil {
+			err = failure
+		}
+		if err != nil || target > math.MaxInt64 {
+			patcher.Close()
+			return nil, 0, fmt.Errorf("the delta of %s: %w", hash, errors.Join(err, packfile.ErrInvalidDelta))
+		}
+		patcher.size, patcher.left = source, target
+		return patcher, int64(target), nil
+	}
+	return nil, 0, fmt.Errorf("%s is stored as an entry of type %d", hash, int(entry.Type))
+}
+
+// git_inflate answers a reader of a pack entry's content.
+func git_inflate(entry pack.Entry) (io.ReadCloser, error) {
+	raw, err := entry.Open()
+	if err != nil {
+		return nil, err
+	}
+	return zlib.NewReader(raw)
+}
+
+// loose answers a reader of the loose object hash, and its size.
+func (c *git_chain) loose(hash plumbing.Hash) (io.ReadCloser, int64, error) {
+	name := hash.String()
+	file, err := c.files.Open(c.files.Join("objects", name[:2], name[2:]))
+	if err != nil {
+		return nil, 0, fmt.Errorf("%s: %w", hash, plumbing.ErrObjectNotFound)
+	}
+	reader, err := objfile.NewReader(file)
+	if err != nil {
+		file.Close()
+		return nil, 0, err
+	}
+	_, size, err := reader.Header()
+	if err != nil {
+		reader.Close()
+		file.Close()
+		return nil, 0, err
+	}
+	return &git_closing{Reader: io.LimitReader(reader, size), close: func() error {
+		reader.Close()
+		return file.Close()
+	}}, size, nil
+}
+
+// git_base is an object a delta copies from, readable where each copy names.
+type git_base struct {
+	reader  io.ReaderAt
+	size    int64
+	release func()
+}
+
+// base resolves the object hash for a delta to copy from: into memory when it
+// is no larger than git_held_maximum, into a temporary file when it is.
+func (c *git_chain) base(hash plumbing.Hash, depth int) (git_base, error) {
+	reader, size, err := c.open(hash, depth)
+	if err != nil {
+		return git_base{}, err
+	}
+	defer reader.Close()
+	source := &git_cancellable{context: c.context, reader: reader}
+	if size <= git_held_maximum {
+		data := make([]byte, size)
+		if _, err := io.ReadFull(source, data); err != nil {
+			return git_base{}, fmt.Errorf("the base %s: %w", hash, err)
+		}
+		return git_base{reader: bytes.NewReader(data), size: size, release: func() {}}, nil
+	}
+	file, err := os.CreateTemp("", "git-base-")
+	if err != nil {
+		return git_base{}, err
+	}
+	release := func() {
+		file.Close()
+		os.Remove(file.Name())
+	}
+	if copied, err := io.Copy(file, source); err != nil || copied != size {
+		release()
+		return git_base{}, fmt.Errorf("the base %s: %d of %d bytes: %w", hash, copied, size, errors.Join(err, packfile.ErrInvalidDelta))
+	}
+	return git_base{reader: file, size: size, release: release}, nil
+}
+
+// git_cancellable is a reader that stops once its context ends.
+type git_cancellable struct {
+	context context.Context
+	reader  io.Reader
+}
+
+func (c *git_cancellable) Read(buffer []byte) (int, error) {
+	if err := c.context.Err(); err != nil {
+		return 0, err
+	}
+	return c.reader.Read(buffer)
+}
+
+// git_varint reads a size as a delta's header writes it: seven bits a byte,
+// the lowest first.
+func git_varint(reader io.ByteReader) (uint64, error) {
+	var value uint64
+	for shift := uint(0); shift < 64; shift += 7 {
+		b, err := reader.ReadByte()
+		if err != nil {
+			return 0, packfile.ErrInvalidDelta
+		}
+		value |= uint64(b&0x7f) << shift
+		if b&0x80 == 0 {
+			return value, nil
+		}
+	}
+	return 0, packfile.ErrInvalidDelta
+}
+
+// git_patcher is a delta applied to its base as its result is read: each copy
+// read from the base where it names, each insert from the delta, the context
+// looked at before each instruction.
+type git_patcher struct {
+	context   context.Context
+	delta     *bufio.Reader
+	base      io.ReaderAt
+	release   func()
+	size      uint64 // the base's
+	left      uint64 // of the result, still to come
+	copying   uint64 // of the current copy, still to come
+	from      uint64 // where in the base the copy goes on
+	inserting uint64 // of the current insert, still to come
+	failed    error
+}
+
+func (p *git_patcher) Read(buffer []byte) (int, error) {
+	written := 0
+	for written < len(buffer) && p.failed == nil {
+		switch {
+		case p.copying > 0:
+			n := int(min(uint64(len(buffer)-written), p.copying))
+			read, err := p.base.ReadAt(buffer[written:written+n], int64(p.from))
+			written += read
+			p.copying -= uint64(read)
+			p.from += uint64(read)
+			if read < n {
+				p.failed = errors.Join(err, packfile.ErrInvalidDelta)
+			}
+		case p.inserting > 0:
+			n := int(min(uint64(len(buffer)-written), p.inserting))
+			read, err := io.ReadFull(p.delta, buffer[written:written+n])
+			written += read
+			p.inserting -= uint64(read)
+			if err != nil {
+				p.failed = errors.Join(err, packfile.ErrInvalidDelta)
+			}
+		case p.left == 0:
+			// Every byte of the delta is spent once its result is whole.
+			if _, err := p.delta.ReadByte(); err != io.EOF {
+				p.failed = packfile.ErrInvalidDelta
+			} else {
+				p.failed = io.EOF
+			}
+		default:
+			if err := p.context.Err(); err != nil {
+				p.failed = err
+			} else {
+				p.failed = p.next()
+			}
+		}
+	}
+	if written > 0 {
+		return written, nil
+	}
+	return 0, p.failed
+}
+
+// next reads the delta's next instruction.
+func (p *git_patcher) next() error {
+	command, err := p.delta.ReadByte()
+	if err != nil {
+		return packfile.ErrInvalidDelta
+	}
+	if command&0x80 == 0 {
+		if command == 0 || uint64(command) > p.left {
+			return packfile.ErrInvalidDelta
+		}
+		p.inserting = uint64(command)
+		p.left -= p.inserting
+		return nil
+	}
+	var offset, size uint64
+	for i := range 7 {
+		if command&(1<<i) == 0 {
+			continue
+		}
+		b, err := p.delta.ReadByte()
+		if err != nil {
+			return packfile.ErrInvalidDelta
+		}
+		if i < 4 {
+			offset |= uint64(b) << (8 * i)
+		} else {
+			size |= uint64(b) << (8 * (i - 4))
+		}
+	}
+	if size == 0 {
+		size = 0x10000
+	}
+	if size > p.left || offset > p.size || size > p.size-offset {
+		return packfile.ErrInvalidDelta
+	}
+	p.copying, p.from = size, offset
+	p.left -= size
+	return nil
+}
+
+func (p *git_patcher) Close() error {
+	if p.release != nil {
+		p.release()
+		p.release = nil
+	}
+	return nil
 }
 
 // git_held_maximum is the largest object a store reads whole into memory when
@@ -1248,8 +1689,8 @@ func api_git_branches(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	}
 	defer git_close(repo.Storer)
 
-	storage, ok := repo.Storer.(*filesystem.Storage)
-	if !ok {
+	storage := git_unwrap(repo.Storer)
+	if storage == nil {
 		return sl_error(fn, "failed to list branches: unexpected storage")
 	}
 	heads, err := git_heads(storage.Filesystem())
@@ -3308,6 +3749,7 @@ func api_git_blob_content(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 		return sl_error(fn, "failed to open repository: %v", err)
 	}
 	defer git_close(repo.Storer)
+	git_bind(repo.Storer, starlark_context(t))
 
 	hash, err := git_resolve_ref(repo, ref)
 	if err != nil {
@@ -3378,6 +3820,7 @@ func api_git_blob_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 		return sl_error(fn, "failed to open repository: %v", err)
 	}
 	defer git_close(repo.Storer)
+	git_bind(repo.Storer, starlark_context(t))
 
 	hash, err := git_resolve_ref(repo, ref)
 	if err != nil {
@@ -3461,6 +3904,7 @@ func api_git_blob_write(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 		return sl_error(fn, "failed to open repository: %v", err)
 	}
 	defer git_close(repo.Storer)
+	git_bind(repo.Storer, starlark_context(t))
 	hash, err := git_resolve_ref(repo, ref)
 	if err != nil {
 		return sl.None, nil
@@ -5026,11 +5470,23 @@ func api_git_archive(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		return sl_error(fn, "permission denied: repository read required to download an archive")
 	}
 
+	// A signed-out caller of an action is metered by its address, which no
+	// app is told: an app metering them together had any one of them keep
+	// every other waiting.
+	if action, _ := t.Local("action").(*Action); stream == nil && action != nil && principal_caller(t) == nil {
+		key := rate_limit_client_key(action.web)
+		if !rate_limit_git_archive.allow(key) {
+			return sl_error(fn, rate_limit_refuse(rate_limit_git_archive, key, "archives per minute per address"))
+		}
+	}
+
 	repo, err := git_open(owner, app, entity)
 	if err != nil {
 		return sl_error(fn, "failed to open repository: %v", err)
 	}
 	defer git_close(repo.Storer)
+	ctx := starlark_context(t)
+	git_bind(repo.Storer, ctx)
 
 	hash, err := git_resolve_ref(repo, ref)
 	if err != nil {
@@ -5074,16 +5530,15 @@ func api_git_archive(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	}
 
 	mtime := commit.Author.When
-	w := &git_archive_counter{w: dest}
-
-	switch format {
-	case "zip":
-		err = git_archive_write_zip(w, repo.Storer, tree, prefix, mtime)
-	case "tar.gz":
-		err = git_archive_write_targz(w, repo.Storer, tree, prefix, mtime)
-	case "tar.bz2":
-		err = git_archive_write_tarbz2(w, repo.Storer, tree, prefix, mtime)
-	}
+	written, err := git_archive_serve(ctx, dest, git_archive_path(owner, app, entity, *hash, format, prefix), func(w io.Writer) error {
+		switch format {
+		case "zip":
+			return git_archive_write_zip(w, repo.Storer, tree, prefix, mtime)
+		case "tar.gz":
+			return git_archive_write_targz(w, repo.Storer, tree, prefix, mtime)
+		}
+		return git_archive_write_tarbz2(w, repo.Storer, tree, prefix, mtime)
+	})
 	if err != nil && stream != nil {
 		if destination.failed != nil {
 			stream.abandoned = true
@@ -5100,7 +5555,7 @@ func api_git_archive(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		return sl_error(fn, "failed to write archive: %v", err)
 	}
 
-	return sl.MakeInt64(w.n), nil
+	return sl.MakeInt64(written), nil
 }
 
 // git_archive_counter wraps an io.Writer and counts bytes written
@@ -5113,6 +5568,144 @@ func (c *git_archive_counter) Write(p []byte) (int, error) {
 	n, err := c.w.Write(p)
 	c.n += int64(n)
 	return n, err
+}
+
+// git_archive_builds holds a slot for each archive being built, server-wide:
+// a build reads and compresses a whole tree, and archives of other commits,
+// formats or prefixes are each a build of their own, however their callers
+// are metered. Half the processors, one at the least; a build waits for a
+// slot until its call ends. A var so a test can narrow it.
+var git_archive_builds = make(chan struct{}, max(1, runtime.NumCPU()/2))
+
+// git_archive_building holds, for each archive being built, a channel closed
+// when its build ends: a request for one being built waits for it, and is
+// served what it kept.
+var (
+	git_archive_lock     sync.Mutex
+	git_archive_building = map[string]chan struct{}{}
+)
+
+// rate_limit_git_archive meters the archives signed-out callers of an action
+// ask for, six a minute an address: one every ten seconds, as the
+// repositories app metered them all together.
+var rate_limit_git_archive = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 6, window: 60}
+
+// git_archive_path names where git_archive_serve keeps the archive of commit,
+// in format with its entries under prefix, of the repository entity of
+// owner's app: in the owner's part of the app's cache, evicted with the app's
+// own entries, after which a request builds it again. Empty with no cache.
+func git_archive_path(owner *User, app *App, entity string, commit plumbing.Hash, format, prefix string) string {
+	if cache_dir == "" {
+		return ""
+	}
+	digest := sha256.Sum256([]byte(prefix))
+	return filepath.Join(cache_dir, "apps", owner.UID, app.id, "git", "archive", entity, fmt.Sprintf("%s-%s.%s", commit, hex.EncodeToString(digest[:8]), format))
+}
+
+// git_archive_serve writes the archive kept at path to destination, first
+// building it with build and keeping it there when it is not kept, and answers
+// the bytes destination took. An archive is built once at a time, and no more
+// at once than git_archive_builds holds. A build goes on to be kept when
+// destination fails part way, whose failure is then the answer; ctx ending
+// ends it. A path of "" keeps nothing.
+func git_archive_serve(ctx context.Context, destination io.Writer, path string, build func(io.Writer) error) (int64, error) {
+	if path != "" {
+		for {
+			if file, err := os.Open(path); err == nil {
+				cache_used(path)
+				written, err := io.Copy(destination, file)
+				file.Close()
+				return written, err
+			}
+			git_archive_lock.Lock()
+			building, busy := git_archive_building[path]
+			if !busy {
+				git_archive_building[path] = make(chan struct{})
+			}
+			git_archive_lock.Unlock()
+			if !busy {
+				break
+			}
+			select {
+			case <-building:
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
+		}
+		defer func() {
+			git_archive_lock.Lock()
+			close(git_archive_building[path])
+			delete(git_archive_building, path)
+			git_archive_lock.Unlock()
+		}()
+	}
+
+	select {
+	case git_archive_builds <- struct{}{}:
+		defer func() { <-git_archive_builds }()
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+
+	tee := &git_archive_tee{context: ctx, destination: destination}
+	if path == "" {
+		err := build(tee)
+		if err == nil {
+			err = tee.failed
+		}
+		return tee.written, err
+	}
+	release, err := cache_directory_hold(filepath.Dir(path))
+	if err != nil {
+		return 0, err
+	}
+	temporary := fmt.Sprintf("%s.%s.partial", path, uid())
+	file, err := os.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	release()
+	if err != nil {
+		return 0, err
+	}
+	kept := &cache_tee{file: file, temporary: temporary, target: path}
+	tee.file = file
+	err = build(tee)
+	kept.finish(err == nil)
+	if err == nil {
+		err = tee.failed
+	}
+	return tee.written, err
+}
+
+// git_archive_tee is an archive being built, written to the file it is kept
+// in, when there is one, and to the destination it is served to, which once it
+// fails is written to no more while the build goes on.
+type git_archive_tee struct {
+	context     context.Context
+	file        *os.File
+	destination io.Writer
+	written     int64 // what destination took
+	failed      error // why destination took no more
+}
+
+func (w *git_archive_tee) Write(data []byte) (int, error) {
+	if err := w.context.Err(); err != nil {
+		return 0, err
+	}
+	if w.file != nil {
+		if _, err := w.file.Write(data); err != nil {
+			return 0, err
+		}
+	}
+	if w.failed == nil {
+		n, err := w.destination.Write(data)
+		w.written += int64(n)
+		if err != nil {
+			w.failed = err
+			if w.file == nil {
+				return n, err
+			}
+		}
+	}
+	return len(data), nil
 }
 
 // git_tree_files visits each file under tree with its path, as go-git's file
@@ -7492,11 +8085,8 @@ func git_thin_candidate(ctx context.Context, storage storer.Storer, selection *g
 // holding anything more is never sent: an object the references no longer
 // reach may be one its owner meant to be rid of.
 func git_pack_whole(storage storer.Storer, objects []plumbing.Hash) *os.File {
-	if wrapped, ok := storage.(*git_storage); ok {
-		storage = wrapped.Storer
-	}
-	store, ok := storage.(*filesystem.Storage)
-	if !ok || len(objects) == 0 {
+	store := git_unwrap(storage)
+	if store == nil || len(objects) == 0 {
 		return nil
 	}
 	found := git_packs(store.Filesystem().Root())
@@ -7604,11 +8194,8 @@ type git_stored_place struct {
 // of every object cost each fetch some 390 bytes an object, ten megabytes for
 // core's history.
 func git_stored_open(storage storer.Storer) *git_stored {
-	if wrapped, ok := storage.(*git_storage); ok {
-		storage = wrapped.Storer
-	}
-	store, ok := storage.(*filesystem.Storage)
-	if !ok {
+	store := git_unwrap(storage)
+	if store == nil {
 		return nil
 	}
 	found := git_packs(store.Filesystem().Root())
@@ -8569,7 +9156,7 @@ func git_repack(repo_path string) error {
 	// On a filesystem that flushes what it writes before the repack deletes
 	// what that replaces (git_durable).
 	durable := git_durable{Filesystem: git_live{Filesystem: osfs.New(repo_path)}, root: repo_path}
-	repo, err := git.Open(filesystem.NewStorageWithOptions(durable, cache.NewObjectLRUDefault(), filesystem.Options{LargeObjectThreshold: git_held_maximum}), nil)
+	repo, err := git.Open(git_large_open(durable, filesystem.Options{LargeObjectThreshold: git_held_maximum}), nil)
 	if err != nil {
 		return err
 	}
@@ -9340,22 +9927,28 @@ const git_push_pack = "push.pack"
 // git_spool takes a push's pack whole into its staging directory, off the
 // network, before the owner's push lock is taken (git_receive_pack): taken
 // first, a client sending a byte a minute held the lock, and with it every
-// push and repository deletion of the owner's, for as long as it liked. While
-// they arrive the bytes count against account's storage, as an upload's do
-// (multipart_inflight), and the spool is refused once the account's bytes in
-// flight pass budget, when budget is positive: pushes spooling at once cannot
-// each take the whole of it. The caller closes the file.
-func git_spool(pack io.Reader, staging, account string, budget int64) (*os.File, error) {
+// push and repository deletion of the owner's, for as long as it liked. From
+// when they arrive until the staging directory is removed the bytes count
+// against account's storage, as an upload's do (multipart_inflight), and the
+// spool is refused once the account's bytes in flight pass budget, when budget
+// is positive: pushes spooling at once, or staged and waiting for the lock,
+// cannot each take the whole of it. It answers the bytes it counted, which the
+// caller gives back where it removes the staging directory; a spool that fails
+// removes what it wrote and gives them back itself. The caller closes the file.
+func git_spool(pack io.Reader, staging, account string, budget int64) (*os.File, int64, error) {
 	file, err := os.OpenFile(filepath.Join(staging, git_push_pack), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0644)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	copied := int64(0)
-	defer func() {
+	fail := func(failure error) (*os.File, int64, error) {
+		file.Close()
+		os.Remove(file.Name())
 		if account != "" {
 			multipart_inflight_add(account, -copied)
 		}
-	}()
+		return nil, 0, failure
+	}
 	buffer := make([]byte, 32<<10)
 	for {
 		n, err := pack.Read(buffer)
@@ -9364,28 +9957,27 @@ func git_spool(pack io.Reader, staging, account string, budget int64) (*os.File,
 			if account != "" {
 				multipart_inflight_add(account, int64(n))
 				if budget > 0 && multipart_inflight_total(account) > budget {
-					file.Close()
-					return nil, &git_refusal{reason: "push exceeds the storage available to this account"}
+					return fail(&git_refusal{reason: "push exceeds the storage available to this account"})
 				}
 			}
 			if _, failure := file.Write(buffer[:n]); failure != nil {
-				file.Close()
-				return nil, failure
+				return fail(failure)
 			}
 		}
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			file.Close()
-			return nil, err
+			return fail(err)
 		}
 	}
 	if copied == 0 {
-		file.Close()
-		return nil, packfile.ErrEmptyPackfile
+		return fail(packfile.ErrEmptyPackfile)
 	}
-	return file, nil
+	if account == "" {
+		return file, 0, nil
+	}
+	return file, copied, nil
 }
 
 // git_receive readies a push's pack, spooled into its staging directory by
@@ -9435,6 +10027,9 @@ func git_index(file *os.File, repo_path string, meter git_meter) (index *idxfile
 	if err != nil {
 		return nil, err
 	}
+	if count > git_entries_maximum {
+		return nil, &git_refusal{reason: fmt.Sprintf("the pack holds %d entries, over the %d limit", count, git_entries_maximum)}
+	}
 	//
 	// It also checks what go-git's storage-free parse does not, and git does:
 	// each entry's type, and that its content inflates to the size it
@@ -9444,15 +10039,20 @@ func git_index(file *os.File, repo_path string, meter git_meter) (index *idxfile
 	// goes to, panics on type 0; a short entry is left to that parse, and the
 	// scan goes on past it so that such an entry later still refuses the push.
 	scan := meter
-	referenced := map[plumbing.Hash]struct{}{}
+	// The base size each reference delta declares, by the base it names.
+	referenced := map[plumbing.Hash]uint64{}
 	var candidates []plumbing.Hash
 	var short error
-	// What each entry resolves to, by where it starts, for git_resolving.
-	sizes := map[int64]int64{}
+	// What each entry resolves to, in the order the entries start, for
+	// git_resolving.
+	var sizes []git_entry_size
 	var resolved int64
 	for range count {
 		header, err := scanner.NextObjectHeader()
 		if err != nil {
+			return nil, err
+		}
+		if err := scan.entry(); err != nil {
 			return nil, err
 		}
 		var content io.Writer = io.Discard
@@ -9462,15 +10062,9 @@ func git_index(file *os.File, repo_path string, meter git_meter) (index *idxfile
 			if err := scan.charge(header.Length); err != nil {
 				return nil, err
 			}
-			sizes[header.Offset] = header.Length
+			sizes = append(sizes, git_entry_size{offset: header.Offset, size: header.Length})
 			resolved += header.Length
 		case plumbing.OFSDeltaObject, plumbing.REFDeltaObject:
-			if header.Type == plumbing.REFDeltaObject {
-				if _, found := referenced[header.Reference]; !found {
-					referenced[header.Reference] = struct{}{}
-					candidates = append(candidates, header.Reference)
-				}
-			}
 			if header.Length > git_delta_maximum {
 				return nil, &git_refusal{reason: fmt.Sprintf("the pack holds a delta of %d bytes, over the %d limit", header.Length, git_delta_maximum)}
 			}
@@ -9496,10 +10090,21 @@ func git_index(file *os.File, repo_path string, meter git_meter) (index *idxfile
 			if base > uint64(git_delta_maximum) || result > uint64(git_delta_maximum) {
 				return nil, &git_refusal{reason: fmt.Sprintf("the pack holds a delta of a %d byte object onto a %d byte one, over the %d limit", result, base, git_delta_maximum)}
 			}
+			// The base a reference delta names may be a repository object of
+			// any size, read whole by the parse: what each declares is checked
+			// against it below, before it is read.
+			if header.Type == plumbing.REFDeltaObject {
+				if declared, found := referenced[header.Reference]; !found {
+					referenced[header.Reference] = base
+					candidates = append(candidates, header.Reference)
+				} else if declared != base {
+					return nil, &git_refusal{reason: fmt.Sprintf("the pack holds deltas onto %s declaring it %d and %d bytes", header.Reference, declared, base)}
+				}
+			}
 			if err := scan.charge(int64(result)); err != nil {
 				return nil, err
 			}
-			sizes[header.Offset] = int64(result)
+			sizes = append(sizes, git_entry_size{offset: header.Offset, size: int64(result)})
 			resolved += int64(result)
 		}
 		if written != header.Length && short == nil {
@@ -9553,6 +10158,14 @@ func git_index(file *os.File, repo_path string, meter git_meter) (index *idxfile
 		if err != nil {
 			return nil, err
 		}
+		// A delta onto an object of another size than it declares can never
+		// apply, and both parses read its base whole before finding so, twice
+		// on the kept path: an entry of a few dozen bytes naming a large file
+		// would cost the file's size in memory. The declared size is held to
+		// git_delta_maximum, so this bounds every base read.
+		if declared := referenced[hash]; uint64(base.Size()) != declared {
+			return nil, &git_refusal{reason: fmt.Sprintf("the pack holds a delta onto %s declaring it %d bytes, which the repository holds as %d", hash, declared, base.Size())}
+		}
 		bases = append(bases, hash)
 		lengths = append(lengths, base.Size())
 		appended += base.Size()
@@ -9582,7 +10195,7 @@ func git_index(file *os.File, repo_path string, meter git_meter) (index *idxfile
 			return nil, err
 		}
 		for i, offset := range offsets {
-			sizes[offset] = lengths[i]
+			sizes = append(sizes, git_entry_size{offset: offset, size: lengths[i]})
 		}
 		resolved += appended
 	}
@@ -9634,9 +10247,16 @@ var git_resolve_factor int64 = 16
 // object once.
 type git_resolving struct {
 	file      *os.File
-	sizes     map[int64]int64
+	sizes     []git_entry_size // in the order the entries start
 	remaining int64
 	resolved  int64 // what the pack's objects resolve to, for the error
+}
+
+// git_entry_size is what the entry of a pack starting at offset resolves to,
+// sixteen bytes an entry.
+type git_entry_size struct {
+	offset int64
+	size   int64
 }
 
 func (r *git_resolving) Read(buffer []byte) (int, error) {
@@ -9644,10 +10264,13 @@ func (r *git_resolving) Read(buffer []byte) (int, error) {
 }
 
 func (r *git_resolving) Seek(offset int64, whence int) (int64, error) {
-	if size, ok := r.sizes[offset]; ok && whence == io.SeekStart {
-		r.remaining -= size
-		if r.remaining < 0 {
-			return 0, fmt.Errorf("resolving the pack's deltas costs over %d times the %d bytes its objects hold", git_resolve_factor, r.resolved)
+	if whence == io.SeekStart {
+		i := sort.Search(len(r.sizes), func(i int) bool { return r.sizes[i].offset >= offset })
+		if i < len(r.sizes) && r.sizes[i].offset == offset {
+			r.remaining -= r.sizes[i].size
+			if r.remaining < 0 {
+				return 0, fmt.Errorf("resolving the pack's deltas costs over %d times the %d bytes its objects hold", git_resolve_factor, r.resolved)
+			}
 		}
 	}
 	return r.file.Seek(offset, whence)
@@ -10972,9 +11595,10 @@ func git_receive_pack(c *gin.Context, repo_path string, reader io.ReadCloser, ow
 	pack := req.Packfile
 	req.Packfile = nil
 	var spooled *os.File
+	var staged int64
 	var refusal error
 	if pack != nil {
-		spooled, refusal = git_spool(pack, staging, account, budget)
+		spooled, staged, refusal = git_spool(pack, staging, account, budget)
 	}
 	landed := time.Now()
 
@@ -10988,12 +11612,14 @@ func git_receive_pack(c *gin.Context, repo_path string, reader io.ReadCloser, ow
 	lock.Lock()
 	defer lock.Unlock()
 	// What is left of the staging directory goes before the lock is let go,
-	// so the next push's measure does not count a pack refused here.
+	// so the next push's measure does not count a pack refused here, and the
+	// staged pack stops counting in flight as it goes.
 	defer func() {
 		if spooled != nil {
 			spooled.Close()
 		}
 		os.RemoveAll(staging)
+		multipart_inflight_add(account, -staged)
 	}()
 	// Measured again under the lock, so a push that waited here behind another
 	// does not spend room the other has just filled. The storage figure

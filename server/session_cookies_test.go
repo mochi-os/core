@@ -13,6 +13,7 @@
 package main
 
 import (
+	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -27,7 +28,7 @@ import (
 // it signs nobody in; the cookie itself is stored nowhere.
 func TestSessionKidSignsNothingIn(t *testing.T) {
 	app, _, _ := web_bearer_env(t)
-	cookie := login_create("bearer-user", "", "")
+	cookie := login_create("bearer-user", "", "", "")
 	if found, _ := db_open("db/sessions.db").exists("select 1 from sessions where code=?", cookie); found {
 		t.Error("the session cookie is stored as it was handed out")
 	}
@@ -84,7 +85,7 @@ func TestSessionUpgradeKeepsCookiesSignedIn(t *testing.T) {
 		t.Fatal("CONTROL: an unhashed session must not be found by its cookie before the step")
 	}
 	// A session made since, already in its stored form.
-	later := login_create("bearer-user", "", "")
+	later := login_create("bearer-user", "", "", "")
 	count := func() int64 {
 		row, _ := sessions.row("select count(*) as n from sessions")
 		return row_int(row, "n")
@@ -149,7 +150,7 @@ func TestSessionUpgradeEndsTheSessionsTokensDisclosed(t *testing.T) {
 	if found, _ := sessions.exists("select 1 from reauthentication where id='proof'"); found {
 		t.Error("THE POINT: a step-up bound to an ended session survived the step")
 	}
-	later := login_create("bearer-user", "", "")
+	later := login_create("bearer-user", "", "", "")
 	if user := user_by_login(later); user == nil || user.UID != "bearer-user" {
 		t.Errorf("a session made after the step signs in %v, want bearer-user", user)
 	}
@@ -418,7 +419,7 @@ func TestCredentialCookieTossedBySiblingIgnored(t *testing.T) {
 	sessions.exec("insert into sessions (user, code, secret, expires, created) values ('owner', ?, 'secret', ?, ?)", session_hash(old), now()+86400, since-5000)
 	// One made since: in a browser it went out prefixed, so a plain copy of it
 	// is the attacker's, tossed with Domain=<parent>.
-	tossed := login_create("attacker", "", "")
+	tossed := login_create("attacker", "", "", "")
 
 	c, w := cookie_request(t, true, &http.Cookie{Name: "session", Value: old})
 	if got := web_cookie_get(c, "session", ""); got != old {
@@ -440,7 +441,7 @@ func TestCredentialCookieTossedBySiblingIgnored(t *testing.T) {
 	}
 
 	// A prefixed session wins over a tossed plain one.
-	mine := login_create("owner", "", "")
+	mine := login_create("owner", "", "", "")
 	c, _ = cookie_request(t, true, &http.Cookie{Name: "session", Value: tossed}, &http.Cookie{Name: "__Host-session", Value: mine})
 	if got := web_cookie_get(c, "session", ""); got != mine {
 		t.Errorf("with both names the browser read %q, want its prefixed session", got)
@@ -488,6 +489,141 @@ func TestCredentialCookieTossedBySiblingIgnored(t *testing.T) {
 		if got := web_cookie_get(c, name, ""); got != "own" {
 			t.Errorf("a browser's prefixed %s read as %q", name, got)
 		}
+	}
+}
+
+// TestSignInKeepsItsHost: a session keeps the host it was issued on, as the
+// sign-in's request named it, without its port and in lower case; issued on
+// a host the server holds no domain for, it makes a whole site another user
+// runs on another host of the same site one beside a host people sign in on.
+func TestSignInKeepsItsHost(t *testing.T) {
+	test_data_directory(t)
+	db_create()
+	users := db_open("db/users.db")
+	users.exec("insert into users (uid, username, methods) values ('u-host', 'host@example.com', 'email')")
+	users.exec("insert into entities (id, private, fingerprint, user, class, name) values ('e-host', '', 'fp-host', 'u-host', 'person', 'Host')")
+	domains := db_open("db/domains.db")
+	domains.exec("insert into domains (domain, verified, created, updated) values ('blog.example.com', 1, 1, 1)")
+	domains.exec("insert into routes (domain, path, method, target, owner, created, updated) values ('blog.example.com', '/', 'app', 'files', 'u-owner', 1, 1)")
+	if site_signin("blog.example.com", "u-owner") {
+		t.Fatal("CONTROL: the site is beside a sign-in host before anyone signed in")
+	}
+
+	sessions := db_open("db/sessions.db")
+	sessions.exec("insert into codes (code, username, expires) values ('HOSTCODE', 'host@example.com', ?)", now()+3600)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "http://Mochi.Example.COM:8080/_/auth/verify", strings.NewReader(`{"code":"HOSTCODE"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	web_login_verify(c)
+	if cookie := cookie_named(w, "session"); w.Code != http.StatusOK || cookie == nil || cookie.Value == "" {
+		t.Fatalf("CONTROL: the sign-in = %d %s", w.Code, w.Body.String())
+	}
+	if row, _ := sessions.row("select host from sessions where user='u-host'"); row_string(row, "host") != "mochi.example.com" {
+		t.Errorf("THE POINT: the session's host = %q, want mochi.example.com", row_string(row, "host"))
+	}
+	if !site_signin("blog.example.com", "u-owner") {
+		t.Error("THE POINT: the site beside mochi.example.com, where a session was issued, is not taken for one beside a sign-in host")
+	}
+}
+
+// TestSessionHostOverTLSIsTheServerName: a session issued over TLS keeps the
+// name the connection was opened for, not a Host header naming another, so a
+// client cannot record a host the certificate's policy never let it reach,
+// and only where a domain or a certificate from domains.conf covers it, as a
+// resumed connection's name passed no policy; one opened for no name keeps
+// none. A plain request's session keeps its Host header, as one through a
+// proxy that ends TLS arrives.
+func TestSessionHostOverTLSIsTheServerName(t *testing.T) {
+	test_data_directory(t)
+	db_create("sessions", "domains")
+	db_open("db/domains.db").exec("insert into domains (domain, verified, tls, created, updated) values ('row.example.com', 1, 1, 1, 1)")
+	original := domains_certs
+	domains_certs = map[string]*tls.Certificate{"mochi.example.com": {}}
+	t.Cleanup(func() { domains_certs = original })
+	cases := []struct {
+		user string
+		host string
+		tls  *tls.ConnectionState
+		want string
+	}{
+		{"u-named", "anything.example.com", &tls.ConnectionState{ServerName: "Mochi.Example.COM"}, "mochi.example.com"},
+		{"u-row", "anything.example.com", &tls.ConnectionState{ServerName: "Row.Example.COM"}, "row.example.com"},
+		{"u-uncovered", "row.example.com", &tls.ConnectionState{ServerName: "zzz.example.com", DidResume: true}, ""},
+		{"u-unnamed", "anything.example.com", &tls.ConnectionState{}, ""},
+		{"u-plain", "Blog.Example.COM:8080", nil, "blog.example.com"},
+	}
+	for _, test := range cases {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", "/_/auth/verify", nil)
+		c.Request.Host, c.Request.TLS = test.host, test.tls
+		login_issue(c, test.user)
+		row, _ := db_open("db/sessions.db").row("select host from sessions where user=?", test.user)
+		if row == nil || row_string(row, "host") != test.want {
+			t.Errorf("THE POINT: %s's session, Host %q over %v, keeps host %v, want %q", test.user, test.host, test.tls, row, test.want)
+		}
+	}
+}
+
+// TestSessionOnAnEngineNameSandboxesNoSite: a session issued over TLS opened
+// for a name an engine answers under a domain with no row of its own - XMPP's
+// room service, rooms.<domain>, and a hosted Bluesky account's handle host -
+// or for any other name no row or certificate from domains.conf covers, as a
+// resumed connection may carry, keeps no host, so anyone with an account
+// cannot sandbox the domain owner's whole site by signing in there. One on a
+// host with no row that a certificate from domains.conf covers still
+// sandboxes it.
+func TestSessionOnAnEngineNameSandboxesNoSite(t *testing.T) {
+	create_xmpp_server_env(t)
+	domains := setup_domains_test_schema()
+	domains.exec("insert or replace into domains (domain, verified, tls, created, updated) values ('example.com', 1, 1, 1, 1)")
+	domains.exec("insert or replace into routes (domain, path, method, target, owner, created, updated) values ('example.com', '/', 'app', 'files', 'u-alice', 1, 1)")
+	db_open("db/users.db").exec("delete from handles where user!='u-alice'")
+	db_user(user_by_uid("u-alice"), "user").exec("insert or replace into accounts (id, type, label, identifier, data, created, verified) values ('b1', 'bluesky', '', 'alice.example.com', '{\"hosted\":true,\"handle\":\"alice\",\"domain\":\"example.com\"}', 1, 1)")
+	site_sessions_forget()
+	if site_signin("example.com", "u-alice") {
+		t.Fatal("CONTROL: alice's whole site is sandboxed before anyone signed in")
+	}
+	sign := func(name string) string {
+		t.Helper()
+		db_open("db/sessions.db").exec("delete from sessions where user='u-bob'")
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", "/_/auth/verify", nil)
+		c.Request.Host = "example.com"
+		c.Request.TLS = &tls.ConnectionState{ServerName: name}
+		login_issue(c, "u-bob")
+		row, _ := db_open("db/sessions.db").row("select host from sessions where user='u-bob'")
+		if row == nil {
+			t.Fatalf("CONTROL: no session issued over %s", name)
+		}
+		return row_string(row, "host")
+	}
+	for _, name := range []string{"rooms.example.com", "alice.example.com"} {
+		if d := domain_certified(name); d == nil || d.Domain != "example.com" {
+			t.Fatalf("CONTROL: %s is not served a certificate under example.com: %v", name, d)
+		}
+	}
+	// An engine's names under the domain, and a name no row or certificate
+	// covers, which a resumed connection may carry past the certificate
+	// policy: none is kept, and none sandboxes alice's site.
+	for _, name := range []string{"rooms.example.com", "alice.example.com", "zzz.example.com"} {
+		if host := sign(name); host != "" {
+			t.Errorf("THE POINT: bob's session over %s keeps host %q, want none", name, host)
+		}
+		if site_signin("example.com", "u-alice") {
+			t.Errorf("THE POINT: bob's sign-in over %s sandboxes alice's whole site at example.com", name)
+		}
+	}
+	// A sign-in host with no row that a certificate from domains.conf
+	// covers still counts.
+	original := domains_certs
+	domains_certs = map[string]*tls.Certificate{"mochi.example.com": {}}
+	t.Cleanup(func() { domains_certs = original })
+	if host := sign("mochi.example.com"); host != "mochi.example.com" {
+		t.Errorf("CONTROL: bob's session over mochi.example.com keeps host %q", host)
+	}
+	if !site_signin("example.com", "u-alice") {
+		t.Error("THE POINT: a sign-in over mochi.example.com, a host with no row, does not sandbox alice's whole site")
 	}
 }
 

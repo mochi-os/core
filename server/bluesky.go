@@ -278,25 +278,27 @@ func bluesky_refresh_session(ctx context.Context, l *linked) error {
 
 // bluesky_client_base is where the client document a request's ceremony names
 // is published, which the remote server fetches: the public URL the owner set
-// for OAuth, else https on the domain the request came by, where it came over
-// HTTPS by a domain the server serves by a row of its own (domain_hosted).
-// Empty for any other request - one by a name a wildcard row matches
-// included, each of which would otherwise have a client key made and kept
-// for it (bluesky_client_key) - and for none, where an account is linked by
-// app password instead. No domain is the server's own: each serves the
-// document naming itself.
+// for OAuth where the request came by its host (server_public_setting), else
+// https on the domain the request came by, where it came over HTTPS by a
+// domain the server serves by a row of its own (domain_hosted). Empty for any
+// other request - one by a name a wildcard row matches included, each of
+// which would otherwise have a client key made and kept for it
+// (bluesky_client_key) - and, with no request, the public URL the owner set
+// or nothing, where an account is linked by app password instead. No domain
+// is the server's own: each serves the document naming itself.
 func bluesky_client_base(c *gin.Context) string {
-	if base := strings.TrimRight(setting_effective("oauth_public_url"), "/"); base != "" {
-		return base
-	}
-	if c == nil || c.Request == nil || c.Request.TLS == nil {
-		return ""
+	if c == nil || c.Request == nil {
+		return server_public_setting("")
 	}
 	host := c.Request.Host
 	if name, _, err := net.SplitHostPort(host); err == nil {
 		host = name
 	}
-	if host = domain_normalise(host); host != "" && domain_hosted(host) {
+	host = domain_normalise(host)
+	if base := server_public_setting(host); base != "" {
+		return base
+	}
+	if host != "" && c.Request.TLS != nil && domain_hosted(host) {
 		return "https://" + host
 	}
 	return ""
@@ -443,9 +445,15 @@ type bluesky_server struct {
 // nonce each host last demanded, kept bluesky_nonce_time: both are filled from
 // addresses a handle's owner chooses, and a sign-in needs no account here, so
 // each is bounded by count as the resolve cache is. When one is full the
-// entries past their time go, and if that frees nothing the whole map does,
-// which costs a fetch or a demanded nonce again and nothing else.
+// entries past their time go (the nonces' go on every insert), and if that
+// frees nothing the whole map does, which costs a fetch or a demanded nonce
+// again and nothing else.
 const bluesky_nonce_time = 10 * time.Minute
+
+// bluesky_nonce_maximum bounds a DPoP nonce kept: servers send tens of
+// characters, and the header could otherwise be as long as the transport
+// takes one.
+const bluesky_nonce_maximum = 512
 
 type bluesky_nonce_entry struct {
 	nonce   string
@@ -504,19 +512,23 @@ func bluesky_authorization(ctx context.Context, user *User, pds string) (*bluesk
 }
 
 // bluesky_nonce_set keeps the nonce a server demanded for its DPoP proofs.
+// One longer than bluesky_nonce_maximum is not kept, so a proof goes without
+// it and the server, demanding it still, fails the request. The entries past
+// their time go on every insert, so a host that never asks again holds none.
 func bluesky_nonce_set(host string, nonce string) {
+	if len(nonce) > bluesky_nonce_maximum {
+		return
+	}
 	bluesky_lock.Lock()
 	defer bluesky_lock.Unlock()
 	now := time.Now()
+	for key, entry := range bluesky_nonces {
+		if !now.Before(entry.expires) {
+			delete(bluesky_nonces, key)
+		}
+	}
 	if _, held := bluesky_nonces[host]; !held && len(bluesky_nonces) >= resolve_cache_maximum {
-		for key, entry := range bluesky_nonces {
-			if !now.Before(entry.expires) {
-				delete(bluesky_nonces, key)
-			}
-		}
-		if len(bluesky_nonces) >= resolve_cache_maximum {
-			bluesky_nonces = map[string]bluesky_nonce_entry{}
-		}
+		bluesky_nonces = map[string]bluesky_nonce_entry{}
 	}
 	bluesky_nonces[host] = bluesky_nonce_entry{nonce: nonce, expires: now.Add(bluesky_nonce_time)}
 }

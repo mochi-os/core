@@ -124,10 +124,15 @@ func create_websub_test_env(t *testing.T) (*User, *App, *websub_calls) {
 	websub_quiet, websub_gather, websub_retries = 300*time.Millisecond, 50*time.Millisecond, []time.Duration{10 * time.Millisecond}
 	rate_limit_websub = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1000, window: 60}
 	rate_limit_webmention = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1000, window: 60}
+	// The checks of subscribers and of mentions' sources are strangers'
+	// requests, every test's from one address to one host.
+	saved_provoked, saved_share := rate_limit_provoked, network_share
+	rate_limit_provoked, network_share = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1000, window: 60}, 1000
 	t.Cleanup(func() {
 		// The subscriptions asked at the hub are checked on goroutines of
 		// their own, whose writes must land before the databases go.
 		websub_settle(t)
+		rate_limit_provoked, network_share = saved_provoked, saved_share
 		websub_caller, webmention_caller = saved_websub, saved_webmention
 		websub_quiet, websub_gather, websub_retries, webmention_delay = saved_quiet, saved_gather, saved_retries, saved_delay
 		apps_lock.Lock()
@@ -217,8 +222,9 @@ func websub_signature(secret string, body string) string {
 // and pushes inside the quiet time join the next; an unsigned or wrongly
 // signed push prompts nothing; a push to a callback that is gone answers
 // gone; unsubscribing tells the hub and ends once it checks; a hub's refusal
-// is kept and not asked again. The callback is on the public URL the owner
-// set, as a subscription is renewed with no request at hand: with none, no
+// is kept and not asked again. The callback is on the domain of the user's
+// hosted account, which a subscription renewed with no request at hand finds
+// again, with no public URL set: with no account and no public URL, no
 // domain being the server's own, nothing is subscribed.
 func TestWebsubSubscriber(t *testing.T) {
 	alice, a, calls := create_websub_test_env(t)
@@ -232,11 +238,11 @@ func TestWebsubSubscriber(t *testing.T) {
 		}
 		return value
 	}
+	networks_database().exec("update actors set deleted=1 where user=?", alice.UID)
 	if subscribe("s0") != sl.False {
-		t.Error("THE POINT: a subscription was asked for with no public URL for its callback")
+		t.Error("THE POINT: a subscription was asked for with no domain for its callback")
 	}
-	setting_set("oauth_public_url", "https://example.com")
-	t.Cleanup(func() { setting_set("oauth_public_url", "") })
+	networks_database().exec("update actors set deleted=0 where user=?", alice.UID)
 	if subscribe("s1") != sl.True {
 		t.Fatal("THE POINT: the subscription was not asked for")
 	}
@@ -362,6 +368,39 @@ func TestWebsubSubscriber(t *testing.T) {
 	networks_development = true
 }
 
+// TestWebsubCallbackDomain: a user's subscriptions have their callbacks on the
+// domain of the user's first hosted account the server still serves, the
+// public URL the owner set standing for that domain only where it names it;
+// with no such account, on the public URL the owner set, else nowhere.
+func TestWebsubCallbackDomain(t *testing.T) {
+	alice, _, _ := create_websub_test_env(t)
+	t.Cleanup(func() { setting_set("oauth_public_url", "") })
+	if base := websub_base(alice); base != "https://example.com" {
+		t.Errorf("THE POINT: with no public URL set = %q, want the account's domain", base)
+	}
+	setting_set("oauth_public_url", "https://a.example:8443")
+	if base := websub_base(alice); base != "https://example.com" {
+		t.Errorf("THE POINT: with a public URL naming another domain = %q, want the account's domain", base)
+	}
+	setting_set("oauth_public_url", "https://example.com:8443/")
+	if base := websub_base(alice); base != "https://example.com:8443" {
+		t.Errorf("with a public URL naming the account's domain = %q, want the public URL", base)
+	}
+	setting_set("oauth_public_url", "")
+	networks_database().exec("insert into actors (id, user, domain, handle, network, created) values ('g1', ?, 'gone.example', 'alice', 'fediverse', 0)", alice.UID)
+	if base := websub_base(alice); base != "https://example.com" {
+		t.Errorf("THE POINT: with an older account on a domain no longer served = %q, want the served one's", base)
+	}
+	networks_database().exec("update actors set deleted=1 where user=?", alice.UID)
+	if base := websub_base(alice); base != "" {
+		t.Errorf("with no account and no public URL = %q, want none", base)
+	}
+	setting_set("oauth_public_url", "https://a.example:8443")
+	if base := websub_base(alice); base != "https://a.example:8443" {
+		t.Errorf("with no account = %q, want the public URL", base)
+	}
+}
+
 // A websub_reader is a feed reader's server subscribing at the hub here: it
 // echoes the hub's challenges when told to and records what it is sent.
 type websub_reader struct {
@@ -418,6 +457,18 @@ func TestWebsubHub(t *testing.T) {
 	}
 	if _, err := api_websub_hub(thread, sl.NewBuiltin("mochi.websub.hub", nil), sl.Tuple{sl.String("https://elsewhere.example/feed"), sl.String("t2")}, nil); err == nil {
 		t.Error("THE POINT: a topic on another server was taken")
+	}
+	// The host of the public URL the owner set is this server's, with a
+	// domain row or none, as mochi.app.address and mochi.server.url name it.
+	setting_set("oauth_public_url", "http://own.example:8081")
+	public, err := api_websub_hub(thread, sl.NewBuiltin("mochi.websub.hub", nil), sl.Tuple{sl.String("http://own.example:8081/feeds/abc/rss?token=t3"), sl.String("t3")}, nil)
+	hostless, refusal := api_websub_hub(thread, sl.NewBuiltin("mochi.websub.hub", nil), sl.Tuple{sl.String("http://:8081/feeds/abc/rss?token=t4"), sl.String("t4")}, nil)
+	setting_set("oauth_public_url", "")
+	if err != nil || public != sl.String("http://own.example:8081/websub") {
+		t.Errorf("THE POINT: a topic on the public URL's host, which has no row = %v %v, want the hub there", public, err)
+	}
+	if refusal == nil {
+		t.Errorf("THE POINT: a topic naming no host was taken, with a public URL set: %v", hostless)
 	}
 	bob := &User{UID: "u-bob"}
 	if _, err := api_websub_hub(create_test_thread(bob, a), sl.NewBuiltin("mochi.websub.hub", nil), sl.Tuple{sl.String(topic), sl.String("t1")}, nil); err == nil {

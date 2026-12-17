@@ -25,9 +25,11 @@ package main
 
 import (
 	"fmt"
+	"net/http"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	sl "go.starlark.net/starlark"
@@ -246,10 +248,18 @@ func handle_available(user *User, domain string, name string, kind string) (stri
 	if parent != "" {
 		// A name under a handle belongs to whoever holds the handle; an
 		// administrator may add one under any handle, as they may take any name.
+		// None is added under a handle being freed (handle_free), which goes
+		// as it ends.
 		held := handle_get(domain, parent)
-		if held == nil || (held.User != user.UID && !user.administrator()) {
+		if held == nil || (held.User != user.UID && !user.administrator()) || handle_releasing(domain, parent) {
 			return domain, name, "parent"
 		}
+	}
+	// A name being freed is held until its freeing ends.
+	if handle_releasing(domain, name) {
+		return domain, name, "taken"
+	}
+	if parent != "" {
 		return domain, name, ""
 	}
 	if !user.administrator() && !domain_owned(user, domain) && handle_counted(user) >= handle_limit() {
@@ -258,19 +268,121 @@ func handle_available(user *User, domain string, name string, kind string) (stri
 	return domain, name, ""
 }
 
+// handle_family is one handle's lock (handle_hold), with how many hold it or
+// wait for it.
+type handle_family struct {
+	sync.Mutex
+	holders int
+}
+
+// handle_families are the locks of the handles held or waited for now, by
+// domain and handle (handle_head), under handle_families_lock. Each goes when
+// its last holder releases it, so the names asked for, refused ones too, keep
+// none for good. handle_freeing are the names being freed (handle_free), by
+// domain and the name itself, under the same lock, each with the freeing
+// that marked it.
+var (
+	handle_families      = map[string]*handle_family{}
+	handle_freeing       = map[string]*handle_freer{}
+	handle_families_lock sync.Mutex
+)
+
+// handle_freer is one freeing of a name (handle_free), as the mark it sets
+// names it: only the freeing that set a mark removes it.
+type handle_freer struct {
+	name string
+}
+
+// handle_head is the key a name's handle is held by (handle_hold): its domain
+// and the handle, for the handle and every name under it.
+func handle_head(domain string, name string) string {
+	if parent := handle_parent(name); parent != "" {
+		name = parent
+	}
+	return domain + "/" + name
+}
+
+// handle_releasing reports whether a name is being freed (handle_free), or
+// the handle it sits under is, which frees every name under it: no name is
+// reserved or given there, and no hosted account made on one, until the
+// freeing ends, so each look it takes finds only the accounts that were there
+// before. A name under a handle being freed alone leaves the handle and the
+// other names under it as they are: its freeing reads and frees that name
+// only. Asked under the handle's lock (handle_hold), under which the mark is
+// set.
+func handle_releasing(domain string, name string) bool {
+	handle_families_lock.Lock()
+	defer handle_families_lock.Unlock()
+	if handle_freeing[domain+"/"+name] != nil {
+		return true
+	}
+	parent := handle_parent(name)
+	return parent != "" && handle_freeing[domain+"/"+parent] != nil
+}
+
+// handle_hold takes the lock a name is reserved, given and released under,
+// and answers its release: the handle's on a domain, for the handle and every
+// name under it, as a name under a handle is judged on the handle
+// (handle_available) and goes with it (handle_delete). A reservation under a
+// handle and the handle's release go one at a time, so none lands under a
+// handle just released, and so do a hosted account's making on a name and the
+// name's release, so none is made on a name just released. Each handle has
+// its own, so only that handle's operations wait, however long one holds it
+// (an account made at the Bluesky directory). Taken after the user's own lock
+// where both are held (handle_reserve, handle_give, and account_hosted_lock
+// where an account is made), and after an identity's hold (plc_hold) where a
+// restore's move reserves or releases a name, or puts the account on it
+// (restore_moving, restore_onto); alone by a
+// release and a deleted user's purge, which let it go before removing the
+// accounts on their names, marking the name as being freed meanwhile
+// (handle_free, handle_releasing); and never two at once, so no two
+// operations each hold one the other waits for. The making of an account
+// waits for its identity's hold under it only for an account it has just
+// made, whose identity no one else holds.
+func handle_hold(domain string, name string) func() {
+	key := handle_head(domain, name)
+	handle_families_lock.Lock()
+	family := handle_families[key]
+	if family == nil {
+		family = &handle_family{}
+		handle_families[key] = family
+	}
+	family.holders++
+	handle_families_lock.Unlock()
+	family.Lock()
+	return func() {
+		family.Unlock()
+		handle_families_lock.Lock()
+		defer handle_families_lock.Unlock()
+		family.holders--
+		if family.holders == 0 {
+			delete(handle_families, key)
+		}
+	}
+}
+
+// handle_checked runs between a reservation's or a gift's checks and its
+// insert, holding its locks; tests hold one there.
+var handle_checked = func() {}
+
 // handle_reserve reserves a name for a user, under the rules above. The
 // user's reservations are made one at a time, so the limit is judged on every
 // name they hold: several requests at once each passed the count before any
 // inserted. A name someone else reserves between the check and the insert is
-// answered as taken.
+// answered as taken, and one under a handle waits for the handle's release
+// (handle_hold), then is answered as parent, as is one under a handle being
+// freed (handle_releasing).
 func handle_reserve(user *User, domain string, name string, kind string) (*handle, error) {
 	held := lock("handles " + user.UID)
 	held.Lock()
 	defer held.Unlock()
+	release := handle_hold(strings.ToLower(strings.TrimSpace(domain)), handle_normalise(name))
+	defer release()
 	domain, name, reason := handle_available(user, domain, name, kind)
 	if reason != "" {
 		return nil, fmt.Errorf("%s", reason)
 	}
+	handle_checked()
 	h := &handle{Domain: domain, Name: name, User: user.UID, Parent: handle_parent(name), Kind: kind, Created: time.Now().Unix()}
 	db := db_open("db/users.db")
 	result, err := db.internal.Exec("insert into handles (domain, name, user, parent, kind, created) values (?, ?, ?, ?, ?, ?) on conflict (domain, name) do nothing", h.Domain, h.Name, h.User, h.Parent, h.Kind, h.Created)
@@ -303,37 +415,229 @@ func handle_release(user *User, domain string, name string) error {
 	return handle_delete(h)
 }
 
+// handle_occupied reports whether a name or a name under it carries a hosted
+// account, which releasing the name removes (handle_free): true where that
+// cannot be read.
+func handle_occupied(domain string, name string) bool {
+	name = handle_normalise(name)
+	var rows []handle
+	if err := db_open("db/users.db").scans(&rows, "select * from handles where domain=? and (name=? or parent=?)", strings.ToLower(strings.TrimSpace(domain)), name, name); err != nil {
+		return true
+	}
+	return len(handle_occupants(rows)) > 0
+}
+
 // handle_delete removes a row, the rows under it, and the hosted accounts on
 // each, for whichever user holds them, one suspended too, whose accounts
 // would otherwise stay on a name someone else may take next. An account that
 // could not be removed keeps every name, to be released again, and says why
-// in its user's language (account_unremoved).
+// in its user's language (account_unremoved). The rows go as handle_free
+// frees them. The row is the one asked for, read again at each look by its
+// holder and when it was reserved: one released since it was read, by
+// another release, a purge or a demotion, is left alone with the names under
+// it and the accounts on them, as whoever reserves the name next holds them.
 func handle_delete(h *handle) error {
-	db := db_open("db/users.db")
-	var rows []handle
-	if err := db.scans(&rows, "select * from handles where domain=? and (name=? or parent=?)", h.Domain, h.Name, h.Name); err != nil {
-		return err
+	return handle_free(h.Domain, h.Name, func(db *DB) ([]handle, bool, error) {
+		var rows []handle
+		if err := db.scans(&rows, "select * from handles where domain=? and name=? and user=? and created=?", h.Domain, h.Name, h.User, h.Created); err != nil {
+			return nil, false, err
+		}
+		if len(rows) == 0 {
+			return nil, true, nil
+		}
+		if h.Parent == "" {
+			var under []handle
+			if err := db.scans(&under, "select * from handles where domain=? and parent=?", h.Domain, h.Name); err != nil {
+				return nil, false, err
+			}
+			rows = append(rows, under...)
+		}
+		return rows, false, nil
+	}, func(db *DB) error {
+		if h.Parent == "" {
+			if err := db.exec_e("delete from handles where domain=? and parent=?", h.Domain, h.Name); err != nil {
+				return err
+			}
+		}
+		return db.exec_e("delete from handles where domain=? and name=? and user=? and created=?", h.Domain, h.Name, h.User, h.Created)
+	})
+}
+
+// handle_vacating runs as handle_free lets a handle's lock go to remove the
+// accounts on its names; tests hold one there.
+var handle_vacating = func() {}
+
+// handle_free frees a handle's names, for a release or a purge, once no
+// hosted account is on any of them. Under the handle's lock (handle_hold),
+// read lists the names whose accounts are to go, or answers that there is
+// nothing to free; where no hosted account of their holders is on any of
+// them, free deletes the names in the same hold, so no name is reserved under
+// the handle, and no account made on one, between that look and their going.
+// Otherwise the accounts are removed with the lock let go, and the names
+// looked at again: removing a Bluesky account waits for its identity's hold
+// (plc_hold), which a restore's move holds while it reserves or releases a
+// name under the handle (restore_moving), so the handle's lock is never held
+// while that hold is waited for. Before it is let go the name is marked as
+// being freed, until this ends (handle_releasing): no account is made on it,
+// nor, for a handle, a name reserved or given under it or an account made on
+// one, meanwhile, so each look finds only accounts that were there at the
+// first, and the freeing ends however fast its holders make them. Another
+// release or purge of the name, finding it marked, goes on beside this one
+// and never waits for it, as removing an account may call an app that
+// releases a name in turn, on this goroutine (account_removed): it marks the
+// name only once no mark stands, and leaves this one's mark for this one to
+// remove. An account that could not be removed, or that is found on its name
+// again once removed, keeps every name, to be freed again, and says why in
+// its user's language (account_unremoved). So does one another removal is
+// removing now - a release or purge beside this one, or mochi.account.remove
+// - which removes each account once (account_hosted_end): this freeing
+// neither waits for that removal nor removes the account again, and, the
+// name still carrying it, frees nothing; it ends refused as being removed
+// (errors.account_removing), to be asked again once that removal has ended.
+func handle_free(domain string, name string, read func(db *DB) ([]handle, bool, error), free func(db *DB) error) error {
+	freer := &handle_freer{name: domain + "/" + name}
+	marked := false
+	unmark := func() {
+		if !marked {
+			return
+		}
+		handle_families_lock.Lock()
+		if handle_freeing[freer.name] == freer {
+			delete(handle_freeing, freer.name)
+		}
+		handle_families_lock.Unlock()
+		marked = false
 	}
-	for _, r := range rows {
-		if holder := user_held(r.User); holder != nil {
-			if err := accounts_hosted_remove(holder, r.Domain, r.Name); err != nil {
-				return account_unremoved(holder, r.Domain+"/"+r.Name, err)
+	defer unmark()
+	removed := map[string]bool{}
+	for {
+		release := handle_hold(domain, name)
+		db := db_open("db/users.db")
+		rows, gone, err := read(db)
+		if err != nil || gone {
+			unmark()
+			release()
+			return err
+		}
+		occupants := handle_occupants(rows)
+		if len(occupants) == 0 {
+			err := free(db)
+			unmark()
+			release()
+			return err
+		}
+		if !marked {
+			handle_families_lock.Lock()
+			if handle_freeing[freer.name] == nil {
+				handle_freeing[freer.name] = freer
+				marked = true
+			}
+			handle_families_lock.Unlock()
+		}
+		release()
+		for _, o := range occupants {
+			if removed[o.id] {
+				return account_unremoved(o.user, o.domain+"/"+o.name, fmt.Errorf("account %s still on its name once removed", o.id))
+			}
+		}
+		handle_vacating()
+		emptied := map[string]bool{}
+		for _, o := range occupants {
+			removed[o.id] = true
+			key := o.user.UID + "/" + o.domain + "/" + o.name
+			if emptied[key] {
+				continue
+			}
+			emptied[key] = true
+			if err := accounts_hosted_remove(o.user, o.domain, o.name); err != nil {
+				return account_unremoved(o.user, o.domain+"/"+o.name, err)
 			}
 		}
 	}
-	db.exec("delete from handles where domain=? and (name=? or parent=?)", h.Domain, h.Name, h.Name)
-	return nil
 }
 
-// handles_purge frees every name a deleted user held, with the accounts on
-// them. The user's own database is going too, so only the registry is touched.
-func handles_purge(uid string) {
+// handle_occupant is a hosted account on a reserved name, with the user whose
+// it is.
+type handle_occupant struct {
+	user   *User
+	domain string
+	name   string
+	id     string
+}
+
+// handle_occupants are the hosted accounts on the names rows lists, of
+// whichever user holds each, one suspended too.
+func handle_occupants(rows []handle) []handle_occupant {
+	var occupants []handle_occupant
+	for _, r := range rows {
+		holder := user_held(r.User)
+		if holder == nil {
+			continue
+		}
+		for _, account := range accounts_hosted(holder, "") {
+			data := account_data(account)
+			if data["domain"] == r.Domain && data["handle"] == r.Name {
+				occupants = append(occupants, handle_occupant{user: holder, domain: r.Domain, name: r.Name, id: row_string(account, "id")})
+			}
+		}
+	}
+	return occupants
+}
+
+// handles_purge frees every name a deleted user held, and the names others
+// hold under their handles with the accounts on those, as a release does
+// (handle_delete): an administrator may add a name under anyone's handle, and
+// one left would sit under no handle, kept under whoever takes the handle
+// next. The user's own accounts went with their database
+// (user_accounts_gone), and a restore that did not finish has none here to
+// end, so for their own names only the registry is touched. An account that
+// could not be removed ends the purge with why, keeping its name and the
+// handle it is under, for the deletion to be tried again.
+func handles_purge(uid string) error {
 	db := db_open("db/users.db")
 	// db_create builds the table at startup; only a users database that never
 	// went through it - a test's, built by hand - lacks it.
-	if present, _ := db.exists("select 1 from sqlite_master where type='table' and name='handles'"); present {
-		db.exec("delete from handles where user=?", uid)
+	if present, _ := db.exists("select 1 from sqlite_master where type='table' and name='handles'"); !present {
+		return nil
 	}
+	for _, h := range handles_user(uid) {
+		if err := handle_purge(h); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// handle_purge frees one name of a deleted user's, as handle_free frees it,
+// so no name is reserved or given under a handle as it goes: a handle with
+// the names others hold under it and their accounts on them. The name is
+// read again under the lock, at each look, and left alone unless it is still
+// the user's: one released and taken by someone else since it was listed is
+// theirs, with the names under it.
+func handle_purge(h handle) error {
+	return handle_free(h.Domain, h.Name, func(db *DB) ([]handle, bool, error) {
+		var current []handle
+		if err := db.scans(&current, "select * from handles where domain=? and name=? and user=?", h.Domain, h.Name, h.User); err != nil {
+			return nil, false, err
+		}
+		if len(current) == 0 {
+			return nil, true, nil
+		}
+		h = current[0]
+		if h.Parent != "" {
+			return nil, false, nil
+		}
+		var rows []handle
+		err := db.scans(&rows, "select * from handles where domain=? and parent=? and user!=?", h.Domain, h.Name, h.User)
+		return rows, false, err
+	}, func(db *DB) error {
+		if h.Parent == "" {
+			if err := db.exec_e("delete from handles where domain=? and parent=?", h.Domain, h.Name); err != nil {
+				return err
+			}
+		}
+		return db.exec_e("delete from handles where domain=? and name=? and user=?", h.Domain, h.Name, h.User)
+	})
 }
 
 // handles_demoted frees the protected role names an administrator held when
@@ -595,10 +899,12 @@ func handle_give(administrator *User, user *User, domain string, name string) (*
 		return nil, "domain", nil
 	}
 	// One at a time with the user's own reservations, as handle_reserve makes
-	// them.
+	// them, and with the release of the handle the name is or sits under.
 	held := lock("handles " + user.UID)
 	held.Lock()
 	defer held.Unlock()
+	release := handle_hold(domain, name)
+	defer release()
 	// The user as they stand now: one deleted, suspended or closing their
 	// account since they were read is refused.
 	switch user = user_held(user.UID); {
@@ -622,6 +928,7 @@ func handle_give(administrator *User, user *User, domain string, name string) (*
 	} else if above := handle_get(domain, parent); above == nil || (above.User != user.UID && !user.administrator()) {
 		return nil, "parent", nil
 	}
+	handle_checked()
 	h := &handle{Domain: domain, Name: name, User: user.UID, Parent: handle_parent(name), Kind: "handle", Created: time.Now().Unix()}
 	result, err := db_open("db/users.db").internal.Exec("insert into handles (domain, name, user, parent, kind, created) values (?, ?, ?, ?, ?, ?) on conflict (domain, name) do nothing", h.Domain, h.Name, h.User, h.Parent, h.Kind, h.Created)
 	if err != nil {
@@ -773,8 +1080,9 @@ func api_handle_reserve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 
 // mochi.handle.release(name, domain="") -> bool: Release a name the caller
 // holds on a domain (an administrator may release any), deleting the hosted
-// accounts on it and the names under it. There is no default domain: an empty
-// one is refused.
+// accounts on it and the names under it, which needs a step-up passed in the
+// same request where any is on it (mochi.user.session.reauthenticate). There
+// is no default domain: an empty one is refused.
 func api_handle_release(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "accounts/write"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -786,6 +1094,11 @@ func api_handle_release(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	name, domain, _, err := handle_arguments(fn, args, kwargs)
 	if err != nil {
 		return sl_error(fn, "%v", err)
+	}
+	// The hosted accounts on it go with it, so it needs the step-up removing
+	// one does (api_account_remove).
+	if !reauthenticated(t) && handle_occupied(domain, name) {
+		return sl_error(fn, "%v", refuse(http.StatusBadRequest, "errors.reauthentication_required", nil))
 	}
 	if err := handle_release(user, domain, name); err != nil {
 		return sl_error(fn, "cannot release handle: %v", err)

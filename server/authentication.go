@@ -82,17 +82,21 @@ type mochi_claims struct {
 const token_purpose_asset = "asset"
 
 // Exchange a login code for a JWT token and login cookie. A native app sends
-// the token of a pending network identity as network (network_login_carry).
+// the token of a pending network identity as network, and the verifier it is
+// bound to as proof (network_login_carry).
 func web_login_verify(c *gin.Context) {
 	var body struct {
 		Code    string `json:"code"`
 		Network string `json:"network"`
+		Proof   string `json:"proof"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
-	network_login_carry(c, body.Network)
+	if !network_login_carry(c, body.Network, body.Proof) {
+		return
+	}
 	if body.Code == "" {
 		respond_error(c, http.StatusBadRequest, "missing_code", "errors.missing_code", nil)
 		return
@@ -121,8 +125,9 @@ func web_login_verify(c *gin.Context) {
 
 	// Refuse if the user has turned email codes off as a login factor.
 	// New signups never have email disabled, so this only blocks an
-	// existing account that explicitly disabled it.
-	if !user_method_allowed(user, "email") {
+	// existing account that explicitly disabled it - but for the opener of a
+	// tripped account, which completes nothing itself (auth_tripped_opener).
+	if !user_method_allowed(user, "email") && !auth_tripped_opener(user) {
 		audit_login_failed(user.Username, rate_limit_client_ip(c), "email_disabled")
 		respond_error(c, http.StatusUnauthorized, "invalid_code", "errors.invalid_code", nil)
 		return
@@ -179,7 +184,9 @@ func auth_remaining_methods(user *User, completed string) []string {
 // auth_remaining_after returns the required factors still outstanding once
 // every method in completed is done: the user's own required factors plus the
 // system email floor, minus completed, in canonical order. A factor no
-// verifier would accept is required of no one (user_method_enforced).
+// verifier would accept is required of no one (user_method_enforced). The
+// opener of a tripped account completes nothing (auth_opened): with it alone
+// done, the authenticator is still outstanding.
 func auth_remaining_after(user *User, completed map[string]bool) []string {
 	required := methods_parse(user.Methods)
 	if auth_method_state("email") == "required" {
@@ -191,6 +198,9 @@ func auth_remaining_after(user *User, completed map[string]bool) []string {
 		if required[m] && !completed[m] && user_method_enforced(user, m) {
 			remaining = append(remaining, m)
 		}
+	}
+	if len(remaining) == 0 && auth_opened(user, completed) {
+		remaining = []string{"totp"}
 	}
 	return remaining
 }
@@ -216,11 +226,23 @@ func user_method_enforced(user *User, method string) bool {
 // (account_failures_tripped): a guessable factor then only completes what an
 // unguessable one began, so an account whose only factor is its authenticator
 // is asked for the emailed code as well, not shut out until the count is
-// forgotten. A set that requires nothing, or already holds an unguessable
-// factor, is left as it is, as it is where the user has turned email codes off.
+// forgotten. Where the user has turned email codes off the code is asked for
+// only as the opener nothing else can be (auth_tripped_opener), and there a
+// set requiring nothing asks for the authenticator after it, as the code opens
+// and does not complete (auth_opened). A set that otherwise requires nothing,
+// or already holds an unguessable factor, is left as it is.
 func auth_tripped_escalate(user *User, required []string) []string {
-	if len(required) == 0 || !user_method_allowed(user, "email") {
-		return required
+	opener := false
+	if !user_method_allowed(user, "email") {
+		if opener = auth_tripped_opener(user); !opener {
+			return required
+		}
+	}
+	if len(required) == 0 {
+		if !opener {
+			return required
+		}
+		required = []string{"totp"}
 	}
 	set := map[string]bool{"email": true}
 	for _, m := range required {
@@ -229,7 +251,7 @@ func auth_tripped_escalate(user *User, required []string) []string {
 		}
 		set[m] = true
 	}
-	if !account_failures_tripped(user.UID) {
+	if !opener && !account_failures_tripped(user.UID) {
 		return required
 	}
 	var out []string
@@ -239,6 +261,45 @@ func auth_tripped_escalate(user *User, required []string) []string {
 		}
 	}
 	return out
+}
+
+// auth_tripped reports whether an account's run of wrong guesses
+// (account_failures_tripped) holds it, so that a guessable factor only
+// completes what an unguessable one began. It holds only where an unguessable
+// factor can begin it: the emailed code the user allows, or opens with
+// (auth_tripped_opener), a passkey or a provider. An account with none of them
+// is left to the account gates' spacing alone, as nothing it holds could let
+// its owner in until the count is forgotten.
+func auth_tripped(user *User) bool {
+	if user == nil || !account_failures_tripped(user.UID) {
+		return false
+	}
+	return user_method_allowed(user, "email") || user_method_usable(user, "passkey") || user_method_usable(user, "oauth") || auth_tripped_opener(user)
+}
+
+// auth_tripped_opener reports whether the emailed code opens a sign-in or a
+// step-up for a user who has turned email codes off: the account has had its
+// run of wrong guesses, the operator allows the codes, no passkey or provider
+// could open it instead, and the authenticator is there to complete it. The
+// code only opens: the authenticator, or another factor the user requires,
+// still completes (auth_tripped_escalate, auth_opened), so it weakens nothing
+// the user chose, where without it nothing they hold lets them in.
+func auth_tripped_opener(user *User) bool {
+	if user == nil || !user_method_disabled(user, "email") || !auth_method_allowed("email") {
+		return false
+	}
+	if user_method_usable(user, "passkey") || user_method_usable(user, "oauth") || !user_method_usable(user, "totp") {
+		return false
+	}
+	return account_failures_tripped(user.UID)
+}
+
+// auth_opened reports whether the factors done are the emailed code alone of
+// a user who has turned email codes off: the opener a tripped account is let
+// in by (auth_tripped_opener), which completes nothing, so the authenticator
+// is still asked for whatever else is required.
+func auth_opened(user *User, completed map[string]bool) bool {
+	return len(completed) == 1 && completed["email"] && user_method_disabled(user, "email")
 }
 
 // auth_remaining_oauth returns the factors still required after an OAuth login.
@@ -257,8 +318,7 @@ func auth_establish_session(c *gin.Context, user *User) {
 	// The address's sign-in limit is left as it is: it counts failed requests
 	// only (rate_limit_login_middleware), and a sign-in to an account of the
 	// caller's own must not forgive failures against someone else's.
-	session := login_create(user.UID, c.ClientIP(), c.GetHeader("User-Agent"))
-	web_cookie_set(c, "session", session)
+	login_issue(c, user.UID)
 	db_open("db/sessions.db").exec("replace into logins (user, last) values (?, ?)", user.UID, now())
 	audit_login(user.Username, rate_limit_client_ip(c))
 	// A sign-in with an account on another network that reached no user yet
@@ -266,8 +326,10 @@ func auth_establish_session(c *gin.Context, user *User) {
 	network_login_apply(c, user)
 }
 
-// auth_complete_login creates a full session and returns session info as JSON.
-// Used by XHR-based login endpoints (email code, passkey, TOTP, MFA).
+// auth_complete_login creates a full session and returns session info as JSON,
+// with whether a pending network identity the login carried joined the user
+// (network_login_answer). Used by XHR-based login endpoints (email code,
+// passkey, TOTP, MFA).
 func auth_complete_login(c *gin.Context, user *User) {
 	auth_establish_session(c, user)
 
@@ -278,6 +340,7 @@ func auth_complete_login(c *gin.Context, user *User) {
 	if user.Identity != nil && user.Identity.Name != "" {
 		response["name"] = user.Identity.Name
 	}
+	network_login_answer(c, response)
 
 	c.JSON(http.StatusOK, response)
 }
@@ -316,12 +379,12 @@ func auth_redirect_login(c *gin.Context, user *User, target string) {
 	target = redirect_local(target)
 	if target == "" {
 		if user.Identity == nil || user.Identity.Name == "" {
-			target = "/login/identity"
+			target = app_login_route("identity")
 		} else {
 			target = "/"
 		}
 	}
-	c.Redirect(http.StatusFound, target)
+	c.Redirect(http.StatusFound, network_login_redirect(c, target))
 }
 
 // auth_create_app_token creates an app-scoped JWT for a session, named as
@@ -402,12 +465,15 @@ func web_auth_totp(c *gin.Context) {
 		Email   string `json:"email"`
 		Code    string `json:"code"`
 		Network string `json:"network"`
+		Proof   string `json:"proof"`
 	}
 	if err := c.ShouldBindJSON(&input); err != nil || input.Email == "" || input.Code == "" {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
-	network_login_carry(c, input.Network)
+	if !network_login_carry(c, input.Network, input.Proof) {
+		return
+	}
 
 	user := user_by_username(input.Email)
 	if user == nil {
@@ -425,8 +491,8 @@ func web_auth_totp(c *gin.Context) {
 	}
 
 	// Past its run of wrong guesses the account takes an authenticator code
-	// only to complete a sign-in an unguessable factor began.
-	if account_failures_tripped(user.UID) && !partial_proven(c, user) {
+	// only to complete a sign-in an unguessable factor began (auth_tripped).
+	if auth_tripped(user) && !partial_proven(c, user) {
 		audit_login_failed(input.Email, rate_limit_client_ip(c), "totp_tripped")
 		respond_error(c, http.StatusForbidden, "email_code_required", "errors.email_code_required", nil)
 		return
@@ -866,12 +932,15 @@ func web_auth_mfa(c *gin.Context) {
 		TotpCode  string   `json:"totp_code"`         // TOTP code for atomic validation
 		Methods   []string `json:"methods,omitempty"` // Multiple methods for atomic validation
 		Network   string   `json:"network"`           // A native app's pending network identity
+		Proof     string   `json:"proof"`             // The verifier that identity is bound to
 	}
 	if err := c.ShouldBindJSON(&input); err != nil {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
-	network_login_carry(c, input.Network)
+	if !network_login_carry(c, input.Network, input.Proof) {
+		return
+	}
 
 	// Load partial session
 	db := db_open("db/sessions.db")
@@ -1344,15 +1413,28 @@ func api_user_totp_setup(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 	}), nil
 }
 
+// authentication_managing answers whether the calling app may change the
+// user's sign-in factors (nil when it holds user/authentication/write), for a
+// call that only sometimes changes them: api_user_totp_verify settles an
+// enrolment only for an app that may, and re-verifies for any that holds
+// user/authentication/sign.
+func authentication_managing(t *sl.Thread, fn *sl.Builtin) error {
+	return require_permission(t, fn, "user/authentication/write")
+}
+
 // mochi.user.totp.verify(code): during setup, verifies the code and marks
 // TOTP enabled (returns bool). When TOTP is already enabled, this is a
 // step-up re-verify: it advances the re-authentication accrual and returns
 // the result dict ({"token": ...} or {"remaining": [...]}), or None on a
 // bad code.
 func api_user_totp_verify(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	if err := require_permission(t, fn, "user/authentication/write"); err != nil {
+	if err := reauthentication_permission(t, fn); err != nil {
 		return sl_error(fn, "%v", err)
 	}
+	// Settling an enrolment changes the user's factors, which only an app
+	// holding user/authentication/write may; the step-up re-verify below
+	// changes none.
+	manage := authentication_managing(t, fn)
 
 	user := principal_caller(t)
 	if user == nil {
@@ -1390,7 +1472,7 @@ func api_user_totp_verify(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 	// Settle an enrolment in flight first, before the step-up branch, so a
 	// re-enrolling user can finish while their existing authenticator stays valid
 	// - a code from the old one falls through and re-authenticates.
-	if pending != "" && totp.Validate(code, pending) {
+	if manage == nil && pending != "" && totp.Validate(code, pending) {
 		proven = true
 		db.exec("update totp set secret=?, verified=1, pending='' where user=?", pending, user.UID)
 		audit_authentication_changed(user.Username, "totp_enabled")
@@ -1408,7 +1490,7 @@ func api_user_totp_verify(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 		// does, and past the same run of them the authenticator only
 		// completes a step-up the emailed code began, which the required
 		// set then asks for (reauthentication_required).
-		if account_failures_tripped(user.UID) && !reauthentication_proven(user, reauthentication_session(t)) {
+		if auth_tripped(user) && !reauthentication_proven(user, reauthentication_session(t)) {
 			return sl.None, nil
 		}
 		if !totp_claim(db, user.UID, code, secret) {
@@ -1423,6 +1505,9 @@ func api_user_totp_verify(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 	// enrolment that began before the pending column existed. Completing it the
 	// old way keeps a user who was mid-setup across the upgrade from having to
 	// start again.
+	if manage != nil {
+		return sl_error(fn, "%v", manage)
+	}
 	if !totp_claim(db, user.UID, code, secret) {
 		return sl.False, nil
 	}
@@ -1488,12 +1573,15 @@ func web_recovery_login(c *gin.Context) {
 		Username string `json:"username"`
 		Code     string `json:"code"`
 		Network  string `json:"network"`
+		Proof    string `json:"proof"`
 	}
 	if err := c.ShouldBindJSON(&input); err != nil {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
-	network_login_carry(c, input.Network)
+	if !network_login_carry(c, input.Network, input.Proof) {
+		return
+	}
 
 	// Normalize code (remove dashes, case-sensitive)
 	code := strings.ReplaceAll(input.Code, "-", "")
@@ -1503,9 +1591,15 @@ func web_recovery_login(c *gin.Context) {
 	row, _ := db.row("select uid from users where username=?", address)
 	user_id := row_string(row, "uid")
 
-	// Past its run of wrong guesses the account takes no recovery code: it
-	// signs in with an unguessable factor, which clears the count.
-	if account_failures_tripped(user_id) {
+	// Past its run of wrong guesses the account takes a recovery code only to
+	// complete a sign-in an unguessable factor began (auth_tripped). An
+	// address with no account here, or a suspended one's, is judged on the
+	// count alone.
+	tripped := account_failures_tripped(user_id)
+	if held := user_by_uid(user_id); held != nil {
+		tripped = auth_tripped(held) && !partial_proven(c, held)
+	}
+	if tripped {
 		audit_login_failed(input.Username, rate_limit_client_ip(c), "recovery_tripped")
 		respond_error(c, http.StatusForbidden, "email_code_required", "errors.email_code_required", nil)
 		return

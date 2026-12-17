@@ -878,6 +878,146 @@ func TestMastodonStatuses(t *testing.T) {
 	}
 }
 
+// TestMastodonLinksWhereTheAppAnswers: the feed a post came from and a direct
+// message's conversation are linked where the app keeping them answers on the
+// account's domain: under the app's own path with no route, at the domain's
+// root under a route over the whole of it to the app, and left out, the
+// fields kept empty, under a route to another app, where a direct message's
+// uri and a Lemmy private message's ap_id, which a client keys messages on,
+// are the tag URI minted on the domain for the message. A hashtag, in a post's
+// content, its tags or a search, is linked nowhere, since feeds has no page
+// for one: its Tag's url is there and empty.
+func TestMastodonLinksWhereTheAppAnswers(t *testing.T) {
+	alice, _ := create_mastodon_test_env(t)
+	apps_lock.Lock()
+	apps["feeds1"].internal.Paths = []string{"feeds"}
+	apps["chat1"].internal.Paths = []string{"chat"}
+	apps["people1"] = &App{id: "people1", internal: &AppVersion{Paths: []string{"people"}}}
+	apps_lock.Unlock()
+	resolution_invalidate()
+	t.Cleanup(func() {
+		apps_lock.Lock()
+		delete(apps, "people1")
+		apps_lock.Unlock()
+	})
+	row, _ := db_user(alice, "user").row("select * from accounts where id='f1'")
+	s := mastodon_session_for(alice, row)
+	if s == nil {
+		t.Fatal("no session for the account")
+	}
+	lemmy := &lemmy_session{user: alice, row: row, account: "f1", handle: "alice", domain: "example.com", actor: s.actor}
+	token := mastodon_token(t, alice, "read")
+	post := map[string]any{"id": "p1", "feed": "feed1", "feed_name": "Feed", "fingerprint": "fpfeed1", "created": now(), "body": "Hello #Mochi", "format": "markdown",
+		"data": map[string]any{}, "tags": []any{map[string]any{"label": "#cats"}}, "copies": []any{}, "attachments": []any{}}
+	message := map[string]any{"id": "m1", "chat": "chat9", "member": "e-alice", "name": "Alice", "body": "Hi", "created": now(), "remote": "", "mine": true}
+	check := func(when string, feeds string, chat string) {
+		t.Helper()
+		status := mastodon_post(s, post)
+		content, _ := status["content"].(string)
+		if !strings.Contains(content, "#Mochi") || strings.Contains(content, "href") {
+			t.Errorf("THE POINT: %s, the hashtag in the content = %s, want it as plain text", when, content)
+		}
+		tags := mastodon_items(status["tags"])
+		if len(tags) != 2 || tags[0]["name"] != "mochi" || tags[1]["name"] != "cats" {
+			t.Errorf("%s, the status's tags = %v, want mochi and cats", when, tags)
+		}
+		for _, tag := range tags {
+			if url, present := tag["url"]; !present || url != "" {
+				t.Errorf("THE POINT: %s, the tag %v has url %v (present %v), want it there and empty", when, tag["name"], url, present)
+			}
+		}
+		page := ""
+		if feeds != "" {
+			page = feeds + "/fpfeed1"
+		}
+		if account := mastodon_map(status["account"]); account["url"] != page || account["group"] != true {
+			t.Errorf("THE POINT: %s, the feed's account url = %v, want %q", when, account["url"], page)
+		}
+		_, found := mastodon_request(t, token, "GET", "/api/v2/search?q=%23cats&type=hashtags", nil)
+		hashtags := mastodon_items(mastodon_map(found)["hashtags"])
+		if len(hashtags) != 1 || hashtags[0]["name"] != "cats" {
+			t.Fatalf("%s, the hashtags a search finds = %v, want cats", when, hashtags)
+		}
+		if url, present := hashtags[0]["url"]; !present || url != "" {
+			t.Errorf("THE POINT: %s, the hashtag a search finds has url %v (present %v), want it there and empty", when, url, present)
+		}
+		// A message with no page on the domain has the tag URI minted there
+		// for its own id, as a post with none has (mastodon_permanent); one
+		// with a page has its place in its conversation, its own as well.
+		conversation := "tag:example.com,2026:message:m1"
+		if chat != "" {
+			conversation = chat + "/chat9#m1"
+		}
+		if direct := mastodon_direct_status(nil, s, message); direct["uri"] != conversation {
+			t.Errorf("THE POINT: %s, the direct status's uri = %v, want %q", when, direct["uri"], conversation)
+		}
+		if view := mastodon_map(lemmy_message_view(lemmy, message)["private_message"]); view["ap_id"] != conversation {
+			t.Errorf("THE POINT: %s, the private message's ap_id = %v, want %q", when, view["ap_id"], conversation)
+		}
+	}
+	check("with no route", "https://example.com/feeds", "https://example.com/chat")
+	if _, err := route_create("example.com", "/", "app", "feeds1", "", alice.UID, 0); err != nil {
+		t.Fatal(err)
+	}
+	check("under a route over the whole domain to feeds", "https://example.com", "")
+	if err := route_update("example.com", "/", map[string]any{"target": "chat1"}); err != nil {
+		t.Fatal(err)
+	}
+	check("under a route over the whole domain to chat", "", "https://example.com")
+	if err := route_update("example.com", "/", map[string]any{"target": "people1"}); err != nil {
+		t.Fatal(err)
+	}
+	check("under a route over the whole domain to another app", "", "")
+}
+
+// TestMastodonPermanentIdWithNoPage: a post the feeds app links no page for on
+// the account's domain - one of another feed, where a route gives the domain
+// to the account's home feed alone - and with no id elsewhere had an empty
+// uri, its comments "#" and their ids, and the Lemmy post an empty ap_id:
+// clients key statuses on the uri, so every such post was one status. Each
+// has a tag URI minted on the account's domain for its own id now, the same
+// on each showing; one with a page keeps its page.
+func TestMastodonPermanentIdWithNoPage(t *testing.T) {
+	alice, _ := create_mastodon_test_env(t)
+	row, _ := db_user(alice, "user").row("select * from accounts where id='f1'")
+	s := mastodon_session_for(alice, row)
+	if s == nil {
+		t.Fatal("no session for the account")
+	}
+	lemmy := &lemmy_session{user: alice, row: row, account: "f1", handle: "alice", domain: "example.com", actor: s.actor}
+	item := func(id string, link string) map[string]any {
+		return map[string]any{"id": id, "feed": "feed2", "feed_name": "Other", "fingerprint": "fpfeed2", "created": now(), "body": "Hello", "format": "markdown",
+			"data": map[string]any{}, "tags": []any{}, "copies": []any{}, "attachments": []any{}, "remote": "", "link": link}
+	}
+	comment := func(id string, post map[string]any) map[string]any {
+		return map[string]any{"id": id, "post": post, "name": "Bob", "body": "Hi", "format": "markdown", "created": now(), "remote": ""}
+	}
+	check := func(when string, post map[string]any, uri string, reply string) {
+		t.Helper()
+		said := comment("c1", post)
+		for range 2 {
+			if got := mastodon_post(s, post)["uri"]; got != uri {
+				t.Errorf("THE POINT: %s, the status's uri = %v, want %q", when, got, uri)
+			}
+			if got := mastodon_comment(s, said, post, nil)["uri"]; got != reply {
+				t.Errorf("THE POINT: %s, the comment's uri = %v, want %q", when, got, reply)
+			}
+			if got := lemmy_post_of(lemmy, post)["ap_id"]; got != uri {
+				t.Errorf("THE POINT: %s, the Lemmy post's ap_id = %v, want %q", when, got, uri)
+			}
+			if got := lemmy_comment_of(lemmy, said)["ap_id"]; got != reply {
+				t.Errorf("THE POINT: %s, the Lemmy comment's ap_id = %v, want %q", when, got, reply)
+			}
+		}
+	}
+	check("with a page", item("p1", "https://example.com/feeds/fpfeed2/p1"), "https://example.com/feeds/fpfeed2/p1", "https://example.com/feeds/fpfeed2/p1#c1")
+	check("with no page on the domain", item("p2", ""), "tag:example.com,2026:post:p2", "tag:example.com,2026:comment:c1")
+	// Two posts with no page are two statuses.
+	if first, second := mastodon_post(s, item("p3", ""))["uri"], mastodon_post(s, item("p4", ""))["uri"]; first == second {
+		t.Errorf("THE POINT: two posts with no page share the uri %v", first)
+	}
+}
+
 // TestMastodonNotifications: the notifications the feeds app accounts for -
 // a reply, a favourite, a follow - are the account's, newest first, of the
 // kinds asked, grouped for newer clients; one dismissed is gone, and a

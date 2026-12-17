@@ -315,6 +315,40 @@ func TestFallbackBridgeCarriesTheClientAddress(t *testing.T) {
 	}
 }
 
+// TestFallbackCloseDoesNotWaitForTheClient is #69. libp2p closes a bridged
+// connection its gater or resource manager refuses inline in the bridge's one
+// accept loop. The WebSocket close handshake waits up to five seconds for the
+// client's close frame, so a client that never answered held the loop, and with
+// it every other peer's upgrade, for that long per refused connection.
+func TestFallbackCloseDoesNotWaitForTheClient(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	bridged := fallback_test_listener(t)
+	engine := gin.New()
+	engine.Use(fallback_middleware)
+	front := httptest.NewServer(engine)
+	defer front.Close()
+
+	// A client that upgrades and then never reads, so never answers a close frame.
+	client, err := net.Dial("tcp", front.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer client.Close()
+	fmt.Fprintf(client, "GET / HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", front.Listener.Addr())
+
+	var connection manet.Conn
+	select {
+	case connection = <-bridged:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the upgrade was not handed to the bridge")
+	}
+	start := time.Now()
+	connection.Close()
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("THE POINT: closing a bridged connection took %v waiting on a client that never answers; the accept loop is held that long", elapsed)
+	}
+}
+
 // fallback_test_conn is a connection seen from a given remote address.
 type fallback_test_conn struct {
 	p2p_network.Conn

@@ -141,35 +141,41 @@ func xmpp_unavailable() string {
 var xmpp_listen_retry = time.Minute
 
 // xmpp_listen_manager opens each listener, trying those it could not open
-// again each minute until all are open.
+// again each minute until all are open. Each pass is guarded, as are the
+// listeners' goroutines and each stream's: nothing above them would recover a
+// panic, which would end the server; a pass that panics is tried again.
 func xmpp_listen_manager() {
 	open := map[string]bool{}
 	for {
-		var closed []string
-		names := make([]string, 0, len(xmpp_ports))
-		for name := range xmpp_ports {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		for _, name := range names {
-			port := xmpp_ports[name]
-			if open[name] || port <= 0 {
-				continue
+		all := false
+		guard("XMPP listeners", nil, func() {
+			var closed []string
+			names := make([]string, 0, len(xmpp_ports))
+			for name := range xmpp_ports {
+				names = append(names, name)
 			}
-			listener, err := net.Listen("tcp", net.JoinHostPort(xmpp_listen_address, strconv.Itoa(port)))
-			if err != nil {
-				closed = append(closed, name)
-				info("XMPP %s listener on port %d not opened: %v", name, port, err)
-				continue
+			sort.Strings(names)
+			for _, name := range names {
+				port := xmpp_ports[name]
+				if open[name] || port <= 0 {
+					continue
+				}
+				listener, err := net.Listen("tcp", net.JoinHostPort(xmpp_listen_address, strconv.Itoa(port)))
+				if err != nil {
+					closed = append(closed, name)
+					info("XMPP %s listener on port %d not opened: %v", name, port, err)
+					continue
+				}
+				open[name] = true
+				info("XMPP %s listener on port %d", name, port)
+				go xmpp_accept(listener, name)
 			}
-			open[name] = true
-			info("XMPP %s listener on port %d", name, port)
-			go xmpp_accept(listener, name)
-		}
-		xmpp_closed_lock.Lock()
-		xmpp_closed = closed
-		xmpp_closed_lock.Unlock()
-		if len(closed) == 0 {
+			xmpp_closed_lock.Lock()
+			xmpp_closed = closed
+			xmpp_closed_lock.Unlock()
+			all = len(closed) == 0
+		})
+		if all {
 			return
 		}
 		time.Sleep(xmpp_listen_retry)
@@ -178,7 +184,9 @@ func xmpp_listen_manager() {
 
 // xmpp_accept takes the connections to a listener, each in its own goroutine.
 // While XMPP is off they are closed as they come, as is one from an address
-// with as many streams not yet signed in as it may have.
+// with as many streams not yet signed in as it may have. Each is taken
+// guarded, a connection whose taking panics closed, and each stream is served
+// guarded, its connection closed and its place given up as it unwinds.
 func xmpp_accept(listener net.Listener, name string) {
 	for {
 		conn, err := listener.Accept()
@@ -189,29 +197,40 @@ func xmpp_accept(listener net.Listener, name string) {
 			time.Sleep(time.Second)
 			continue
 		}
-		if !network_enabled("xmpp") {
-			conn.Close()
-			continue
-		}
-		address, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
-		pool := xmpp_unproven_clients
-		if name == "server" {
-			pool = xmpp_unproven_servers
-		}
-		admission := xmpp_admit(address, pool)
-		if admission == nil {
-			conn.Close()
-			continue
-		}
-		admission.closing(func() { conn.Close() })
-		switch name {
-		case "client":
-			xmpp_running.Go(func() { xmpp_client_serve(conn, false, admission) })
-		case "direct":
-			xmpp_running.Go(func() { xmpp_client_serve(tls.Server(conn, xmpp_tls_config("")), true, admission) })
-		case "server":
-			xmpp_running.Go(func() { xmpp_server_serve(conn, admission) })
-		}
+		guard("XMPP connection", func() { conn.Close() }, func() { xmpp_connected(conn, name) })
+	}
+}
+
+// xmpp_connected takes a connection to a listener (xmpp_accept).
+func xmpp_connected(conn net.Conn, name string) {
+	if !network_enabled("xmpp") {
+		conn.Close()
+		return
+	}
+	address, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
+	pool := xmpp_unproven_clients
+	if name == "server" {
+		pool = xmpp_unproven_servers
+	}
+	admission := xmpp_admit(address, pool)
+	if admission == nil {
+		conn.Close()
+		return
+	}
+	admission.closing(func() { conn.Close() })
+	switch name {
+	case "client":
+		xmpp_running.Go(func() {
+			guard("XMPP client stream", nil, func() { xmpp_client_serve(conn, false, admission) })
+		})
+	case "direct":
+		xmpp_running.Go(func() {
+			guard("XMPP client stream", nil, func() { xmpp_client_serve(tls.Server(conn, xmpp_tls_config("")), true, admission) })
+		})
+	case "server":
+		xmpp_running.Go(func() {
+			guard("XMPP server stream", nil, func() { xmpp_server_serve(conn, admission) })
+		})
 	}
 }
 
@@ -476,8 +495,8 @@ func (x *xmpp_conn) header() (map[string]string, error) {
 			}
 		case xml.CharData:
 		case xml.StartElement:
-			scope, err := xmpp_declare(nil, t.Attr)
-			if err != nil {
+			scope := &xmpp_scope{}
+			if err := scope.declare(t.Attr); err != nil {
 				return nil, err
 			}
 			if space, err := xmpp_resolve(scope, t.Name, true); err != nil || space != xmpp_ns_stream || t.Name.Local != "stream" {
@@ -486,7 +505,7 @@ func (x *xmpp_conn) header() (map[string]string, error) {
 			if _, err := xmpp_attributes(scope, t.Attr); err != nil {
 				return nil, err
 			}
-			x.stream, x.scope = t.Name, scope
+			x.stream, x.scope = t.Name, scope.flat()
 			attrs := map[string]string{}
 			for _, a := range t.Attr {
 				switch {
@@ -585,12 +604,42 @@ func xmpp_refuse(x xmpp_stream, err error) {
 	}
 }
 
-// xmpp_declare is the namespaces in scope on an element: those of the scope
-// around it, by prefix and "" for the default, with the element's own
-// declarations. A declaration XML's namespaces forbid is refused.
-func xmpp_declare(around map[string]string, attrs []xml.Attr) (map[string]string, error) {
-	scope := around
-	copied := false
+// xmpp_depth is the deepest an element read may nest, the element's own level
+// included; one nested deeper is refused with policy-violation. The deepest
+// stanzas in use nest a few tens of levels - an archived message forwarded
+// inside a result, carrying an encrypted payload's header and keys, or a
+// published Atom entry with XHTML content - so 256 is far beyond any, while it
+// holds what reading one element keeps for the elements open in it to a few
+// hundred entries, whatever its size allows.
+const xmpp_depth = 256
+
+// An xmpp_binding is a namespace declared inside an element being read: its
+// prefix, "" for the default, the namespace, and the index of the binding of
+// the same prefix it hides, -1 for none.
+type xmpp_binding struct {
+	prefix    string
+	namespace string
+	hidden    int
+}
+
+// An xmpp_scope is the namespaces in scope while an element is read: one for
+// the whole element, never a copy at each level, so what it holds grows with
+// the declarations the element carries and not with their depth. The
+// bindings declared inside the element are kept in one list that each start
+// adds its own to and its end truncates back from (unbind), over the scope
+// around the element - a stream header's or a BOSH body's - which is read and
+// never changed. innermost is the index of each prefix's innermost binding,
+// so a name resolves at once rather than by a scan of every binding the
+// element has declared.
+type xmpp_scope struct {
+	around    map[string]string
+	bindings  []xmpp_binding
+	innermost map[string]int
+}
+
+// declare adds an element's declarations to the scope, innermost. A
+// declaration XML's namespaces forbid is refused.
+func (s *xmpp_scope) declare(attrs []xml.Attr) error {
 	for _, a := range attrs {
 		prefix := ""
 		switch {
@@ -604,31 +653,70 @@ func xmpp_declare(around map[string]string, attrs []xml.Attr) (map[string]string
 		case prefix == "xml" && a.Value == xmpp_ns_xml:
 			continue
 		case prefix == "xml" || prefix == "xmlns" || a.Value == xmpp_ns_xml || a.Value == xmpp_ns_xmlns || (prefix != "" && a.Value == ""):
-			return nil, &xmpp_violation{condition: "not-well-formed"}
+			return &xmpp_violation{condition: "not-well-formed"}
 		}
-		if !copied {
-			scope = make(map[string]string, len(around)+1)
-			for key, value := range around {
-				scope[key] = value
-			}
-			copied = true
+		if s.innermost == nil {
+			s.innermost = map[string]int{}
 		}
-		scope[prefix] = a.Value
+		hidden, found := s.innermost[prefix]
+		if !found {
+			hidden = -1
+		}
+		s.innermost[prefix] = len(s.bindings)
+		s.bindings = append(s.bindings, xmpp_binding{prefix: prefix, namespace: a.Value, hidden: hidden})
 	}
-	return scope, nil
+	return nil
+}
+
+// unbind takes the bindings past a length out of scope, as an element's end
+// does those it declared, bringing back each binding one of them hid.
+func (s *xmpp_scope) unbind(length int) {
+	for i := len(s.bindings) - 1; i >= length; i-- {
+		b := s.bindings[i]
+		if b.hidden < 0 {
+			delete(s.innermost, b.prefix)
+		} else {
+			s.innermost[b.prefix] = b.hidden
+		}
+	}
+	s.bindings = s.bindings[:length]
+}
+
+// namespace is the namespace a prefix is bound to, "" for the default: the
+// innermost binding declared inside the element, else the scope around it.
+func (s *xmpp_scope) namespace(prefix string) (string, bool) {
+	if i, found := s.innermost[prefix]; found {
+		return s.bindings[i].namespace, true
+	}
+	space, found := s.around[prefix]
+	return space, found
+}
+
+// flat is the scope as namespaces by prefix, for the scope a stream header or
+// a BOSH body leaves around the elements in it.
+func (s *xmpp_scope) flat() map[string]string {
+	out := make(map[string]string, len(s.around)+len(s.innermost))
+	for prefix, space := range s.around {
+		out[prefix] = space
+	}
+	for prefix, i := range s.innermost {
+		out[prefix] = s.bindings[i].namespace
+	}
+	return out
 }
 
 // xmpp_resolve is the namespace a name as written is in, in a scope: an
 // element's name without a prefix is in the default namespace, an
 // attribute's in none. A prefix declared nowhere is refused.
-func xmpp_resolve(scope map[string]string, name xml.Name, element bool) (string, error) {
+func xmpp_resolve(scope *xmpp_scope, name xml.Name, element bool) (string, error) {
 	if name.Local == "" || strings.Contains(name.Local, ":") {
 		return "", &xmpp_violation{condition: "not-well-formed"}
 	}
 	switch name.Space {
 	case "":
 		if element {
-			return scope[""], nil
+			space, _ := scope.namespace("")
+			return space, nil
 		}
 		return "", nil
 	case "xml":
@@ -639,7 +727,7 @@ func xmpp_resolve(scope map[string]string, name xml.Name, element bool) (string,
 	case "xmlns":
 		return "", &xmpp_violation{condition: "not-well-formed"}
 	}
-	if space, found := scope[name.Space]; found {
+	if space, found := scope.namespace(name.Space); found {
 		return space, nil
 	}
 	return "", &xmpp_violation{condition: "bad-namespace-prefix"}
@@ -648,7 +736,7 @@ func xmpp_resolve(scope map[string]string, name xml.Name, element bool) (string,
 // xmpp_attributes is an element's attributes but for its declarations, each
 // named by the namespace it is in. An attribute written twice, or two that
 // name the same attribute of one namespace, are refused.
-func xmpp_attributes(scope map[string]string, attrs []xml.Attr) ([]xml.Attr, error) {
+func xmpp_attributes(scope *xmpp_scope, attrs []xml.Attr) ([]xml.Attr, error) {
 	var out []xml.Attr
 	written := make(map[xml.Name]bool, len(attrs))
 	named := make(map[xml.Name]bool, len(attrs))
@@ -679,8 +767,8 @@ func xmpp_attributes(scope map[string]string, attrs []xml.Attr) ([]xml.Attr, err
 // those of no namespace and of XML's own, and its content written out again
 // (xmpp_content) no larger than limit.
 func xmpp_element(d *xml.Decoder, start xml.StartElement, around map[string]string, limit int) (*xmpp_stanza, error) {
-	scope, err := xmpp_declare(around, start.Attr)
-	if err != nil {
+	scope := &xmpp_scope{around: around}
+	if err := scope.declare(start.Attr); err != nil {
 		return nil, err
 	}
 	space, err := xmpp_resolve(scope, start.Name, true)
@@ -705,25 +793,29 @@ func xmpp_element(d *xml.Decoder, start xml.StartElement, around map[string]stri
 }
 
 // An xmpp_open is an element being read: its name as written, which its end
-// must repeat, the namespaces in scope in it, and the namespace its content
+// must repeat, how many bindings were in scope before its own declarations,
+// which its end truncates the scope's back to, and the namespace its content
 // is written out in.
 type xmpp_open struct {
-	name  xml.Name
-	scope map[string]string
-	space string
+	name     xml.Name
+	bindings int
+	space    string
 }
 
 // xmpp_content reads an element's content up to its end, raw, and writes it
 // out again: each element by its name alone, declaring its namespace where it
 // is not the one around it - space, for those at the top - and each attribute
 // in a namespace with the declaration of its prefix, so that the content and
-// each element in it is well-formed wherever it is written. An element's end
-// that does not match its start, an attribute written twice, a prefix
-// declared nowhere, a comment, a processing instruction or a declaration is
-// refused, as is content written out larger than limit.
-func xmpp_content(d *xml.Decoder, name xml.Name, scope map[string]string, space string, limit int) (string, error) {
+// each element in it is well-formed wherever it is written. The scope is the
+// element's own, its declarations made, which the content's add to and take
+// back as each element in it starts and ends. An element's end that does not
+// match its start, an attribute written twice, a prefix declared nowhere, a
+// comment, a processing instruction or a declaration is refused, as is
+// content written out larger than limit, and an element nested deeper than
+// xmpp_depth, with policy-violation.
+func xmpp_content(d *xml.Decoder, name xml.Name, scope *xmpp_scope, space string, limit int) (string, error) {
 	var b strings.Builder
-	stack := []xmpp_open{{name: name, scope: scope, space: space}}
+	stack := []xmpp_open{{name: name, bindings: len(scope.bindings), space: space}}
 	// Whether the last start written waits for its '>': an element with no
 	// content is written as an empty one.
 	waiting := false
@@ -738,18 +830,21 @@ func xmpp_content(d *xml.Decoder, name xml.Name, scope map[string]string, space 
 		top := stack[len(stack)-1]
 		switch t := t.(type) {
 		case xml.StartElement:
+			if len(stack) >= xmpp_depth {
+				return "", &xmpp_violation{condition: "policy-violation"}
+			}
 			if waiting {
 				b.WriteByte('>')
 			}
-			inside, err := xmpp_declare(top.scope, t.Attr)
+			before := len(scope.bindings)
+			if err := scope.declare(t.Attr); err != nil {
+				return "", err
+			}
+			space, err := xmpp_resolve(scope, t.Name, true)
 			if err != nil {
 				return "", err
 			}
-			space, err := xmpp_resolve(inside, t.Name, true)
-			if err != nil {
-				return "", err
-			}
-			attrs, err := xmpp_attributes(inside, t.Attr)
+			attrs, err := xmpp_attributes(scope, t.Attr)
 			if err != nil {
 				return "", err
 			}
@@ -779,11 +874,12 @@ func xmpp_content(d *xml.Decoder, name xml.Name, scope map[string]string, space 
 				i++
 			}
 			waiting = true
-			stack = append(stack, xmpp_open{name: t.Name, scope: inside, space: space})
+			stack = append(stack, xmpp_open{name: t.Name, bindings: before, space: space})
 		case xml.EndElement:
 			if t.Name != top.name {
 				return "", &xmpp_violation{condition: "not-well-formed"}
 			}
+			scope.unbind(top.bindings)
 			stack = stack[:len(stack)-1]
 			if len(stack) == 0 {
 				return b.String(), nil
@@ -848,8 +944,8 @@ func xmpp_fragment(inner string, space string) (string, error) {
 	if !ok {
 		return "", &xmpp_violation{condition: "not-well-formed"}
 	}
-	scope, err := xmpp_declare(nil, start.Attr)
-	if err != nil {
+	scope := &xmpp_scope{}
+	if err := scope.declare(start.Attr); err != nil {
 		return "", err
 	}
 	return xmpp_content(d, start.Name, scope, "", 2*len(text))
@@ -1083,7 +1179,10 @@ func xmpp_client_negotiate(x xmpp_stream, ip string, secure bool, starttls func(
 				return
 			}
 			x.deadline(time.Time{})
-			xmpp_client_run(r, x)
+			// A stanza whose handling panics ends the client's resource, its
+			// stream told the server failed, rather than leaving it bound to
+			// a stream no one reads.
+			guard("XMPP client", func() { r.end("internal-server-error") }, func() { xmpp_client_run(r, x) })
 			return
 		}
 	}

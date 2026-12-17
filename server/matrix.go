@@ -588,7 +588,8 @@ func matrix_run(ctx context.Context, l *linked, s *linked_session) error {
 		for {
 			select {
 			case <-s.presence:
-				shown = matrix_announce(ctx, l, shown)
+				// One that panics is shown again at the next change.
+				guard("Matrix presence", nil, func() { shown = matrix_announce(ctx, l, shown) })
 			case <-done:
 				return
 			}
@@ -775,10 +776,17 @@ func (state *matrix_state) timeline(room string, e *matrix_event) map[string]any
 	if own && e.Unsigned.Transaction != "" {
 		return nil
 	}
-	// An encrypted event is what it carries, still marked encrypted.
+	// An encrypted event is what it carries, still marked encrypted. A
+	// redaction is not among what one may carry: the room's rules judge a
+	// redaction's sender, and its server applies it, only where it comes as
+	// one, which a server cannot read inside an encrypted event, so one that
+	// came encrypted is nothing.
 	sealed := e.Type == "m.room.encrypted"
 	if sealed && state.decrypt != nil {
 		if decrypted := state.decrypt(context.Background(), room, e); decrypted != nil {
+			if decrypted.Type == "m.room.redaction" {
+				return nil
+			}
 			e = decrypted
 		}
 	}
@@ -799,7 +807,9 @@ func (state *matrix_state) timeline(room string, e *matrix_event) map[string]any
 		}
 		// The room's rules allowed its sender the redaction before it came
 		// here, so it withdraws another's message as a room's moderation
-		// does.
+		// does: a homeserver gives its clients only a redaction it applied,
+		// and the engine tells a hosted account's apps only one it applied
+		// (rooms_redact).
 		return map[string]any{"kind": "delete", "conversation": room, "from": e.Sender, "id": redacts, "own": own, "moderated": true}
 	case "m.reaction":
 		relates, _ := e.Content["m.relates_to"].(map[string]any)

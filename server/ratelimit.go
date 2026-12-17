@@ -1279,7 +1279,8 @@ func rate_limit_login_middleware(c *gin.Context) {
 // rate_limit_login_charge is rate_limit_login_middleware for the routes whose
 // success is itself what the limit bounds, so it is never given back: the
 // first step answers for any address whether it has an account and which
-// factors it signs in with, and a code request mails the address it names.
+// factors it signs in with, a code request mails the address it names, and a
+// passkey or provider sign-in's begin stores a ceremony for anyone who asks.
 func rate_limit_login_charge(c *gin.Context) {
 	if rate_limit_login_admit(c, rate_limit_client_key(c)) {
 		c.Next()
@@ -1357,6 +1358,7 @@ func ratelimit_sweep() {
 	rate_limit_broadcast.cleanup()
 	rate_limit_broadcast_app.cleanup()
 	rate_limit_broadcast_resync.cleanup()
+	rate_limit_git_archive.cleanup()
 	// Keyed on values a caller chooses, so the map grows from remote
 	// input until swept. rate_limit_stream_client is keyed on the app
 	// AND the client address, so its ceiling is the address space.

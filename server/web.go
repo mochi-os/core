@@ -665,6 +665,10 @@ func web_action(c *gin.Context, a *App, name string, e *Entity, routing string) 
 		return web_serve_labels(c, av, strings.TrimPrefix(name, "-/labels"))
 	}
 
+	if routing == routing_domain && web_action_foreign(name, e) {
+		return false
+	}
+
 	accept := c.GetHeader("Accept")
 	prefer_html := strings.Contains(accept, "text/html") && !strings.Contains(accept, "application/json")
 	aa := web_action_find(av, name, e, prefer_html)
@@ -1986,11 +1990,44 @@ func opengraph_absolute(image, scheme, host, path string) string {
 	return scheme + "://" + host + path + image
 }
 
+// web_opengraph_subject is the entity an Open Graph function describes, and the
+// account whose storage it reads, for a page that reached its app with no
+// entity. On a whole-site route (method "app") a page's path names its entity
+// in its first segment, as /<app>/<entity>/... does on the app's own path,
+// where web_path resolves it: that entity, read in its owner's storage, so the
+// page describes what the same page does there and no more. A first segment of
+// an entity's shape that names none here, or one whose owner is suspended or
+// closing, leaves nobody, as it does there. A path naming no entity reads the
+// route's owner's storage, which the route's own actions read for an
+// anonymous caller. A page reached any other way has nobody.
+func web_opengraph_subject(c *gin.Context) (*Entity, *User) {
+	if c.GetString("domain_method") != "app" {
+		return nil, nil
+	}
+	first, _, _ := strings.Cut(web_route_action(c, web_segments(c.Request.URL)), "/")
+	if e := entity_by_any(first); e != nil {
+		owner := user_owning_entity(e.ID)
+		if owner == nil {
+			return nil, nil
+		}
+		return e, owner
+	}
+	if is_entity_segment(first) {
+		return nil, nil
+	}
+	return nil, web_anonymous_owner(c.GetString("domain_owner"))
+}
+
 func web_serve_file_with_opengraph(c *gin.Context, a *App, av *AppVersion, aa *AppAction, e *Entity, file string) bool {
-	// Get owner for database access - use entity owner if available
+	// The entity the page describes, and its owner for database access: the
+	// routed entity, or the one a whole-site route's path names
+	// (web_opengraph_subject).
+	subject := e
 	var owner *User
 	if e != nil {
 		owner = user_owning_entity(e.ID)
+	} else {
+		subject, owner = web_opengraph_subject(c)
 	}
 	user := web_auth(c)
 
@@ -2020,6 +2057,12 @@ func web_serve_file_with_opengraph(c *gin.Context, a *App, av *AppVersion, aa *A
 	s.set("language", request_language(c, nil))
 	// A web request's, for the cache it may use (cache_request).
 	s.set("request", true)
+	// The domain the page is served on (thread_served_host), so the
+	// function's mochi.server.url() names the host the page answers on, as an
+	// action's does, rather than the public URL the owner set.
+	if host := web_served_host(c); host != "" {
+		s.set("domain", host)
+	}
 
 	// Build parameters dict for the function
 	params := sl.NewDict(len(aa.parameters))
@@ -2028,10 +2071,15 @@ func web_serve_file_with_opengraph(c *gin.Context, a *App, av *AppVersion, aa *A
 	}
 
 	// Add entity info if present
-	if e != nil {
-		params.SetKey(sl.String("entity"), sl.String(e.ID))
-		params.SetKey(sl.String("fingerprint"), sl.String(e.Fingerprint))
+	if subject != nil {
+		params.SetKey(sl.String("entity"), sl.String(subject.ID))
+		params.SetKey(sl.String("fingerprint"), sl.String(subject.Fingerprint))
 	}
+
+	// The path the app answers at on this host (web_base), which an image the
+	// function names from the host's root is built on: a relative one is
+	// joined onto the page's own path, which a post's page nests under.
+	params.SetKey(sl.String("base"), sl.String(web_base(c, a, user)))
 
 	// Build request URL for og:url
 	scheme := "https"
@@ -2108,7 +2156,9 @@ func web_serve_file_with_opengraph(c *gin.Context, a *App, av *AppVersion, aa *A
 		content = regexp_replace_meta(content, "og:url", url)
 	}
 
-	// Inject routing meta tags
+	// Inject routing meta tags: the routed entity's, not the subject's, as the
+	// page carries without Open Graph (web_serve_html), so its script routes the
+	// same either way.
 	content = web_inject_meta_tags(c, a, e, content)
 	content = web_mark_anonymous(content, user)
 	content = web_apply_user_document_theme(content, user)
@@ -2161,7 +2211,7 @@ func opengraph_links(value any) string {
 // has one; a miss on an entity's -/ path is a miss, never the class-level
 // action of the same name.
 func web_action_find(av *AppVersion, name string, e *Entity, prefer_html bool) *AppAction {
-	if e != nil && e.Class != "" && name != e.Fingerprint {
+	if e != nil && e.Class != "" && name != e.Fingerprint && name != e.ID {
 		var aa *AppAction
 		switch {
 		case name == "":
@@ -2181,6 +2231,24 @@ func web_action_find(av *AppVersion, name string, e *Entity, prefer_html bool) *
 		}
 	}
 	return av.find_action(name)
+}
+
+// web_action_foreign reports whether an action path under a route to one
+// entity begins with another entity, here or one the directory knows, which
+// the class's patterns (":feed/:post") would take for their parameter and
+// serve under the route: the owner's other feeds' posts, or a remote feed's,
+// on a domain routed to one. The route's own entity, and a segment naming no
+// entity, such as a wiki page whose name has a fingerprint's shape, are not.
+func web_action_foreign(name string, e *Entity) bool {
+	first, _, _ := strings.Cut(name, "/")
+	if e == nil || first == e.Fingerprint || first == e.ID || !is_entity_segment(first) {
+		return false
+	}
+	if other := entity_by_any(first); other != nil {
+		return other.ID != e.ID
+	}
+	known, _ := db_open("db/directory.db").exists("select 1 from entries where (entity=? or fingerprint=?) and entity!=?", first, first, e.ID)
+	return known
 }
 
 // web_action_find_bare resolves a bare name on an entity's own domain, where
@@ -2928,7 +2996,14 @@ func web_core_path(address *url.URL) bool {
 // request only for beginning them (route_segments_begin).
 func web_route_action(c *gin.Context, segments []string) string {
 	value, _ := c.Get("domain_route")
-	if r, ok := value.(*route); ok && r != nil {
+	r, _ := value.(*route)
+	return route_action(r, segments)
+}
+
+// route_action is web_route_action for the route r, nil where none serves
+// the request.
+func route_action(r *route, segments []string) string {
+	if r != nil {
 		if path := strings.Trim(r.Path, "/"); path != "" {
 			depth := len(strings.Split(path, "/"))
 			if depth > len(segments) {
@@ -2938,6 +3013,25 @@ func web_route_action(c *gin.Context, segments []string) string {
 		}
 	}
 	return strings.Join(segments, "/")
+}
+
+// web_base is the path an app answers at on the host a request came by, as
+// a.base and an OpenGraph function's base give it: the path a link to one of
+// the app's pages there is built on, from the host's root, escaped as it goes
+// in an address and with no trailing slash. The path of the domain route that
+// served the request, to the app or to one of its entities, none for a route
+// over the whole host: beneath either, "/<fingerprint>/..." reaches the app's
+// pages for the entity (web_action_find); else the app's path as the request
+// named it, or as web_path published it for an entity's own path; else, for
+// the root app's pages, the app's first path as user has it.
+func web_base(c *gin.Context, a *App, user *User) string {
+	if match := web_route_match(c); match != nil && (match.route.Method == "app" || match.route.Method == "entity") {
+		return (&url.URL{Path: strings.TrimRight(match.route.Path, "/")}).EscapedPath()
+	}
+	if path := c.GetString("mochi_app_path"); path != "" {
+		return "/" + path
+	}
+	return "/" + a.url_path(user)
 }
 
 func web_path(c *gin.Context) {
@@ -3029,7 +3123,8 @@ func web_path(c *gin.Context) {
 			return
 
 		case "redirect":
-			c.Redirect(http.StatusFound, target+remaining)
+			// The remainder as the client escaped it, and the query with it.
+			c.Redirect(http.StatusFound, web_with_query(c, target+remaining))
 			return
 
 		case "entity":
@@ -3364,12 +3459,12 @@ func web_system_routes(r *gin.Engine) {
 	r.POST("/_/auth/verify", rate_limit_login_middleware, web_samesite_middleware, web_login_verify)
 	r.POST("/_/auth/totp", rate_limit_login_middleware, web_samesite_middleware, web_auth_totp)
 	r.POST("/_/auth/methods", rate_limit_login_middleware, web_samesite_middleware, web_auth_mfa)
-	r.POST("/_/auth/passkey/begin", rate_limit_login_middleware, web_samesite_middleware, web_passkey_login_begin)
+	r.POST("/_/auth/passkey/begin", rate_limit_login_charge, web_samesite_middleware, web_passkey_login_begin)
 	r.POST("/_/auth/passkey/finish", rate_limit_login_middleware, web_samesite_middleware, web_passkey_login_finish)
 	r.POST("/_/auth/recovery", rate_limit_login_middleware, web_samesite_middleware, web_recovery_login)
 	r.POST("/_/auth/restore", rate_limit_login_middleware, web_samesite_middleware, web_auth_restore)
 	r.GET("/_/auth/restore/progress", web_auth_restore_progress)
-	r.POST("/_/auth/oauth/:provider/begin", rate_limit_login_middleware, web_samesite_middleware, web_oauth_begin)
+	r.POST("/_/auth/oauth/:provider/begin", rate_limit_login_charge, web_samesite_middleware, web_oauth_begin)
 	r.GET("/_/auth/oauth/:provider/start", rate_limit_login_middleware, web_oauth_start)
 	r.GET("/_/auth/oauth/:provider/callback", rate_limit_login_middleware, web_oauth_callback)
 	r.POST("/_/auth/oauth/exchange", rate_limit_login_middleware, web_samesite_middleware, web_oauth_exchange)

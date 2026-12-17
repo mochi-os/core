@@ -65,11 +65,11 @@ var xmpp_confirm_timeout = xmpp_negotiate_timeout + xmpp_query_timeout
 // which anyone fetches by their address, and the room service's rooms, their
 // affiliations, their history and who from other servers is in them. A
 // change here is also a new db_upgrade_N step; db_upgrade_18 keeps a copy of
-// this as it was.
+// this as it was, and db_upgrade_59 gives the rooms their makers.
 func xmpp_tables(db *DB) {
 	db.exec("create table if not exists secrets (name text not null primary key, value text not null)")
 	db.exec("create table if not exists uploads (id text not null primary key, user text not null, account text not null default '', domain text not null, name text not null, type text not null, size integer not null, token text not null default '', created integer not null, stored integer not null default 0)")
-	db.exec("create table if not exists conferences (address text not null primary key, name text not null default '', description text not null default '', subject text not null default '', subjector text not null default '', persistent integer not null default 0, members integer not null default 0, public integer not null default 0, moderated integer not null default 0, open integer not null default 0, invite integer not null default 0, whois text not null default 'moderators', history integer not null default 20, locked integer not null default 0, created integer not null, updated integer not null)")
+	db.exec("create table if not exists conferences (address text not null primary key, name text not null default '', description text not null default '', subject text not null default '', subjector text not null default '', persistent integer not null default 0, members integer not null default 0, public integer not null default 0, moderated integer not null default 0, open integer not null default 0, invite integer not null default 0, whois text not null default 'moderators', history integer not null default 20, locked integer not null default 0, created integer not null, updated integer not null, maker text not null default '')")
 	db.exec("create table if not exists affiliations (room text not null, address text not null, affiliation text not null, nick text not null default '', primary key (room, address))")
 	db.exec("create table if not exists chatlog (id integer primary key autoincrement, room text not null, archive text not null, nick text not null, sender text not null default '', stanza text not null, created integer not null)")
 	db.exec("create index if not exists chatlog_room on chatlog(room, id)")
@@ -396,7 +396,10 @@ func xmpp_bounce(s *xmpp_stanza, condition string) {
 func (l *xmpp_peer) run() {
 	defer xmpp_running.Done()
 	for {
-		err := l.serve()
+		// A link whose serving panics has failed, and is opened again after
+		// the wait a failure brings.
+		var err error
+		guard("XMPP link", func() { err = fmt.Errorf("the link failed") }, func() { err = l.serve() })
 		l.lock.Lock()
 		l.ready = false
 		l.conn = nil
@@ -418,11 +421,13 @@ func (l *xmpp_peer) run() {
 			info("XMPP link %s to %s failed: %v; retrying after %v", l.local, l.remote, err, wait)
 		}
 		l.lock.Unlock()
-		for _, text := range waiting {
-			for _, s := range xmpp_parse_all(text) {
-				xmpp_bounce(s, "remote-server-not-found")
+		guard("XMPP link bounce", nil, func() {
+			for _, text := range waiting {
+				for _, s := range xmpp_parse_all(text) {
+					xmpp_bounce(s, "remote-server-not-found")
+				}
 			}
-		}
+		})
 		return
 	}
 }
@@ -495,7 +500,8 @@ func (l *xmpp_peer) serve() error {
 	l.lock.Unlock()
 	x.write(`<db:result from="` + xmpp_escape(l.local) + `" to="` + xmpp_escape(l.remote) + `">` + xmpp_dialback_key(l.remote, l.local, x.id) + `</db:result>`)
 	failed := make(chan error, 1)
-	go func() {
+	// The reader is guarded: a panic fails the link, to be opened again.
+	go guard("XMPP link reader", func() { failed <- fmt.Errorf("the link failed") }, func() {
 		for {
 			// The other server sends nothing on this link once it has accepted
 			// it: its own stanzas come on a link of its own. A deadline on a
@@ -544,7 +550,7 @@ func (l *xmpp_peer) serve() error {
 				}
 			}
 		}
-	}()
+	})
 	idle := time.NewTimer(xmpp_link_idle)
 	defer idle.Stop()
 	deadline := time.NewTimer(xmpp_negotiate_timeout)
@@ -793,10 +799,11 @@ func xmpp_server_serve(conn net.Conn, admission *xmpp_admission) {
 		break
 	}
 	// The checks wait on other links, so the stream is read meanwhile; they
-	// are made in turn, one at a time.
+	// are made in turn, one at a time. A check that panics ends the stream.
 	checks := make(chan xmpp_claim, xmpp_claims_maximum)
 	defer close(checks)
-	go func(id string) {
+	id := x.id
+	go guard("XMPP dialback checks", func() { conn.Close() }, func() {
 		for c := range checks {
 			valid := xmpp_dialback_check(c.local, c.remote, id, c.key)
 			answer := "invalid"
@@ -809,7 +816,7 @@ func xmpp_server_serve(conn net.Conn, admission *xmpp_admission) {
 			}
 			x.write(`<db:result from="` + xmpp_escape(c.local) + `" to="` + xmpp_escape(c.remote) + `" type="` + answer + `"/>`)
 		}
-	}(x.id)
+	})
 	limit := time.Now().Add(2 * xmpp_negotiate_timeout)
 	for {
 		lock.Lock()
@@ -898,37 +905,42 @@ func xmpp_server_serve(conn net.Conn, admission *xmpp_admission) {
 // clients that have not come back for thirty days go, as do subscription
 // requests the user has not answered in as long, the acceptance rule's
 // answers, the addresses written to, pushes no answer came for, upload slots
-// never used, and what the rate limits keep.
+// never used, and what the rate limits keep. Each pass is guarded: one that
+// panics is logged, and the next runs as ever.
 func xmpp_links_manager() {
 	for range time.Tick(time.Hour) {
-		if !network_enabled("xmpp") {
-			continue
+		if network_enabled("xmpp") {
+			guard("XMPP upkeep", nil, xmpp_links_upkeep)
 		}
-		for _, a := range xmpp_hosted() {
-			db_user_brief(a.user, "networks").exec("delete from offline where account=? and created<?", a.id, now()-30*86400)
-			xmpp_pending_expire(a)
+	}
+}
+
+// xmpp_links_upkeep is a pass of xmpp_links_manager.
+func xmpp_links_upkeep() {
+	for _, a := range xmpp_hosted() {
+		db_user_brief(a.user, "networks").exec("delete from offline where account=? and created<?", a.id, now()-30*86400)
+		xmpp_pending_expire(a)
+	}
+	xmpp_accepted_prune()
+	xmpp_written_prune()
+	xmpp_push_prune()
+	xmpp_uploads_prune()
+	rate_limit_dialback.cleanup()
+	rate_limit_subscription_sender.cleanup()
+	rate_limit_subscription_domain.cleanup()
+	xmpp_peers_lock.Lock()
+	defer xmpp_peers_lock.Unlock()
+	keys := make([]string, 0, len(xmpp_peers))
+	for key := range xmpp_peers {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		l := xmpp_peers[key]
+		l.lock.Lock()
+		if !l.running && time.Now().After(l.retry) && len(l.checks) == 0 {
+			delete(xmpp_peers, key)
 		}
-		xmpp_accepted_prune()
-		xmpp_written_prune()
-		xmpp_push_prune()
-		xmpp_uploads_prune()
-		rate_limit_dialback.cleanup()
-		rate_limit_subscription_sender.cleanup()
-		rate_limit_subscription_domain.cleanup()
-		xmpp_peers_lock.Lock()
-		keys := make([]string, 0, len(xmpp_peers))
-		for key := range xmpp_peers {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		for _, key := range keys {
-			l := xmpp_peers[key]
-			l.lock.Lock()
-			if !l.running && time.Now().After(l.retry) && len(l.checks) == 0 {
-				delete(xmpp_peers, key)
-			}
-			l.lock.Unlock()
-		}
-		xmpp_peers_lock.Unlock()
+		l.lock.Unlock()
 	}
 }

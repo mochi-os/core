@@ -252,6 +252,9 @@ func relay_send(user *User, room string, entity string, object map[string]any, k
 			body = file
 		}
 		inner = `<body>` + xmpp_escape(body) + `</body>`
+		if unstyled, _ := object["unstyled"].(bool); unstyled {
+			inner += xmpp_unstyled
+		}
 		if file != "" {
 			inner += `<x xmlns="jabber:x:oob"><url>` + xmpp_escape(file) + `</url></x>`
 		}
@@ -281,18 +284,23 @@ func relay_send(user *User, room string, entity string, object map[string]any, k
 }
 
 // relay_update sends a new version of a message a Mochi member sent to a
-// relayed room.
-func relay_update(user *User, room string, entity string, id string, text string) error {
+// relayed room: its content, perhaps marked as having no styling.
+func relay_update(user *User, room string, entity string, id string, object map[string]any) error {
 	c, err := relay_room(user, room)
 	if err != nil {
 		return err
 	}
+	text, _ := object["content"].(string)
 	if text == "" {
 		return fmt.Errorf("a correction needs the new text")
 	}
+	inner := `<body>` + xmpp_escape(text) + `</body><replace xmlns="urn:xmpp:message-correct:0" id="` + xmpp_escape(id) + `"/>`
+	if unstyled, _ := object["unstyled"].(bool); unstyled {
+		inner += xmpp_unstyled
+	}
 	out := &conference_outbox{}
 	c.lock.Lock()
-	_, err = c.speak(entity, `<body>`+xmpp_escape(text)+`</body><replace xmlns="urn:xmpp:message-correct:0" id="`+xmpp_escape(id)+`"/>`, out)
+	_, err = c.speak(entity, inner, out)
 	c.lock.Unlock()
 	out.flush()
 	return err

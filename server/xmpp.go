@@ -87,6 +87,7 @@ var xmpp_features = []string{
 	"urn:xmpp:receipts",
 	"urn:xmpp:omemo:2:devices+notify",
 	"urn:xmpp:reply:0",
+	"urn:xmpp:styling:0",
 }
 
 // xmpp_dial opens the connection to an address's server: the SRV records
@@ -370,6 +371,7 @@ type xmpp_message struct {
 		ID    string   `xml:"id,attr"`
 		Items []string `xml:"reaction"`
 	} `xml:"urn:xmpp:reactions:0 reactions"`
+	Unstyled  *struct{}         `xml:"urn:xmpp:styling:0 unstyled"`
 	Nick      string            `xml:"http://jabber.org/protocol/nick nick"`
 	Fallbacks []xmpp_fallback   `xml:"urn:xmpp:fallback:0 fallback"`
 	Delay     *xmpp_delay       `xml:"urn:xmpp:delay delay"`
@@ -1265,7 +1267,11 @@ func xmpp_events(m *xmpp_message, delay *xmpp_delay, from jid.JID, conversation 
 		if m.encrypted() && m.opened == nil {
 			return events
 		}
-		return append(events, map[string]any{"kind": "edit", "conversation": conversation, "from": sender, "id": m.Replace.ID, "body": m.text(), "own": own, "encrypted": sealed})
+		edit := map[string]any{"kind": "edit", "conversation": conversation, "from": sender, "id": m.Replace.ID, "body": m.text(), "own": own, "encrypted": sealed}
+		if m.Unstyled != nil {
+			edit["unstyled"] = true
+		}
+		return append(events, edit)
 	case m.Invitation != nil && m.Invitation.Invite != nil && !own:
 		inviter, _ := jid.Parse(m.Invitation.Invite.From)
 		return append(events, map[string]any{"kind": "invite", "conversation": "xmpp:" + from.Bare().String(), "from": "xmpp:" + inviter.Bare().String(), "name": from.Localpart()})
@@ -1315,6 +1321,11 @@ func xmpp_events(m *xmpp_message, delay *xmpp_delay, from jid.JID, conversation 
 	}
 	if len(files) > 0 {
 		event["files"] = files
+	}
+	// The sender's word that the markers in the text are only text
+	// (XEP-0393).
+	if m.Unstyled != nil {
+		event["unstyled"] = true
 	}
 	if m.Reply != nil && m.Reply.ID != "" {
 		event["reply"] = m.Reply.ID
@@ -1966,16 +1977,11 @@ func (c *xmpp_client) kind(address jid.JID) string {
 	return "chat"
 }
 
-// message_send sends a message of a conversation: its text, or a file by its
-// address, a reply to another, or a correction of an earlier one. The id is
-// the app's, so the room's echo is known.
-func (c *xmpp_client) message_send(ctx context.Context, conversation string, id string, body string, file string, reply string, correct string) error {
-	return c.message_out(ctx, conversation, id, omemo_outgoing{body: body, file: file, reply: reply, correct: correct})
-}
-
-// message_out sends a message of a conversation as it goes, in the clear
-// where the conversation was encrypted and can no longer be only where the
-// user chose so.
+// message_out sends a message of a conversation as it goes: its text, or a
+// file by its address, a reply to another, or a correction of an earlier
+// one, in the clear where the conversation was encrypted and can no longer
+// be only where the user chose so. The id is the app's, so the room's echo
+// is known.
 func (c *xmpp_client) message_out(ctx context.Context, conversation string, id string, o omemo_outgoing) error {
 	to, err := xmpp_target(conversation)
 	if err != nil {
@@ -1987,7 +1993,7 @@ func (c *xmpp_client) message_out(ctx context.Context, conversation string, id s
 	if err != nil {
 		return err
 	}
-	text := xmpp_message_text(to.String(), kind, id, o.body, o.file, o.reply, o.correct, sealed)
+	text := xmpp_message_text(to.String(), kind, id, o.body, o.file, o.reply, o.correct, o.unstyled, sealed)
 	c.lock.Lock()
 	if timer := c.typing[conversation]; timer != nil {
 		timer.Stop()
@@ -2005,10 +2011,15 @@ func (c *xmpp_client) message_out(ctx context.Context, conversation string, id s
 	return c.send(ctx, text)
 }
 
-// xmpp_message_text writes a message of a conversation: its text, or a file by
-// its address, a reply to another, or a correction of an earlier one, asking
-// to be marked as read and, between two people, for a receipt.
-func xmpp_message_text(to string, kind string, id string, body string, file string, reply string, correct string, sealed string) string {
+// xmpp_unstyled says the markers in a message's text are only text, so a
+// client shows them as they were typed (XEP-0393).
+const xmpp_unstyled = `<unstyled xmlns="urn:xmpp:styling:0"/>`
+
+// xmpp_message_text writes a message of a conversation: its text, perhaps
+// marked as having no styling, or a file by its address, a reply to another,
+// or a correction of an earlier one, asking to be marked as read and, between
+// two people, for a receipt.
+func xmpp_message_text(to string, kind string, id string, body string, file string, reply string, correct string, unstyled bool, sealed string) string {
 	var b strings.Builder
 	b.WriteString(`<message xmlns="jabber:client" to="` + xmpp_escape(to) + `" type="` + kind + `" id="` + xmpp_escape(id) + `">`)
 	if file != "" {
@@ -2023,6 +2034,11 @@ func xmpp_message_text(to string, kind string, id string, body string, file stri
 		b.WriteString(`<body>` + xmpp_escape(body) + `</body><x xmlns="jabber:x:oob"><url>` + xmpp_escape(file) + `</url></x>`)
 	default:
 		b.WriteString(`<body>` + xmpp_escape(body) + `</body>`)
+	}
+	// Beside an encrypted message too: the original OMEMO carries the text
+	// alone.
+	if unstyled {
+		b.WriteString(xmpp_unstyled)
 	}
 	if correct != "" {
 		b.WriteString(`<replace xmlns="urn:xmpp:message-correct:0" id="` + xmpp_escape(correct) + `"/>`)

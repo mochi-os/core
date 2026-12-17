@@ -1327,20 +1327,25 @@ func (d *omemo_device) seal(ctx context.Context, people []jid.JID, room string, 
 // An omemo_outgoing is a message of a conversation as it goes: its text, or
 // a file by its address; the message it replies to and the one it corrects,
 // which OMEMO 2's envelope carries as the stanza does, since a copy outside
-// the encryption is not taken from a message that has one inside; and
+// the encryption is not taken from a message that has one inside; whether
+// the markers in its text are only text, which the envelope carries too; and
 // whether the user chose to send it in the clear where the conversation was
 // encrypted and can no longer be.
 type omemo_outgoing struct {
-	body    string
-	file    string
-	reply   string
-	correct string
-	clear   bool
+	body     string
+	file     string
+	reply    string
+	correct  string
+	unstyled bool
+	clear    bool
 }
 
 // content is what OMEMO 2's envelope carries of a message.
 func (o omemo_outgoing) content() string {
 	content := `<body xmlns="jabber:client">` + xmpp_escape(o.body) + `</body>`
+	if o.unstyled {
+		content += xmpp_unstyled
+	}
 	if o.correct != "" {
 		content += `<replace xmlns="urn:xmpp:message-correct:0" id="` + xmpp_escape(o.correct) + `"/>`
 	}
@@ -1801,10 +1806,10 @@ func omemo_unenvelope(material []byte, sealed []byte, sender string, room string
 
 // omemo_apply gives a message what its device read in a version: its body,
 // and in OMEMO 2 what its envelope protected - its correction, reply,
-// reactions, withdrawal, file links and fallbacks - in place of what the
-// stanza carries outside the encryption, which any server on the way can
-// add. The original version protects the body alone, so what the stanza
-// carries stands beside it.
+// reactions, withdrawal, file links, fallbacks and word that it has no
+// styling - in place of what the stanza carries outside the encryption,
+// which any server on the way can add. The original version protects the
+// body alone, so what the stanza carries stands beside it.
 func omemo_apply(m *xmpp_message, version string, content string) {
 	m.version = version
 	if version == omemo_legacy {
@@ -1818,7 +1823,7 @@ func omemo_apply(m *xmpp_message, version string, content string) {
 	body := inner.Body
 	m.opened = &body
 	m.Replace, m.Reply, m.Reactions, m.Retract, m.Fasten = inner.Replace, inner.Reply, inner.Reactions, inner.Retract, inner.Fasten
-	m.Links, m.Fallbacks = inner.Links, inner.Fallbacks
+	m.Links, m.Fallbacks, m.Unstyled = inner.Links, inner.Fallbacks, inner.Unstyled
 }
 
 // omemo_read decrypts an encrypted message of an account's as it comes, from

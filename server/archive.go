@@ -471,8 +471,9 @@ var xmpp_archive_ask = func(a *xmpp_account, arguments Map) map[string]any {
 }
 
 // xmpp_archive_items is a message chat keeps as the items the archive gives:
-// its text, carrying its files where it came as one message, else each file
-// as a message of its own after it.
+// its text, marked as having no styling where it was sent so, carrying its
+// files where it came as one message, else each file as a message of its own
+// after it.
 func xmpp_archive_items(a *xmpp_account, message map[string]any) []xmpp_entry {
 	archive, _ := message["archive"].(string)
 	person, _ := message["person"].(string)
@@ -499,6 +500,7 @@ func xmpp_archive_items(a *xmpp_account, message map[string]any) []xmpp_entry {
 		}
 	}
 	files, _ := message["files"].([]any)
+	unstyled, _ := message["unstyled"].(bool)
 	// An encrypted message is given as it came, with the text clients that
 	// cannot read it show, never as the account's device read it.
 	if payload != "" {
@@ -528,6 +530,9 @@ func xmpp_archive_items(a *xmpp_account, message map[string]any) []xmpp_entry {
 	var items []xmpp_entry
 	if body != "" || payload != "" || len(links) > 0 || len(separate) == 0 {
 		extra := payload
+		if unstyled {
+			extra += xmpp_unstyled
+		}
 		for _, link := range links {
 			extra += `<x xmlns="jabber:x:oob"><url>` + xmpp_escape(link) + `</url></x>`
 		}

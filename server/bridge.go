@@ -561,7 +561,7 @@ func api_bridge_rename(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	return sl.None, nil
 }
 
-// mochi.bridge.send(room, entity, object, key="") -> dict | None: Send a Mochi member's message to a relayed room as them, the object as mochi.account.object.create takes it (content, file, reply, thread, or a reaction), and return {id}; key sends it once. Requires the bridge/write permission
+// mochi.bridge.send(room, entity, object, key="") -> dict | None: Send a Mochi member's message to a relayed room as them, the object as mochi.account.object.create takes it (content, file, reply, thread, unstyled, or a reaction), and return {id}; key sends it once. Requires the bridge/write permission
 func api_bridge_send(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var room, entity, key string
 	var value sl.Value
@@ -602,7 +602,7 @@ func api_bridge_send(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	return sl_encode(map[string]any{"id": id}), nil
 }
 
-// mochi.bridge.update(room, entity, id, object) -> dict | None: Send a new version of a message a Mochi member sent to a relayed room: {content}. Requires the bridge/write permission
+// mochi.bridge.update(room, entity, id, object) -> dict | None: Send a new version of a message a Mochi member sent to a relayed room: {content, unstyled}. Requires the bridge/write permission
 func api_bridge_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var room, entity, id string
 	var value sl.Value
@@ -614,8 +614,7 @@ func api_bridge_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 		if err != nil {
 			return sl_error(fn, "%v", err)
 		}
-		text, _ := sl_decode_map(value)["content"].(string)
-		if err := relay_update(user, room, entity, id, text); err != nil {
+		if err := relay_update(user, room, entity, id, sl_decode_map(value)); err != nil {
 			return bridge_failed(fn, room, err)
 		}
 		return sl_encode(map[string]any{"id": id}), nil

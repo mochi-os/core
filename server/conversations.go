@@ -347,7 +347,8 @@ func xmpp_create(ctx context.Context, l *linked, object map[string]any, key stri
 	// The user's choice to send it in the clear where the conversation was
 	// encrypted and can no longer be (omemo_seal_outgoing).
 	clear, _ := object["unencrypted"].(bool)
-	if err := c.message_out(ctx, conversation, id, omemo_outgoing{body: text, file: file, reply: reply, clear: clear}); err != nil {
+	unstyled, _ := object["unstyled"].(bool)
+	if err := c.message_out(ctx, conversation, id, omemo_outgoing{body: text, file: file, reply: reply, unstyled: unstyled, clear: clear}); err != nil {
 		return nil, err
 	}
 	return map[string]any{"id": id, "url": "", "data": map[string]any{}}, nil
@@ -364,7 +365,8 @@ func xmpp_update(ctx context.Context, l *linked, id string, object map[string]an
 	if text == "" {
 		return nil, fmt.Errorf("a correction needs the new text")
 	}
-	if err := c.message_send(ctx, conversation, uid(), text, "", "", id); err != nil {
+	unstyled, _ := object["unstyled"].(bool)
+	if err := c.message_out(ctx, conversation, uid(), omemo_outgoing{body: text, correct: id, unstyled: unstyled}); err != nil {
 		return nil, err
 	}
 	return map[string]any{"id": id, "url": "", "data": map[string]any{}}, nil

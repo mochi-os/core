@@ -2111,7 +2111,7 @@ func xmpp_hosted_send(a *xmpp_account, conversation string, id string, o omemo_o
 	if err != nil {
 		return "", "", err
 	}
-	s, err := xmpp_parse(xmpp_message_text(t.to.String(), t.kind(), id, o.body, o.file, o.reply, o.correct, sealed))
+	s, err := xmpp_parse(xmpp_message_text(t.to.String(), t.kind(), id, o.body, o.file, o.reply, o.correct, o.unstyled, sealed))
 	if err != nil {
 		return "", "", err
 	}
@@ -2159,7 +2159,8 @@ func xmpp_object_create(a *xmpp_account, object map[string]any, key string) (map
 		id = uid()
 	}
 	clear, _ := object["unencrypted"].(bool)
-	archive, sealed, err := xmpp_hosted_send(a, conversation, id, omemo_outgoing{body: text, file: file, reply: reply, clear: clear})
+	unstyled, _ := object["unstyled"].(bool)
+	archive, sealed, err := xmpp_hosted_send(a, conversation, id, omemo_outgoing{body: text, file: file, reply: reply, unstyled: unstyled, clear: clear})
 	if err != nil {
 		return nil, err
 	}

@@ -441,8 +441,12 @@ func cache_remove_unheld(path string) bool {
 	if _, held := cache_holds.running[path]; held {
 		return false
 	}
-	return os.Remove(path) == nil
+	return cache_unlink(path) == nil
 }
+
+// cache_unlink is the removal cache_remove_unheld makes under the holds' lock;
+// a var so a test can see the lock held when a file goes.
+var cache_unlink = os.Remove
 
 // cache_held_paths answers the paths transfers are running on, for a walk that
 // must leave them alone.

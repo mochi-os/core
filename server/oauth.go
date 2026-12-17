@@ -280,36 +280,91 @@ func oauth_oidc_provider(issuer string, tenanted bool) (*oidc.Provider, error) {
 // builds - Mastodon's app registration, Bluesky's client document - so a
 // callback on whatever host a client named would hand the code to that host.
 // Its callback is only ever on a host the server answers for: a domain it
-// serves (web_served_host), or plain HTTP on a loopback name (oauth_loopback)
-// for a development instance reached from the machine itself; empty for any
-// other, where no ceremony begins.
+// serves by a row of its own (domain_hosted, as bluesky_client_base chooses),
+// never one only a wildcard row matches, or plain HTTP on a loopback name
+// (oauth_loopback) for a development instance reached from the machine
+// itself; empty for any other, where no ceremony begins. It is written one
+// way for each such host and port the server serves on - the name as
+// domain_normalise writes it, on a port the configuration names
+// (oauth_authority) - since each callback written another way would be a
+// registration of its own on every Mastodon server named.
 func oauth_redirect(c *gin.Context, provider string) string {
-	path := "/_/auth/oauth/" + provider + "/callback"
 	if c == nil || c.Request == nil {
 		if base := server_public_setting(""); base != "" {
-			return base + path
+			return base + "/_/auth/oauth/" + provider + "/callback"
 		}
 		return ""
 	}
-	if base := server_public_setting((&url.URL{Host: c.Request.Host}).Hostname()); base != "" {
+	return oauth_callback(provider, c.Request.Host, web_is_localhost(c))
+}
+
+// oauth_callback is oauth_redirect for a request that came by a host, from
+// the machine itself where local is set.
+func oauth_callback(provider string, host string, local bool) string {
+	path := "/_/auth/oauth/" + provider + "/callback"
+	if base := server_public_setting((&url.URL{Host: host}).Hostname()); base != "" {
 		return base + path
 	}
 	scheme := "http"
-	if web_https && !web_is_localhost(c) {
+	if web_https && !local {
 		scheme = "https"
 	}
 	if p, ok := oauth_providers()[provider]; ok && p.network == "" {
-		return scheme + "://" + c.Request.Host + path
+		return scheme + "://" + host + path
 	}
-	// A Bluesky ceremony's redirect is the one its client document names, on
-	// the host the request came by, which bluesky_prepare sets.
-	if web_served_host(c) != "" {
-		return scheme + "://" + c.Request.Host + path
+	name, port := host, ""
+	if n, p, err := net.SplitHostPort(host); err == nil {
+		name, port = n, p
 	}
-	if web_is_localhost(c) && oauth_loopback(c.Request.Host) {
-		return "http://" + c.Request.Host + path
+	// A Bluesky ceremony's redirect is the one its client document names
+	// (bluesky_client_base), which bluesky_prepare sets in place of this.
+	if served := domain_normalise(name); served != "" && domain_hosted(served) {
+		return scheme + "://" + oauth_authority(scheme, served, port) + path
+	}
+	if local && oauth_loopback(host) {
+		return "http://" + oauth_authority("http", strings.ToLower(strings.TrimSuffix(strings.Trim(name, "[]"), ".")), port) + path
 	}
 	return ""
+}
+
+// oauth_authority is a network provider's callback authority on a name the
+// server answers for: the name, with the port the Host header names only
+// where the configuration has the server serve plain HTTP on it
+// (web_served_plain) and it is not the scheme's own, and with none
+// otherwise. The socket a request reached is no guide: a proxy on the same
+// machine reaches the server's own port whatever port its clients reached,
+// and names none in the Host header it passes on, where the callback is on
+// the proxy's own. A port the server does not serve on is no callback of its
+// own. HTTPS is only ever served on 443 (web_endpoints), so an https
+// callback carries no port.
+func oauth_authority(scheme string, name string, port string) string {
+	if scheme == "http" && port != "80" && web_served_plain(port) {
+		return net.JoinHostPort(name, port)
+	}
+	if strings.Contains(name, ":") {
+		return "[" + name + "]"
+	}
+	return name
+}
+
+// oauth_built says whether oauth_redirect builds a callback for a provider
+// still: as it builds one for a request that came by the callback's own
+// host, from elsewhere or from the machine itself. One written another way -
+// in other letters, with a trailing dot or a port the server does not serve
+// on, on a name only a wildcard row matches, by a build from before each host
+// had one callback, or on a domain the server no longer serves - is asked
+// for no more.
+func oauth_built(provider string, redirect string) bool {
+	address, err := url.Parse(redirect)
+	if err != nil || address.Host == "" {
+		return false
+	}
+	for _, local := range []bool{false, true} {
+		if oauth_callback(provider, address.Host, local) == redirect {
+			return true
+		}
+	}
+	return false
 }
 
 // oauth_loopback reports whether a request's host names this machine's own

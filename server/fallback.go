@@ -75,11 +75,7 @@ func fallback_enabled() bool {
 // sockets by, calls for a secure one. This is the signal that a usable
 // certificate exists for the WSS half to share.
 func web_https_enabled() bool {
-	ports := ini_ints_commas("web", "ports")
-	if len(ports) == 0 {
-		ports = []int{ini_int("web", "port", 80)}
-	}
-	for _, endpoint := range web_endpoints("", ports) {
+	for _, endpoint := range web_endpoints("", web_ports()) {
 		if endpoint.kind == web_secure {
 			return true
 		}

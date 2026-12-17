@@ -878,3 +878,54 @@ func TestBearerGateKeepsAURLTokenCarried(t *testing.T) {
 		t.Errorf("CONTROL: an app token in the header could not mint a token: %d %s", status, body)
 	}
 }
+
+// A bearer this server cannot verify is set aside and the request goes on
+// without it, which a public action answers as it would anyone: the answer
+// says so (WWW-Authenticate: Bearer error="invalid_token"), whatever its
+// status, so a client drops that token rather than every token a withheld
+// asset answers 403 to. A token that verifies is never so marked.
+func TestBearerGateMarksATokenItCannotVerify(t *testing.T) {
+	app, _, session := web_bearer_env(t)
+	answer := func(cookie, authorization, method, action string) *httptest.ResponseRecorder {
+		gin.SetMode(gin.TestMode)
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(method, "/bearertest/"+action, nil)
+		c.Request.Header.Set("Accept", "application/json")
+		if cookie != "" {
+			c.Request.AddCookie(&http.Cookie{Name: "session", Value: cookie})
+		}
+		c.Request.Header.Set("Authorization", authorization)
+		web_action(c, app, action, nil, routing_class)
+		return w
+	}
+	const mark = `Bearer error="invalid_token"`
+
+	for _, tt := range []struct{ name, cookie, authorization, action string }{
+		{"a forged JWT on a public action", "", "Bearer aaa.bbb.ccc", "-/avatar"},
+		{"garbage on a public action", "", "Bearer notarealtoken", "-/open"},
+		{"an unknown API token", "", "Bearer mochi-notarealtoken", "-/open"},
+		{"a forged JWT beside the session", session, "Bearer aaa.bbb.ccc", "-/private"},
+	} {
+		w := answer(tt.cookie, tt.authorization, "GET", tt.action)
+		if got := w.Header().Get("WWW-Authenticate"); got != mark {
+			t.Errorf("THE POINT: %s answered %d with WWW-Authenticate %q, want %q", tt.name, w.Code, got, mark)
+		}
+	}
+
+	asset := auth_create_asset_token("bearer-user", session_hash(session), app.id)
+	ordinary := auth_create_app_token("bearer-user", session_hash(session), app.id)
+	if asset == "" || ordinary == "" {
+		t.Fatal("could not mint the tokens")
+	}
+	for _, tt := range []struct{ name, authorization, action string }{
+		{"an asset token on an asset action", "Bearer " + asset, "-/avatar"},
+		{"an asset token set aside on another action", "Bearer " + asset, "-/open"},
+		{"the app's token", "Bearer " + ordinary, "-/private"},
+	} {
+		w := answer("", tt.authorization, "GET", tt.action)
+		if got := w.Header().Get("WWW-Authenticate"); got != "" {
+			t.Errorf("CONTROL: %s answered %d marked %q; a token that verifies is never marked", tt.name, w.Code, got)
+		}
+	}
+}

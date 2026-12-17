@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -490,6 +491,87 @@ func TestMastodonRegistrationEachDomain(t *testing.T) {
 	}
 	if n := registrations(); n != 2 {
 		t.Errorf("%d registrations after later links on both domains, want 2", n)
+	}
+}
+
+// TestMastodonRegistrationsBounded: no more than
+// mastodon_registrations_maximum registrations are kept on one Mastodon
+// server, and a new redirect is never refused for them. Making a new one
+// puts out those for a redirect oauth_redirect no longer builds - in other
+// letters, with a trailing dot or a port the server does not serve on, over
+// HTTPS it does not serve, on a name only a wildcard row matches, on a
+// domain no longer served, or none - then the least recently used past the
+// bound, a registration used again counting as used then. Another server's
+// registrations are its own.
+func TestMastodonRegistrationsBounded(t *testing.T) {
+	create_linked_test_env(t)
+	fake := create_mastodon_fake(t)
+	host := fake_host(fake.server)
+	ctx := t.Context()
+	saved := web_https
+	web_https = false
+	t.Cleanup(func() { web_https = saved })
+	t.Setenv("MOCHI_WEB_PORTS", "80,8080")
+	setting_set("oauth_public_url", "")
+	db := db_open("db/networks.db")
+	oauth_served_domain("*.wild.example")
+	redirect := func(authority string) string { return "http://" + authority + "/_/auth/oauth/mastodon/callback" }
+	insert := func(host string, redirect string, used int) {
+		db.exec("insert into clients (host, network, redirect, id, secret, created, used) values (?, 'mastodon', ?, ?, 's', 1, ?)", host, redirect, "c-"+redirect, used)
+	}
+	// The bound's worth that oauth_redirect builds, the first least
+	// recently used, and one on a port the server serves on.
+	for i := range mastodon_registrations_maximum - 1 {
+		name := "d" + strconv.Itoa(i) + ".example"
+		oauth_served_domain(name)
+		insert(host, redirect(name), i+1)
+	}
+	insert(host, redirect("d0.example:8080"), 1000)
+	stale := []string{redirect("D1.EXAMPLE"), redirect("d1.example."), redirect("d1.example:9999"), "https://d1.example/_/auth/oauth/mastodon/callback", redirect("x.wild.example"), redirect("gone.example"), ""}
+	for _, r := range stale {
+		insert(host, r, 2000)
+		insert("other.example", r, 2000)
+	}
+	for _, r := range []string{redirect("d0.example"), redirect("d0.example:8080")} {
+		if !oauth_built("mastodon", r) {
+			t.Fatalf("CONTROL: %s is not one oauth_redirect builds", r)
+		}
+	}
+	registrations := func() int {
+		fake.lock.Lock()
+		defer fake.lock.Unlock()
+		return fake.registrations
+	}
+	if id, _, err := mastodon_client(ctx, nil, host, redirect("d0.example")); err != nil || id != "c-"+redirect("d0.example") || registrations() != 0 {
+		t.Fatalf("CONTROL: a redirect registered already = %q %v, after %d asked", id, err, registrations())
+	}
+	oauth_served_domain("new.example")
+	if id, _, err := mastodon_client(ctx, nil, host, redirect("new.example")); err != nil || id == "" || registrations() != 1 {
+		t.Fatalf("THE POINT: a registration past the bound = %q %v, after %d asked, want it made", id, err, registrations())
+	}
+	kept := map[string]bool{}
+	rows, _ := db.rows("select redirect from clients where host=? and network='mastodon'", host)
+	for _, row := range rows {
+		kept[row_string(row, "redirect")] = true
+	}
+	if len(rows) != mastodon_registrations_maximum {
+		t.Errorf("THE POINT: %d registrations kept on the server, want %d", len(rows), mastodon_registrations_maximum)
+	}
+	for _, r := range stale {
+		if kept[r] {
+			t.Errorf("THE POINT: the registration for %q, which oauth_redirect no longer builds, is kept", r)
+		}
+	}
+	if kept[redirect("d1.example")] {
+		t.Error("THE POINT: the least recently used registration is kept past the bound")
+	}
+	for _, r := range []string{redirect("new.example"), redirect("d0.example"), redirect("d0.example:8080"), redirect("d2.example")} {
+		if !kept[r] {
+			t.Errorf("THE POINT: the registration for %s went", r)
+		}
+	}
+	if n := db.integer("select count(*) from clients where host='other.example' and network='mastodon'"); n != len(stale) {
+		t.Errorf("another server's registrations number %d, want the %d it held", n, len(stale))
 	}
 }
 

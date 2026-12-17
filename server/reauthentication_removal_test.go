@@ -171,7 +171,7 @@ func TestReauthenticateMarksTheRequest(t *testing.T) {
 	create_test_sessions_db(t)
 	user := create_permission_test_user(t, "u-mark")
 	app := create_external_app("app2")
-	if err := permission_grant(user, app.id, "user/sessions/write"); err != nil {
+	if err := permission_grant(user, app.id, "user/reauthentication/write"); err != nil {
 		t.Fatal(err)
 	}
 	fn := sl.NewBuiltin("mochi.user.session.reauthenticate", api_user_session_reauthenticate)
@@ -195,10 +195,40 @@ func TestReauthenticateMarksTheRequest(t *testing.T) {
 		t.Fatal("CONTROL: the request is marked before any step-up")
 	}
 	if value, err := api_user_session_reauthenticate(thread, fn, sl.Tuple{sl.String(token)}, nil); err != nil || value != sl.True {
-		t.Fatalf("CONTROL: the session's own spend of its proof answered %v %v", value, err)
+		t.Fatalf("THE POINT: the session's own spend of its proof, under user/reauthentication/write, answered %v %v", value, err)
 	}
 	if !reauthenticated(thread) {
 		t.Error("THE POINT: the spent proof did not mark the request")
+	}
+}
+
+// mochi.user.session.reauthenticate is gated on user/reauthentication/write:
+// an app holding neither it nor user/sessions/write is refused, and one
+// holding only user/sessions/write, which gated it before, spends a proof for
+// one release.
+func TestReauthenticateHasAPermissionOfItsOwn(t *testing.T) {
+	create_test_sessions_db(t)
+	user := create_permission_test_user(t, "u-own")
+	fn := sl.NewBuiltin("mochi.user.session.reauthenticate", api_user_session_reauthenticate)
+	spend := func(app *App) (sl.Value, error) {
+		token, _ := reauthentication_advance(user, "s-own", "email")
+		if token == "" {
+			t.Fatal("CONTROL: no proof made")
+		}
+		thread := create_test_thread(user, app)
+		thread.SetLocal("session", "s-own")
+		return api_user_session_reauthenticate(thread, fn, sl.Tuple{sl.String(token)}, nil)
+	}
+	var permission *PermissionError
+	if _, err := spend(create_external_app("stranger")); !errors.As(err, &permission) || permission.Permission != "user/reauthentication/write" {
+		t.Errorf("THE POINT: an app holding neither permission spent a proof: %v", err)
+	}
+	older := create_external_app("older")
+	if err := permission_grant(user, older.id, "user/sessions/write"); err != nil {
+		t.Fatal(err)
+	}
+	if value, err := spend(older); err != nil || value != sl.True {
+		t.Errorf("an app holding only user/sessions/write, for one release, answered %v %v", value, err)
 	}
 }
 
@@ -266,7 +296,8 @@ func TestStepUpFactorsNeedOnlyTheSigningPermission(t *testing.T) {
 
 // Forums asks for a step-up before its hosted group account goes, and a
 // restricted permission comes only from a default grant: so Forums holds what
-// the step-up's checks and its spend need.
+// the step-up's checks and its spend need, and nothing that changes the
+// user's factors or ends their sessions.
 func TestForumsHoldsTheStepUpGrants(t *testing.T) {
 	held := map[string]bool{}
 	for _, app := range apps_default {
@@ -277,13 +308,16 @@ func TestForumsHoldsTheStepUpGrants(t *testing.T) {
 			held[grant.Permission] = true
 		}
 	}
-	for _, permission := range []string{"user/authentication/read", "user/authentication/sign", "user/sessions/write", "user/verification/write"} {
+	for _, permission := range []string{"user/authentication/read", "user/authentication/sign", "user/reauthentication/write", "user/verification/write"} {
 		if !held[permission] {
 			t.Errorf("THE POINT: Forums has no default grant of %s, which its step-up needs", permission)
 		}
 	}
 	if held["user/authentication/write"] {
 		t.Error("THE POINT: Forums holds user/authentication/write, the power to change the user's factors, which a step-up does not need")
+	}
+	if held["user/sessions/write"] {
+		t.Error("THE POINT: Forums holds user/sessions/write, the power to revoke the user's sessions and other apps' tokens, which a step-up does not need")
 	}
 }
 

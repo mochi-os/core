@@ -4486,8 +4486,8 @@ func TestClientsInvitationsHeld(t *testing.T) {
 		t.Errorf("THE POINT: root told he left a room bob's invitation to stands: %v", left)
 	}
 
-	// A join is made through the latest invitation's server, and where that
-	// server is not in the room, through the room's own.
+	// A join asks the room's own server before any invitation's: mallory's,
+	// the latest, whose server is not in the room, is never asked.
 	pair := r.room("Pair", "invite")
 	status, body = put(r, pair, r.event(pair, bob, spec.MRoomMember, &invitee, map[string]any{"membership": spec.Invite}))
 	if status != 200 {
@@ -4505,6 +4505,14 @@ func TestClientsInvitationsHeld(t *testing.T) {
 	networks_database().exec("update invites set created=created+60 where room=? and sender=?", pair, mallory)
 	if _, err := o.JoinRoomByID(ctx, id.RoomID(pair)); err != nil || rooms_membership(pair, invitee) != spec.Join {
 		t.Errorf("THE POINT: root's join with mallory's the latest invitation = %v, membership %q", err, rooms_membership(pair, invitee))
+	}
+	stranger.lock.Lock()
+	answered := slices.ContainsFunc(stranger.asked, func(request string) bool {
+		return strings.Contains(request, "make_join/"+url.PathEscape(pair)) || strings.Contains(request, "make_join/"+pair)
+	})
+	stranger.lock.Unlock()
+	if answered {
+		t.Error("THE POINT: the join asked mallory's server, whose invitation came after bob's, before the room's own")
 	}
 	if held(pair) {
 		t.Errorf("THE POINT: invitations kept once root joined: %v", senders(pair))
@@ -4549,6 +4557,166 @@ func TestClientsInvitationsHeld(t *testing.T) {
 	}
 	if again, err := o.SyncRequest(ctx, 0, "", "", false, ""); err != nil || held(away) || again.Rooms.Invite[id.RoomID(away)] != nil {
 		t.Errorf("THE POINT: the withdrawn invitation came back = %+v %v, kept %v", again.Rooms, err, held(away))
+	}
+}
+
+// TestRoomsThroughAsksTheRoomFirst: a join asks the servers it is given and
+// the room id's own before any invitation's server, and the invitations'
+// servers in the order they were first seen, a sender's invitation sent
+// again keeping its place, so a later invitation from someone who knows the
+// room's id never answers the join ahead of them. A join no invitation
+// drives asks the servers it is given alone, and the room id's server only
+// where it is given none.
+func TestRoomsThroughAsksTheRoomFirst(t *testing.T) {
+	snapshots_test_store(t)
+	const room, user = "!r:origin.example", "@u:example.com"
+	keep := func(sender string, body string) {
+		t.Helper()
+		if err := rooms_invite_keep(room, user, "10", sender, body, "[]"); err != nil {
+			t.Fatalf("CONTROL: %s's invitation not kept: %v", sender, err)
+		}
+	}
+	keep("@bob:genuine.example", "{}")
+	networks_database().exec("update invites set created=created-60 where sender='@bob:genuine.example'")
+	keep("@mallory:mallory.example", "{}")
+	networks_database().exec("update invites set created=created-30 where sender='@mallory:mallory.example'")
+	keep("@bob:genuine.example", `{"again":true}`)
+	if row, _ := networks_database().row("select body from invites where room=? and user=? and sender='@bob:genuine.example'", room, user); row_string(row, "body") != `{"again":true}` {
+		t.Errorf("CONTROL: bob's invitation sent again was kept as %v", row)
+	}
+	for _, c := range []struct {
+		given []spec.ServerName
+		want  []spec.ServerName
+	}{
+		{[]spec.ServerName{"via.example"}, []spec.ServerName{"via.example", "origin.example", "genuine.example", "mallory.example"}},
+		{nil, []spec.ServerName{"origin.example", "genuine.example", "mallory.example"}},
+	} {
+		if got := rooms_through(room, user, c.given); !slices.Equal(got, c.want) {
+			t.Errorf("THE POINT: a join given %v asks %v, want %v", c.given, got, c.want)
+		}
+	}
+	if got := rooms_through("!v12room", user, []spec.ServerName{"via.example"}); !slices.Equal(got, []spec.ServerName{"via.example"}) {
+		t.Errorf("a join to a room whose id names no server asks %v", got)
+	}
+	if got := rooms_through("!other:origin.example", user, []spec.ServerName{"via.example"}); !slices.Equal(got, []spec.ServerName{"via.example"}) {
+		t.Errorf("a join no invitation drives, given a server, asks %v, want it alone", got)
+	}
+	if got := rooms_through("!other:origin.example", user, nil); !slices.Equal(got, []spec.ServerName{"origin.example"}) {
+		t.Errorf("a join no invitation drives, given none, asks %v, want the room id's server", got)
+	}
+}
+
+// TestRoomsInvitesBounded: a user's invitations to rooms no one here is in
+// are bounded across the rooms, and those from one server within that, and a
+// new one is never refused. A server past its share puts out its own oldest,
+// whatever room it names, never another's: the genuine member's invitation
+// to a room a stranger filled with throwaway senders is kept. A user past
+// the bound has the oldest of the server holding the most put out, of
+// servers holding as many the one first seen latest, so the invitation first
+// seen stays. One sent again puts out nothing, another user's are their own,
+// and a user left invited to a room no more is told: their syncs leave it
+// and their apps are told they left it.
+func TestRoomsInvitesBounded(t *testing.T) {
+	snapshots_test_store(t)
+	const room, user = "!r:origin.example", "@u:example.com"
+	matrix_test_owners(t, user)
+	var told []string
+	saved := linked_inbound
+	linked_inbound = func(_ *User, _ string, _ string, events []map[string]any) bool {
+		for _, e := range events {
+			if e["left"] == true {
+				told = append(told, fmt.Sprint(e["conversation"]))
+			}
+		}
+		return true
+	}
+	t.Cleanup(func() { linked_inbound = saved })
+	db := networks_database()
+	// Each new invitation is first seen a moment after the last.
+	moment := int64(0)
+	send := func(room string, user string, sender string) error {
+		err := rooms_invite_keep(room, user, "10", sender, "{}", "[]")
+		moment++
+		db.exec("update invites set created=? where room=? and user=? and sender=? and created>1000000", moment, room, user, sender)
+		return err
+	}
+	keep := func(room string, user string, sender string) {
+		t.Helper()
+		if err := send(room, user, sender); err != nil {
+			t.Fatalf("CONTROL: %s's invitation to %s not kept: %v", sender, room, err)
+		}
+	}
+	held := func(room string, sender string) bool {
+		found, _ := db.exists("select 1 from invites where room=? and user=? and sender=?", room, user, sender)
+		return found
+	}
+	count := func(where string) int {
+		return db.integer("select count(*) from invites where user=? and "+where, user)
+	}
+
+	keep("!v:origin.example", "@v:example.com", "@s0:stranger.example")
+	for i := range rooms_invites_server {
+		send(room, user, "@s"+strconv.Itoa(i)+":stranger.example")
+	}
+	if err := send(room, user, "@bob:genuine.example"); err != nil || !held(room, "@bob:genuine.example") {
+		t.Fatalf("THE POINT: the genuine member's invitation to a room a stranger filled was not kept: %v", err)
+	}
+	keep(room, user, "@over:stranger.example")
+	keep("!q:origin.example", user, "@other:stranger.example")
+	if held(room, "@s0:stranger.example") || held(room, "@s1:stranger.example") || !held(room, "@bob:genuine.example") {
+		t.Errorf("THE POINT: a stranger past its share put out its oldest %v %v, the genuine invitation %v", !held(room, "@s0:stranger.example"), !held(room, "@s1:stranger.example"), !held(room, "@bob:genuine.example"))
+	}
+	if n := count("sender like '%:stranger.example'"); n != rooms_invites_server {
+		t.Errorf("THE POINT: the stranger holds %d of the user's invitations, want %d", n, rooms_invites_server)
+	}
+	keep(room, user, "@s5:stranger.example")
+	if n := count("1"); n != rooms_invites_server+1 || !held(room, "@s2:stranger.example") {
+		t.Errorf("an invitation sent again put one out: %d held", n)
+	}
+	if len(told) != 0 {
+		t.Errorf("CONTROL: told of %v, every room still holding an invitation", told)
+	}
+
+	// Servers holding one each, to the bound: past it the stranger, holding
+	// the most, gives up its oldest.
+	first := count("1")
+	for i := first; i < rooms_invites_maximum; i++ {
+		keep("!x"+strconv.Itoa(i)+":x.example", user, "@x:x"+strconv.Itoa(i)+".example")
+	}
+	keep("!new:new.example", user, "@new:new.example")
+	if n := count("1"); n != rooms_invites_maximum {
+		t.Errorf("THE POINT: %d invitations held past the bound, want %d", n, rooms_invites_maximum)
+	}
+	if held(room, "@s2:stranger.example") || !held(room, "@bob:genuine.example") || !held("!new:new.example", "@new:new.example") {
+		t.Errorf("THE POINT: past the bound the stranger's oldest went %v, the genuine invitation stays %v, the new one is kept %v", !held(room, "@s2:stranger.example"), held(room, "@bob:genuine.example"), held("!new:new.example", "@new:new.example"))
+	}
+
+	// With every server holding one, the server first seen latest gives up
+	// its invitation, and the user, invited to its room no more, is told.
+	db.exec("delete from invites where user=? and sender like '%:stranger.example'", user)
+	last := ""
+	for i := 0; count("1") < rooms_invites_maximum; i++ {
+		last = "!y" + strconv.Itoa(i) + ":y.example"
+		keep(last, user, "@y:y"+strconv.Itoa(i)+".example")
+	}
+	keep("!late:late.example", user, "@late:late.example")
+	earliest := strconv.Itoa(first)
+	if found, _ := db.exists("select 1 from invites where room=? and user=?", last, user); found || !held(room, "@bob:genuine.example") || !held("!x"+earliest+":x.example", "@x:x"+earliest+".example") || !held("!late:late.example", "@late:late.example") {
+		t.Errorf("THE POINT: among servers holding one each, the one first seen latest kept its invitation %v, the genuine one went %v", found, !held(room, "@bob:genuine.example"))
+	}
+	if !slices.Equal(told, []string{last}) {
+		t.Errorf("THE POINT: the apps were told the user left %v, want %s alone", told, last)
+	}
+	owned := clients_database(user)
+	if owned == nil {
+		t.Fatal("CONTROL: the user's own networks.db did not open")
+	}
+	defer owned.close()
+	if row, _ := owned.row("select kind from pending where room=? and user=?", last, user); row_string(row, "kind") != spec.Leave {
+		t.Errorf("THE POINT: the user's syncs hold %v for the room invited to no more, want it left", row)
+	}
+	if found, _ := db.exists("select 1 from invites where room='!v:origin.example' and user='@v:example.com'"); !found {
+		t.Error("another user's invitation was put out")
 	}
 }
 

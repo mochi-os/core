@@ -2001,10 +2001,10 @@ func TestPushRefusesADeltaOntoABaseOfAnotherSize(t *testing.T) {
 	small := read_blob(t, repo, []byte("tiny"))
 	git_close(repo.Storer)
 
-	receive := func(parts ...store_part) (uint64, error) {
+	receive := func(data []byte) (uint64, error) {
 		t.Helper()
 		staging := store_stage(t, path)
-		file := store_spool(t, staging, store_parts(parts...))
+		file := store_spool(t, staging, data)
 		var before, after runtime.MemStats
 		runtime.GC()
 		runtime.ReadMemStats(&before)
@@ -2013,7 +2013,7 @@ func TestPushRefusesADeltaOntoABaseOfAnotherSize(t *testing.T) {
 		return after.TotalAlloc - before.TotalAlloc, err
 	}
 	var refusal *git_refusal
-	allocated, err := receive(push_reference_delta(large, 6))
+	allocated, err := receive(store_parts(push_reference_delta(large, 6)))
 	if !errors.As(err, &refusal) || !strings.Contains(err.Error(), "repository holds") {
 		t.Errorf("THE POINT: a delta declaring 6 bytes onto a %d byte blob gave %v, want a refusal", size, err)
 	}
@@ -2021,8 +2021,47 @@ func TestPushRefusesADeltaOntoABaseOfAnotherSize(t *testing.T) {
 		t.Errorf("THE POINT: refusing a delta onto a %d byte blob allocated %d bytes: the base was read", size, allocated)
 	}
 
+	// The same delta in a pack with a fault that leaves it to be stored object
+	// by object, whose parse reads the base whole as well: the base is checked
+	// before any such fault is looked at. A pack the first pass cannot read
+	// to its end, and a delta onto a base the repository cannot read, are
+	// refused outright.
+	delta := store_parts(push_reference_delta(large, 6))
+	short := store_part{kind: plumbing.BlobObject, size: 100, content: []byte("hello\n")}
+	whole := store_parts(push_reference_delta(large, 6), store_part{kind: plumbing.BlobObject, size: 6, content: []byte("hello\n")})
+	// A base the repository holds as a file that cannot be read.
+	broken := plumbing.NewHash("0123456789abcdef0123456789abcdef01234567")
+	name := filepath.Join(path, "objects", broken.String()[:2], broken.String()[2:])
+	if err := os.MkdirAll(filepath.Dir(name), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(name, []byte("not an object"), 0444); err != nil {
+		t.Fatal(err)
+	}
+	faults := []struct {
+		name string
+		data []byte
+		want string
+	}{
+		{"beside an entry short of its size", store_parts(push_reference_delta(large, 6), short), "repository holds"},
+		{"cut at its checksum", delta[:len(delta)-sha1.Size], "repository holds"},
+		{"with bytes after its checksum", append(append([]byte{}, delta...), "trailing"...), "repository holds"},
+		{"cut inside its last entry", whole[:len(whole)-sha1.Size-4], "cannot be read"},
+		{"behind a header that is not a pack's", append([]byte("JUNK"), delta[4:]...), "cannot be read"},
+		{"onto a base the repository cannot read", store_parts(push_reference_delta(broken, 6)), "repository cannot read"},
+	}
+	for _, fault := range faults {
+		allocated, err := receive(fault.data)
+		if !errors.As(err, &refusal) || !strings.Contains(err.Error(), fault.want) {
+			t.Errorf("THE POINT: a delta declaring 6 bytes onto a %d byte blob, %s, gave %v, want a refusal", size, fault.name, err)
+		}
+		if allocated > uint64(size/2) {
+			t.Errorf("THE POINT: a delta onto a %d byte blob, %s, allocated %d bytes: the base was read", size, fault.name, allocated)
+		}
+	}
+
 	// A second delta naming the same base with another size than the first.
-	_, err = receive(push_reference_delta(small, 4), push_reference_delta(small, 3))
+	_, err = receive(store_parts(push_reference_delta(small, 4), push_reference_delta(small, 3)))
 	if !errors.As(err, &refusal) || !strings.Contains(err.Error(), "declaring it") {
 		t.Errorf("THE POINT: two deltas declaring one base 4 and 3 bytes gave %v, want a refusal", err)
 	}

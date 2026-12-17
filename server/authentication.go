@@ -54,6 +54,10 @@ var (
 	jwt_expiry_asset = int64(30 * 60)
 )
 
+var api_user_failures = sls.FromStringDict(sl.String("mochi.user.failures"), sl.StringDict{
+	"clear": sl.NewBuiltin("mochi.user.failures.clear", api_user_failures_clear),
+})
+
 var api_user_recovery = sls.FromStringDict(sl.String("mochi.user.recovery"), sl.StringDict{
 	"count":    sl.NewBuiltin("mochi.user.recovery.count", api_user_recovery_count),
 	"generate": sl.NewBuiltin("mochi.user.recovery.generate", api_user_recovery_generate),
@@ -267,16 +271,26 @@ func auth_tripped_escalate(user *User, required []string) []string {
 
 // auth_tripped reports whether an account's run of wrong guesses
 // (account_failures_tripped) holds it, so that a guessable factor only
-// completes what an unguessable one began. It holds only where an unguessable
-// factor can begin it: the emailed code the user allows, or opens with
-// (auth_tripped_opener), a passkey or a provider. An account with none of them
-// is left to the account gates' spacing alone, as nothing it holds could let
-// its owner in until the count is forgotten.
+// completes what an unguessable one began: the emailed code the user allows,
+// or opens with (auth_tripped_opener), a passkey, a provider, or a recovery
+// code, which opens a tripped account by itself (web_recovery_login). It holds
+// for an account with none of them too: the gates' spacing alone would leave
+// its authenticator to be guessed, and a stranger who keeps it out until the
+// count is forgotten gains nothing, where one who guesses it gains the account.
 func auth_tripped(user *User) bool {
-	if user == nil || !account_failures_tripped(user.UID) {
-		return false
+	return user != nil && account_failures_tripped(user.UID)
+}
+
+// auth_tripped_refuse answers an authenticator code a tripped account will not
+// take on its own (auth_tripped): asking for the emailed code first where the
+// account can be sent one, and otherwise saying only that too many codes were
+// tried, as asking for a code nothing will send would leave its owner waiting.
+func auth_tripped_refuse(c *gin.Context, user *User) {
+	if user_method_allowed(user, "email") || auth_tripped_opener(user) {
+		respond_error(c, http.StatusForbidden, "email_code_required", "errors.email_code_required", nil)
+		return
 	}
-	return user_method_allowed(user, "email") || user_method_usable(user, "passkey") || user_method_usable(user, "oauth") || auth_tripped_opener(user)
+	respond_error(c, http.StatusForbidden, "too_many_logins", "errors.too_many_logins", nil)
 }
 
 // auth_tripped_opener reports whether the emailed code opens a sign-in or a
@@ -551,7 +565,7 @@ func web_auth_totp(c *gin.Context) {
 	proven := partial_proven(c, user)
 	if auth_tripped(user) && !proven {
 		audit_login_failed(input.Email, rate_limit_client_ip(c), "totp_tripped")
-		respond_error(c, http.StatusForbidden, "email_code_required", "errors.email_code_required", nil)
+		auth_tripped_refuse(c, user)
 		return
 	}
 	if !auth_lockout_guard(c, user) {
@@ -860,7 +874,9 @@ func user_has_login_factor(user *User, required, disabled map[string]bool) bool 
 
 // user_factor_removal_blocked reports why removing the user's last credential
 // for a factor must be refused, or "": "required" (still in the required set,
-// un-require it first) or "last" (the only factor that could still sign in).
+// un-require it first), "last" (the only factor that could still sign in) or
+// "opener" (the last thing that opens the account once wrong authenticator
+// codes trip it, user_opener_lost).
 func user_factor_removal_blocked(user *User, method string) string {
 	required := methods_parse(user.Methods)
 	if required[method] {
@@ -871,7 +887,47 @@ func user_factor_removal_blocked(user *User, method string) string {
 	if !user_has_login_factor(user, required, disabled) {
 		return "last"
 	}
+	if user_opener_lost(user, disabled) {
+		return "opener"
+	}
 	return ""
+}
+
+// user_opener_kept reports whether something nobody can guess still opens the
+// account once its run of wrong guesses holds it (auth_tripped), given the
+// methods the user would then have turned off: the emailed code where the
+// operator allows it (a factor the user allows, or the opener
+// auth_tripped_opener makes of it), a passkey, a provider, or recovery codes
+// the user holds and may use. Without one, anyone who sends ten wrong
+// authenticator codes a day keeps the owner out for good.
+func user_opener_kept(user *User, disabled map[string]bool) bool {
+	if auth_method_allowed("email") {
+		return true
+	}
+	for _, m := range []string{"passkey", "oauth"} {
+		if !disabled[m] && auth_method_allowed(m) && user_method_available(user, m) {
+			return true
+		}
+	}
+	return !disabled["recovery"] && auth_method_allowed("recovery") && recovery_held(user.UID)
+}
+
+// user_opener_lost reports whether a change to the methods the user has turned
+// off would leave the authenticator signing the account in with nothing
+// unguessable to open it once tripped (user_opener_kept), where something does
+// now. An account already in that state is not held to it by an unrelated
+// change, which would only leave it there.
+func user_opener_lost(user *User, disabled map[string]bool) bool {
+	if disabled["totp"] || !auth_method_allowed("totp") || !user_method_available(user, "totp") {
+		return false
+	}
+	return !user_opener_kept(user, disabled) && user_opener_kept(user, methods_parse(user.Disabled))
+}
+
+// recovery_held reports whether the account holds an unused recovery code.
+func recovery_held(uid string) bool {
+	held, _ := db_open("db/users.db").exists("select 1 from recovery where user=?", uid)
+	return held
 }
 
 // user_factor_removal_refusal is user_factor_removal_blocked as the refusal a
@@ -884,14 +940,16 @@ func user_factor_removal_refusal(user *User, method string) *Refusal {
 		return refuse(http.StatusConflict, "errors.method_required", nil)
 	case "last":
 		return refuse(http.StatusConflict, "errors.method_last", nil)
+	case "opener":
+		return refuse(http.StatusConflict, "errors.method_opener", nil)
 	}
 	return nil
 }
 
 // user_methods_configure sets one login method to "disabled", "allowed" or
 // "required", enforcing operator policy, credential availability and the
-// at-least-one-factor rule. Returns "", "invalid", "blocked", "credential" or
-// "last".
+// at-least-one-factor rule. Returns "", "invalid", "blocked", "credential",
+// "last" or "opener".
 func user_methods_configure(user *User, method, state string) string {
 	if refusal := user_method_refusal(user, method, state); refusal != "" {
 		return refusal
@@ -918,8 +976,8 @@ func user_methods_configure(user *User, method, state string) string {
 
 // user_method_refusal reports why setting one login method to "disabled",
 // "allowed" or "required" must be refused, or "": "invalid", "blocked",
-// "credential" or "last". Writes nothing, so a caller configuring several
-// methods can check them all before committing any.
+// "credential", "last" or "opener" (user_opener_lost). Writes nothing, so a
+// caller configuring several methods can check them all before committing any.
 func user_method_refusal(user *User, method, state string) string {
 	known := false
 	for _, m := range auth_method_list {
@@ -972,6 +1030,9 @@ func user_method_refusal(user *User, method, state string) string {
 
 	if !user_has_login_factor(user, required, disabled) {
 		return "last"
+	}
+	if user_opener_lost(user, disabled) {
+		return "opener"
 	}
 	return ""
 }
@@ -1239,7 +1300,7 @@ func api_user_methods_required(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwar
 // mochi.user.methods.configure(method, state) -> string: set one login
 // method's per-user state ("disabled" | "allowed" | "required"). Returns
 // "" on success, or an error code ("invalid" | "blocked" | "credential" |
-// "last") the calling action maps to a translated message.
+// "last" | "opener") the calling action maps to a translated message.
 func api_user_methods_configure(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "user/authentication/write"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -1353,6 +1414,34 @@ func api_user_methods_reset(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs 
 	}
 	db.exec("update users set methods='email', disabled='' where uid=?", id)
 	audit_authentication_changed(target_name, "admin_reset")
+	return sl.True, nil
+}
+
+// mochi.user.failures.clear(user) -> bool: Admin: forget a user's run of wrong
+// sign-in guesses and lift their authenticator's lock, so a user whom others'
+// wrong codes have locked out can sign in again. False for an unknown user.
+func api_user_failures_clear(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	if err := require_permission(t, fn, "user/authentication/write"); err != nil {
+		return sl_error(fn, "%v", err)
+	}
+	admin := principal_caller(t)
+	if admin == nil {
+		return sl_error(fn, "no user")
+	}
+	if !admin.administrator() {
+		return sl_error(fn, "admin required")
+	}
+	var id string
+	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "user", &id); err != nil {
+		return sl_error(fn, "%v", err)
+	}
+	row, _ := db_open("db/users.db").row("select uid, username from users where uid=?", id)
+	if row == nil {
+		return sl.False, nil
+	}
+	account_failures_clear(row_string(row, "uid"))
+	db_open("db/sessions.db").exec("delete from lockouts where user=?", row_string(row, "uid"))
+	audit_authentication_changed(row_string(row, "username"), "failures_cleared")
 	return sl.True, nil
 }
 
@@ -1487,7 +1576,10 @@ func authentication_managing(t *sl.Thread, fn *sl.Builtin) error {
 }
 
 // mochi.user.totp.verify(code): during setup, verifies the code and marks
-// TOTP enabled (returns bool). When TOTP is already enabled, this is a
+// TOTP enabled (returns bool, or {ok, codes} when nothing else would open the
+// account once wrong codes lock it: recovery codes made in the same step and
+// shown this once; refused where recovery codes are turned off). When TOTP is
+// already enabled, this is a
 // step-up re-verify: it advances the re-authentication accrual and returns
 // the result dict ({"token": ...} or {"remaining": [...]}), or None on a
 // bad code.
@@ -1538,9 +1630,14 @@ func api_user_totp_verify(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 	// - a code from the old one falls through and re-authenticates.
 	if manage == nil && pending != "" && totp.Validate(code, pending) {
 		proven = true
+		issue, refusal := totp_enrolment_codes(user)
+		if refusal != nil {
+			return sl_error(fn, "%v", refusal)
+		}
+		answer := totp_enrolled(user, issue)
 		db.exec("update totp set secret=?, verified=1, pending='' where user=?", pending, user.UID)
 		audit_authentication_changed(user.Username, "totp_enabled")
-		return sl.True, nil
+		return answer, nil
 	}
 
 	// When TOTP is already enabled this call is a step-up re-verify, not
@@ -1576,9 +1673,41 @@ func api_user_totp_verify(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 		return sl.False, nil
 	}
 	proven = true
+	issue, refusal := totp_enrolment_codes(user)
+	if refusal != nil {
+		return sl_error(fn, "%v", refusal)
+	}
+	answer := totp_enrolled(user, issue)
 	db.exec("update totp set verified=1 where user=?", user.UID)
 	audit_authentication_changed(user.Username, "totp_enabled")
-	return sl.True, nil
+	return answer, nil
+}
+
+// totp_enrolment_codes decides what an authenticator enrolment owes an account
+// that nothing unguessable would open once wrong codes trip it
+// (user_opener_kept): recovery codes made in the same step, or, where the
+// operator or the user has turned recovery codes off so none can be made, a
+// refusal, as the authenticator would otherwise be the account's only way in
+// and one any stranger can lock.
+func totp_enrolment_codes(user *User) (bool, *Refusal) {
+	if user_opener_kept(user, methods_parse(user.Disabled)) {
+		return false, nil
+	}
+	if !user_method_allowed(user, "recovery") {
+		return false, refuse(http.StatusConflict, "errors.method_opener", nil)
+	}
+	return true, nil
+}
+
+// totp_enrolled is what a settled enrolment answers: True, or where it owed
+// the account recovery codes (totp_enrolment_codes), {ok, codes} with the new
+// codes, which are shown this once. Its caller makes them before it enables the
+// authenticator, so a failure between the two leaves the account as it was.
+func totp_enrolled(user *User, issue bool) sl.Value {
+	if !issue {
+		return sl.True
+	}
+	return sl_encode(map[string]any{"ok": true, "codes": recovery_generate(user)})
 }
 
 // mochi.user.totp.enabled() -> bool: Check if TOTP is enabled and verified
@@ -1656,19 +1785,10 @@ func web_recovery_login(c *gin.Context) {
 	row, _ := db.row("select uid from users where username=?", address)
 	user_id := row_string(row, "uid")
 
-	// Past its run of wrong guesses the account takes a recovery code only to
-	// complete a sign-in an unguessable factor began (auth_tripped). An
-	// address with no account here, or a suspended one's, is judged on the
-	// count alone.
-	tripped := account_failures_tripped(user_id)
-	if held := user_by_uid(user_id); held != nil {
-		tripped = auth_tripped(held) && !partial_proven(c, held)
-	}
-	if tripped {
-		audit_login_failed(input.Username, rate_limit_client_ip(c), "recovery_tripped")
-		respond_error(c, http.StatusForbidden, "email_code_required", "errors.email_code_required", nil)
-		return
-	}
+	// A recovery code is taken past the account's run of wrong guesses
+	// (auth_tripped): it is too long to be guessed, so it is the factor that
+	// lets the owner of a tripped account in, the only one where the account
+	// holds no other. Its wrong guesses still count towards the run.
 
 	// Throttle guessing across all source addresses (see account_gate). An
 	// address with no account goes through the same gates, keyed on the
@@ -1715,7 +1835,13 @@ func web_recovery_login(c *gin.Context) {
 		return
 	}
 	if matched < 0 {
-		account_failures_add(user_id)
+		// A wrong code counts only against an account that takes one: an
+		// account with no codes, or recovery switched off, has no recovery
+		// factor to guess, and the count would keep its authenticator
+		// refused for nothing (auth_tripped).
+		if holder := user_by_uid(user_id); holder != nil && len(hashes) > 0 && user_method_allowed(holder, "recovery") {
+			account_failures_add(user_id)
+		}
 		audit_login_failed(input.Username, rate_limit_client_ip(c), "invalid_recovery_code")
 		respond_error(c, http.StatusUnauthorized, "invalid_credentials", "errors.invalid_credentials", nil)
 		return
@@ -1744,7 +1870,11 @@ func web_recovery_login(c *gin.Context) {
 	// Delete used code (after suspension check to avoid consuming codes for suspended users)
 	db.exec("delete from recovery where id=?", matched)
 
-	// Recovery bypasses all MFA - create full session directly
+	// Recovery bypasses all MFA - create full session directly. A
+	// single-use code too long to be guessed proves the owner, so the run of
+	// wrong guesses is forgotten as an unguessable factor's sign-in forgets
+	// it: left, it would keep the step-up refusing the authenticator.
+	account_failures_clear(user.UID)
 	auth_complete_login(c, user)
 }
 
@@ -1762,7 +1892,12 @@ func api_user_recovery_generate(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwa
 	if user == nil {
 		return sl_error(fn, "no user")
 	}
+	return sl_encode(recovery_generate(user)), nil
+}
 
+// recovery_generate replaces the user's recovery codes with a new set and
+// returns them, the only time they can be read.
+func recovery_generate(user *User) []string {
 	codes := make([]string, recovery_code_count)
 	db := db_open("db/users.db")
 
@@ -1783,8 +1918,7 @@ func api_user_recovery_generate(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwa
 		db.exec("insert into recovery (user, hash, created) values (?, ?, ?)",
 			user.UID, string(hash), created)
 	}
-
-	return sl_encode(codes), nil
+	return codes
 }
 
 // mochi.user.recovery.count() -> int: Get remaining recovery code count

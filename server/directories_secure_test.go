@@ -2133,7 +2133,7 @@ func TestDirectoriesBarredSaysWhatToDo(t *testing.T) {
 		t.Errorf("THE POINT: the report of a directory moved out with a copy of the server's is %q", err)
 	}
 	copied.partial = true
-	if err := directories_reported([]directories_movement{copied}, nil); !strings.HasSuffix(err.Error(), `, never copying what was moved, which the account that made it can still change, and write anew from an elevated command prompt, with what they should hold, any files you recognise that the copy lacks, since another process held them open for writing, they could not be copied, or they were not regular files; then start Mochi`) {
+	if err := directories_reported([]directories_movement{copied}, nil); !strings.HasSuffix(err.Error(), `, never copying what was moved, which the account that made it can still change, and write anew from an elevated command prompt, with what they should hold, any files you recognise that the copy lacks, since another process held them open for writing, they could not be copied, they were too large to copy, or they were not regular files; then start Mochi`) {
 		t.Errorf("THE POINT: the report of a directory whose copy lacks something it held is %q", err)
 	}
 	recovered := data
@@ -3319,8 +3319,9 @@ func TestDirectoriesReplacementWorksThroughHandles(t *testing.T) {
 		t.Errorf("directories_remove does not delete by the handle, POSIX semantics first, keeping the status Windows gives:\n%s", body)
 	}
 	body = static_function_source(t, text, "func directories_list(")
-	if !strings.Contains(body, "windows.GetFileInformationByHandleEx(handle, class, &data[0], uint32(len(data)))") || !strings.Contains(body, "entries, valid := directories_listing(data)") {
-		t.Errorf("directories_list does not list through the handle:\n%s", body)
+	batch := static_function_source(t, text, "func directories_batch(")
+	if !strings.Contains(body, "entries, more, err := directories_batch(handle, path, first)") || !strings.Contains(batch, "windows.GetFileInformationByHandleEx(handle, class, &data[0], uint32(len(data)))") || !strings.Contains(batch, "entries, valid := directories_listing(data)") {
+		t.Errorf("directories_list does not list through the handle:\n%s\n%s", body, batch)
 	}
 	body = static_function_source(t, text, "func directories_keep(")
 	spelt := strings.Index(body, "if directories_spelt(entry.name) {\n\t\t\tif err := directories_unkeep(handle, entry.name, directories_join(dir, entry.name), trust); err != nil {")
@@ -3679,13 +3680,27 @@ func TestDirectoriesFreezeWhatMayBePutBack(t *testing.T) {
 	if !strings.Contains(file, "source, err := directories_create(parent, name, directories_reading|windows.FILE_READ_DATA, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE, nil)") || !strings.Contains(file, "return false, errors.Is(err, windows.ERROR_SHARING_VIOLATION)") || !strings.Contains(file, "if err != nil || object.reparse() || object.directory() || object.attributes&ini_device != 0 {") || !strings.Contains(file, "if err := directories_copy(source, path, into, frozen, destination, trust); err != nil {\n\t\tif partial, err := directories_relative(into, frozen, directories_relocating, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE); err == nil {\n\t\t\tdirectories_remove(partial)") {
 		t.Errorf("THE POINT: directories_frozen copies a file another process may write to, what is not a regular file, or leaves a copy cut short:\n%s", file)
 	}
+	bounded := strings.Index(file, "if !directories_frozen_charge(trust, int64(information.FileSizeHigh)<<32|int64(information.FileSizeLow), paid) {\n\t\treturn false, false\n\t}")
+	copying := strings.Index(file, "if err := directories_copy(source, path, into, frozen, destination, trust); err != nil {")
+	if bounded < 0 || copying < bounded {
+		t.Errorf("THE POINT: directories_frozen copies a file without holding the start's copies within directories_frozen_maximum:\n%s", file)
+	}
+	// Each entry is charged before anything of it is opened, the walk ending
+	// where the charge does not fit, and the listing is read a batch at a
+	// time, never whole.
 	tree := static_function_source(t, text, "func directories_frozen_tree(")
-	if !strings.Contains(tree, "case entry.attributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0:\n\t\t\tpartial = true") || !strings.Contains(tree, "if err != nil || object.reparse() || !object.directory() {") || !strings.Contains(tree, "if directories_step() != nil {\n\t\t\treturn true\n\t\t}") {
-		t.Errorf("THE POINT: directories_frozen_tree follows a link or junction, or copies on past a stop:\n%s", tree)
+	charged := strings.Index(tree, "if directories_step() != nil || !directories_frozen_charge(trust, 0, 0) {\n\t\t\t\treturn true\n\t\t\t}")
+	opened := strings.Index(tree, "child, err := directories_relative(source, entry.name, directories_reading, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE)")
+	copied := strings.Index(tree, "if done, _ := directories_frozen(source, entry.name, inner, duplicate, entry.name, copied, directories_frozen_entry, trust); !done {")
+	if !strings.Contains(tree, "case entry.attributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0:\n\t\t\t\tpartial = true") || !strings.Contains(tree, "if err != nil || object.reparse() || !object.directory() {") || charged < 0 || opened < charged || copied < charged || !strings.Contains(tree, "listed, more, err := directories_batch(listing, path, first)") || strings.Contains(tree, "directories_enumerate(") || strings.Contains(tree, "directories_list(") {
+		t.Errorf("THE POINT: directories_frozen_tree follows a link or junction, copies on past a stop, opens an entry before it is charged, or holds a listing whole:\n%s", tree)
 	}
 	freeze := static_function_source(t, text, "func directories_freeze(")
 	if !strings.Contains(freeze, `frozen := name + "-checked"`) || !strings.Contains(freeze, "duplicate, made, err := directories_make(handle, frozen, directories_reading, directories_sharing, nil)") || !strings.Contains(freeze, "if !made {\n\t\treturn \"\", false, false\n\t}") {
 		t.Errorf("THE POINT: directories_freeze does not make its copy fresh beside what was moved, in the place:\n%s", freeze)
+	}
+	if left, opened := strings.Index(freeze, "if directories_frozen_maximum-trust.frozen < directories_frozen_entry {\n\t\treturn \"\", false, false\n\t}"), strings.Index(freeze, "directories_frozen(handle, name,"); left < 0 || opened < left {
+		t.Errorf("THE POINT: directories_freeze opens what was moved with nothing left of directories_frozen_maximum:\n%s", freeze)
 	}
 	judged := static_function_source(t, text, "func ini_judged(")
 	if !strings.Contains(judged, "trust.configured = true\n\tdefer func() { trust.configured = false }()") {

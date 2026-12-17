@@ -1177,6 +1177,53 @@ func TestCacheCleanupKeepsAPartialBeingFilled(t *testing.T) {
 	}
 }
 
+// TestCacheCleanupRemovesUnderTheHoldsLock: the sweep looked at a partial's
+// hold and removed the partial in two steps, so an append resuming it between
+// the two had it deleted from under it. Whether it is held is judged as it is
+// removed, under the holds' lock.
+func TestCacheCleanupRemovesUnderTheHoldsLock(t *testing.T) {
+	original := cache_dir
+	cache_dir = t.TempDir()
+	defer func() { cache_dir = original }()
+
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	partial := filepath.Join(cache_dir, "apps", "u1", "feeds", "partial")
+	spool := filepath.Join(cache_dir, "tmp", "upload")
+	for _, path := range []string{partial, spool} {
+		if err := file_write(path, []byte("bytes")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if information, err := os.Stat(partial); err != nil || file_accessed(information).After(old.Add(time.Hour)) {
+		t.Skip("this file system does not keep the access time set")
+	}
+	saved := cache_unlink
+	removed := map[string]bool{}
+	cache_unlink = func(path string) error {
+		if cache_holds.TryLock() {
+			cache_holds.Unlock()
+			t.Errorf("THE POINT: %s was removed without the holds' lock held", path)
+		}
+		removed[path] = true
+		return saved(path)
+	}
+	t.Cleanup(func() { cache_unlink = saved })
+
+	cache_cleanup()
+
+	for _, path := range []string{partial, spool} {
+		if file_exists(path) {
+			t.Errorf("CONTROL: %s, unused for eight days, was kept", path)
+		}
+		if !removed[path] {
+			t.Errorf("THE POINT: %s was removed without its hold judged under the holds' lock", path)
+		}
+	}
+}
+
 // TestCacheCleanupEmptyDirectories: the folders an app's entries sat in go once
 // they have been empty for as long as an entry is kept, the ones inside them
 // with them over later sweeps; one holding an entry, one emptied since, the

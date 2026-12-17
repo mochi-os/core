@@ -101,8 +101,10 @@ func rooms_tables(db *DB) {
 	db.exec("create table if not exists snapshots (id integer primary key autoincrement, room text not null, state text not null, base integer not null default 0, depth integer not null default 0)")
 	db.exec("create table if not exists extremities (room text not null, event text not null, primary key (room, event))")
 	// Each server's invitation to a room is kept, by its sender: none
-	// displaces another (rooms_invite_received).
+	// displaces another (rooms_invite_received). By the user too, for the
+	// bounds on a user's (rooms_invite_keep) and their syncs'.
 	db.exec("create table if not exists invites (room text not null, user text not null, version text not null, sender text not null, body text not null, state text not null, created integer not null, primary key (room, user, sender))")
+	db.exec("create index if not exists invites_user on invites(user)")
 	db.exec("create table if not exists sent (account text not null, key text not null, event text not null, created integer not null, primary key (account, key))")
 }
 
@@ -1517,14 +1519,7 @@ func rooms_withdrawn(ctx context.Context, room string, raw json.RawMessage) (str
 	if others, _ := networks_database().exists("select 1 from invites where room=? and user=?", room, user); others {
 		return event.EventID(), true, nil
 	}
-	clients_pending(room, user, spec.Leave, "", clients_leaving(event, user))
-	if found, account := federation_user(user); found != nil {
-		linked_inbound(found, account, "matrix", []map[string]any{{"kind": "room", "conversation": room, "left": true}})
-	} else if standin := bridge_standin_of(user); standin != nil {
-		// A stand-in's invitation was handed on for the member it stands
-		// for, and so is its withdrawal.
-		bridge_inbound(user_by_uid(row_string(standin, "user")), room, []map[string]any{{"kind": "invite", "conversation": room, "to": row_string(standin, "entity"), "from": string(event.SenderID()), "left": true}})
-	}
+	rooms_invite_gone(room, user, string(event.SenderID()), clients_leaving(event, user))
 	return event.EventID(), true, nil
 }
 
@@ -2657,8 +2652,8 @@ func (j rooms_joiner) SendJoin(ctx context.Context, origin spec.ServerName, s sp
 
 // rooms_join joins a user to a room by its id or an alias, answering its id:
 // by the room's own event where someone here is in it, else through a server
-// in it - the alias's, the one the invitation came from, those the client
-// names, the room id's.
+// in it - the alias's, those the client names, the room id's, those the
+// invitations came from (rooms_through).
 func rooms_join(ctx context.Context, user string, address string, via ...spec.ServerName) (string, error) {
 	joining, err := spec.NewUserID(user, true)
 	if err != nil {
@@ -2736,29 +2731,7 @@ func rooms_join(ctx context.Context, user string, address string, via ...spec.Se
 		}
 		servers = through
 	}
-	// The latest invitation's server is asked first. A server that invites
-	// may not be in the room - nothing here says which sender is - so the
-	// room id's own server, which a room id of the versions before 12 names,
-	// and every other invitation's server are asked after it, always. A join
-	// no invitation drives asks the servers it was given alone, and the room
-	// id's server only where nothing else names one to ask.
-	rows, _ := networks_database().rows("select sender from invites where room=? and user=? order by created desc", room, user)
-	var invited []spec.ServerName
-	for _, row := range rows {
-		if inviter, err := spec.NewUserID(row_string(row, "sender"), true); err == nil {
-			invited = append(invited, inviter.Domain())
-		}
-	}
-	named := slices.ContainsFunc(servers, func(server spec.ServerName) bool { return !federation_local(server) })
-	if len(invited) > 0 {
-		servers = append([]spec.ServerName{invited[0]}, servers...)
-	}
-	if i := strings.IndexByte(room, ':'); i > 0 && (len(invited) > 0 || !named) {
-		servers = append(servers, spec.ServerName(room[i+1:]))
-	}
-	if len(invited) > 1 {
-		servers = append(servers, invited[1:]...)
-	}
+	servers = rooms_through(room, user, servers)
 	id := federation_identity_of(local)
 	if id == nil {
 		return "", fmt.Errorf("%s is not a Matrix domain here", local)
@@ -2801,6 +2774,33 @@ func rooms_join(ctx context.Context, user string, address string, via ...spec.Se
 		return room, nil
 	}
 	return "", failure
+}
+
+// rooms_through is the order a join asks servers in: those it is given first
+// (an alias's, the client's, the room's own state's, or those that may admit
+// the user to a restricted room), then the room id's own server, which a room
+// id of the versions before 12 names, and only then each invitation's server,
+// in the order the invitations were first seen. The server that answers
+// chooses the join's template and the state it is checked against, and a
+// server that invites may not be in the room - nothing here says which
+// sender is - so an invitation from anyone who knows the room's id, a later
+// one above all, never puts its server ahead of those. A join no invitation
+// drives asks the servers it was given alone, and the room id's server only
+// where nothing else names one to ask.
+func rooms_through(room string, user string, servers []spec.ServerName) []spec.ServerName {
+	rows, _ := networks_database().rows("select sender from invites where room=? and user=? order by created, sender", room, user)
+	var invited []spec.ServerName
+	for _, row := range rows {
+		if inviter, err := spec.NewUserID(row_string(row, "sender"), true); err == nil {
+			invited = append(invited, inviter.Domain())
+		}
+	}
+	named := slices.ContainsFunc(servers, func(server spec.ServerName) bool { return !federation_local(server) })
+	out := slices.Clone(servers)
+	if i := strings.IndexByte(room, ':'); i > 0 && (len(invited) > 0 || !named) {
+		out = append(out, spec.ServerName(room[i+1:]))
+	}
+	return append(out, invited...)
 }
 
 // rooms_fetch fetches events by id from a server, for the library's join to
@@ -4294,10 +4294,11 @@ func rooms_invite_received(c *gin.Context, r *fclient.FederationRequest, room st
 	// sender's: for a room this server is not in, nothing here says which
 	// sender is in it, so none displaces another, the first no more than a
 	// later one. Each sender alone may withdraw their own (rooms_withdrawn);
-	// a join is tried through each's server, and a decline goes through each
-	// (rooms_join, rooms_leave).
-	if _, err := networks_database().internal.Exec("insert into invites (room, user, version, sender, body, state, created) values (?, ?, ?, ?, ?, ?, ?) on conflict(room, user, sender) do update set version=excluded.version, body=excluded.body, state=excluded.state, created=excluded.created",
-		room, invited, string(request.RoomVersion()), string(event.SenderID()), string(signed.JSON()), json_encode(stripped), now()); err != nil {
+	// a join is tried through each's server after the room's own, and a
+	// decline goes through each (rooms_through, rooms_leave). A new one is
+	// never refused for the others held: past a bound, the oldest of the
+	// server holding the most goes (rooms_invite_keep).
+	if err := rooms_invite_keep(room, invited, string(request.RoomVersion()), string(event.SenderID()), string(signed.JSON()), json_encode(stripped)); err != nil {
 		warn("Matrix invitation %s to %s not kept: %v", id, room, err)
 		federation_error(c, http.StatusInternalServerError, "M_UNKNOWN", "internal error")
 		return
@@ -4314,6 +4315,105 @@ func rooms_invite_received(c *gin.Context, r *fclient.FederationRequest, room st
 		rooms_inbound(user, account, []map[string]any{invite})
 	}
 	c.JSON(http.StatusOK, map[string]any{"event": json.RawMessage(signed.JSON())})
+}
+
+// rooms_invites_maximum bounds the invitations kept for one user to rooms no
+// one here is in, across them all, and rooms_invites_server those of them
+// from one server, the sender's, whose signature an invitation carries: a
+// server may name any room and any sender of its own, and a sync lists every
+// invitation held (clients_memberships).
+const (
+	rooms_invites_maximum = 128
+	rooms_invites_server  = 32
+)
+
+// rooms_invitation is an invitation held, by its room and its sender.
+type rooms_invitation struct {
+	room   string
+	sender string
+}
+
+// rooms_invite_keep keeps a sender's invitation of a user to a room no one
+// here is in: in place of the sender's own earlier one to the room, which
+// keeps when it was first seen (created), or beside the others. A new one is
+// never refused for those held: room is made for it by putting out the
+// oldest of its own server's where that server holds rooms_invites_server of
+// the user's, else, where the user holds rooms_invites_maximum, the oldest of
+// the server holding the most of them, of those holding as many the one
+// first seen latest. So a server fills its own share and then displaces only
+// its own, an invitation first seen, which a join asks before later ones
+// (rooms_through), outlasts those that come after it from servers holding as
+// many, and no server displaces another's while it holds fewer. A user left
+// invited to a room no more by one put out is told (rooms_invite_gone).
+func rooms_invite_keep(room string, user string, version string, sender string, body string, state string) error {
+	out, err := rooms_invite_store(room, user, version, sender, body, state)
+	for _, gone := range out {
+		if others, failure := networks_database().exists("select 1 from invites where room=? and user=?", gone.room, user); failure == nil && !others {
+			rooms_invite_gone(gone.room, user, gone.sender, "")
+		}
+	}
+	return err
+}
+
+// rooms_invite_store is rooms_invite_keep's change to the invitations held,
+// one invitation at a time, answering those it put out.
+func rooms_invite_store(room string, user string, version string, sender string, body string, state string) ([]rooms_invitation, error) {
+	held := lock("rooms invites")
+	held.Lock()
+	defer held.Unlock()
+	db := networks_database()
+	server := sender[strings.IndexByte(sender, ':')+1:]
+	var out []rooms_invitation
+	for {
+		row, err := db.row("select count(*) as total, coalesce(sum(substr(sender, instr(sender, ':') + 1)=?), 0) as own, coalesce(sum(room=? and sender=?), 0) as kept from invites where user=?", server, room, sender, user)
+		if err != nil {
+			return out, err
+		}
+		displaced := ""
+		switch {
+		case row_int(row, "kept") > 0:
+		case row_int(row, "own") >= rooms_invites_server:
+			displaced = server
+		case row_int(row, "total") >= rooms_invites_maximum:
+			most, err := db.row("select substr(sender, instr(sender, ':') + 1) as server from invites where user=? group by server order by count(*) desc, min(created) desc, server limit 1", user)
+			if err != nil {
+				return out, err
+			}
+			displaced = row_string(most, "server")
+		}
+		if displaced == "" {
+			break
+		}
+		gone, err := db.row("select room, sender from invites where user=? and substr(sender, instr(sender, ':') + 1)=? order by created, room, sender limit 1", user, displaced)
+		if err != nil {
+			return out, err
+		}
+		if gone == nil {
+			break
+		}
+		if err := db.exec_e("delete from invites where room=? and user=? and sender=?", row_string(gone, "room"), user, row_string(gone, "sender")); err != nil {
+			return out, err
+		}
+		out = append(out, rooms_invitation{room: row_string(gone, "room"), sender: row_string(gone, "sender")})
+	}
+	return out, db.exec_e("insert into invites (room, user, version, sender, body, state, created) values (?, ?, ?, ?, ?, ?, ?) on conflict(room, user, sender) do update set version=excluded.version, body=excluded.body, state=excluded.state",
+		room, user, version, sender, body, state, now())
+}
+
+// rooms_invite_gone tells a user invited to a room no one here is in, by no
+// invitation now held, that they are invited no more: their syncs leave the
+// room, shown by a leave where there is one, and their apps are told they
+// left it, or, for a stand-in, the member it stands for is told its
+// invitation from the sender went.
+func rooms_invite_gone(room string, user string, sender string, shown string) {
+	clients_pending(room, user, spec.Leave, "", shown)
+	if found, account := federation_user(user); found != nil {
+		linked_inbound(found, account, "matrix", []map[string]any{{"kind": "room", "conversation": room, "left": true}})
+	} else if standin := bridge_standin_of(user); standin != nil {
+		// A stand-in's invitation was handed on for the member it stands
+		// for, and so is its end.
+		bridge_inbound(user_by_uid(row_string(standin, "user")), room, []map[string]any{{"kind": "invite", "conversation": room, "to": row_string(standin, "entity"), "from": sender, "left": true}})
+	}
 }
 
 // A rooms_judge decides which events of a room a server may read, for one
@@ -4622,12 +4722,12 @@ func rooms_nearest(room string, when int64, forward bool, judge *clients_judge) 
 	}
 	for read := 0; read < clients_scan; {
 		page := min(clients_scan-read, 100)
-		rows, _ := db.rows("select s.position, e.id, e.ts, e.type, e.key, e.rejected, e.before from events e join stream s on s.event=e.id where e.room=? and e.ts"+compare+"=? and (e.ts"+compare+"? or s.position"+compare+"?) and s.position<=? order by e.ts "+order+", s.position "+order+" limit ?", room, moment, moment, position, ceiling, page)
+		rows, _ := db.rows("select s.position, e.id, e.ts, e.type, e.key, e.rejected, e.before, e.withheld from events e join stream s on s.event=e.id where e.room=? and e.ts"+compare+"=? and (e.ts"+compare+"? or s.position"+compare+"?) and s.position<=? order by e.ts "+order+", s.position "+order+" limit ?", room, moment, moment, position, ceiling, page)
 		for _, row := range rows {
 			read++
 			moment, position = row_int(row, "ts"), row_int(row, "position")
 			id := row_string(row, "id")
-			if judge == nil || judge.decide(position, id, row_string(row, "type"), row["key"], row_int(row, "before"), row_int(row, "rejected") != 0) {
+			if judge == nil || judge.decide(position, id, row_string(row, "type"), row["key"], row_int(row, "before"), row_int(row, "rejected") != 0, row_int(row, "withheld") != 0) {
 				return rooms_event(id)
 			}
 		}

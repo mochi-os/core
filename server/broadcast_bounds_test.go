@@ -433,6 +433,142 @@ func TestBroadcastReceivedStreamCap(t *testing.T) {
 	}
 }
 
+// TestBroadcastReceivedCeiling: the bound on a peer's positions is per peer,
+// and a peer id costs nothing to mint, so the positions from every peer
+// together are bounded too. A position that goes asks its start afresh and is
+// replayed what the app has already applied, so room for a new one is made
+// from the peer holding the most, never from the app's subscriptions (the
+// key's own stream of a key it touched), its own touches, or a peer holding
+// fewer, however long ago they were stamped; and a subscription past the bound
+// takes no one's place.
+func TestBroadcastReceivedCeiling(t *testing.T) {
+	setup_replication_test(t)
+	t.Cleanup(broadcast_acknowledge_reset_for_test)
+	db := test_system_database("db/ceiling.db")
+	defer db.close()
+
+	// Subscriptions touched before their first event and after it, a chat
+	// member's stream from the same host, and a touch: all stamped before
+	// anything minted.
+	broadcast_touch_local(db, "feed")
+	broadcast_advance_local_simple(db, "host", "feed", "feed", 3)
+	broadcast_advance_local_simple(db, "host", "forum", "forum", 2)
+	broadcast_touch_local(db, "forum")
+	broadcast_advance_local_simple(db, "host", "member", "chat", 4)
+	db.exec("update received set seen=1")
+	for i := range broadcast_received_maximum / broadcast_received_streams_maximum {
+		count := broadcast_received_streams_maximum
+		if i == 0 {
+			count-- // the chat member's position fills the bound
+		}
+		broadcast_received_fill(t, db, fmt.Sprintf("minted-%d", i), count)
+	}
+
+	loose := func() int { return db.integer("select count(*) from received where sender<>'' and kept=0") }
+	check := func(path string) {
+		t.Helper()
+		if n := loose(); n > broadcast_received_maximum {
+			t.Errorf("THE POINT: after %s the app holds %d positions not kept, over the %d bound", path, n, broadcast_received_maximum)
+		}
+		for _, stream := range [][3]string{{"host", "feed", "feed"}, {"host", "forum", "forum"}, {"host", "member", "chat"}, {"", "", "feed"}, {"", "", "forum"}} {
+			if !broadcast_received_anchored(db, stream[0], stream[1], stream[2]) {
+				t.Errorf("THE POINT: room for %s was made from (%q, %q, %q)", path, stream[0], stream[1], stream[2])
+			}
+		}
+		if total, n := db.integer(broadcast_received_held_total), loose(); total != n {
+			t.Errorf("after %s held counts %d positions not kept, the table holds %d", path, total, n)
+		}
+		if n := db.integer("select count(*) from held h where sender<>'' and positions <> (select count(*) from received r where r.sender=h.sender and r.kept=0)"); n != 0 {
+			t.Errorf("after %s held miscounts %d peer(s)", path, n)
+		}
+	}
+	if n := loose(); n != broadcast_received_maximum {
+		t.Fatalf("CONTROL: %d positions not kept, want the %d bound", n, broadcast_received_maximum)
+	}
+	check("the fill")
+
+	// A held stream moving on takes no room and counts once.
+	broadcast_advance_local_simple(db, "host", "member", "chat", 5)
+	if last := broadcast_received_get(db, "host", "member", "chat"); last != 5 {
+		t.Fatalf("CONTROL: a held stream at the bound moved to %d, want 5", last)
+	}
+	check("a held stream's advance")
+
+	// A new stream of a new peer: room is made from a minted peer holding the most.
+	broadcast_advance_local_simple(db, "minted-new", "sender", "stream-1", 1)
+	if !broadcast_received_anchored(db, "minted-new", "sender", "stream-1") {
+		t.Fatal("CONTROL: a new peer's first stream was refused a position")
+	}
+	check("an advance")
+	if n := db.integer("select count(*) from received where sender like 'minted-_'"); n != broadcast_received_maximum-2 {
+		t.Errorf("%d positions of the minted peers after the advance, want %d", n, broadcast_received_maximum-2)
+	}
+
+	// A member's stream taking its position from its key's own: stamped as it
+	// is written.
+	broadcast_advance_local_simple(db, "minted-new", "room", "room", 5)
+	if last := broadcast_received_inbound(db, "minted-new", "member", "room", 7); last != 5 {
+		t.Fatalf("CONTROL: the member's stream took position %d, want 5", last)
+	}
+	check("a member's first event")
+	if seen := db.integer64("select seen from received where sender='minted-new' and entity='member'"); seen == 0 {
+		t.Error("an inherited position was never stamped")
+	}
+
+	// A subscription's first event past the bound takes no one's place.
+	broadcast_touch_local(db, "late")
+	before := db.integer("select count(*) from received")
+	broadcast_advance_local_simple(db, "host", "late", "late", 1)
+	if n := db.integer("select count(*) from received"); n != before+1 {
+		t.Errorf("a subscription's first event changed the positions held from %d to %d, want %d", before, n, before+1)
+	}
+	check("a subscription's first event")
+
+	// Neither query scans received or sorts anything: held is walked down its
+	// index, which the limit ends at the first peer.
+	for _, query := range []string{broadcast_received_held_total, broadcast_received_evict} {
+		rows, err := db.rows("explain query plan " + query)
+		if err != nil {
+			t.Fatalf("explain %q: %v", query, err)
+		}
+		for _, row := range rows {
+			if detail := row_string(row, "detail"); strings.HasPrefix(detail, "SCAN received") || strings.Contains(detail, "TEMP B-TREE") {
+				t.Errorf("THE POINT: %q reads the table whole: %s", query, detail)
+			}
+		}
+	}
+}
+
+// TestSystemUpgrade7KeepsSubscriptions: the step marks as kept the positions of
+// the key's own stream under a key the app touched, no other, and counts the
+// rest per peer; run again it changes nothing.
+func TestSystemUpgrade7KeepsSubscriptions(t *testing.T) {
+	test_data_directory(t)
+	db := db_open("db/kept.db")
+	db_upgrade_file(db, "db/kept.db", db_system_steps[:6])
+	db.exec("insert into received (sender, entity, key, last, seen) values ('', '', 'feed', 0, 5), ('host', 'feed', 'feed', 3, 5), ('host', 'member', 'feed', 2, 5), ('host', 'chat', 'chat', 4, 5), ('other', 'member', 'chat', 1, 5)")
+	db.versioned.Store(false)
+
+	db_upgrade_file(db, "db/kept.db", db_system_steps)
+	if version := db.integer("pragma user_version"); version != len(db_system_steps) {
+		t.Fatalf("the file is at version %d, want %d", version, len(db_system_steps))
+	}
+	if kept := db.integer("select count(*) from received where kept=1 and sender='host' and entity='feed' and key='feed'"); kept != 1 {
+		t.Error("THE POINT: a subscription's position was not kept")
+	}
+	if n := db.integer("select count(*) from received where kept<>0"); n != 1 {
+		t.Errorf("%d positions kept, want only the subscription's", n)
+	}
+	if err := system_upgrade_7(db); err != nil {
+		t.Errorf("the step run again: %v", err)
+	}
+	for sender, want := range map[string]int{"": 3, "host": 2, "other": 1} {
+		if got := db.integer("select coalesce(max(positions), 0) from held where sender=?", sender); got != want {
+			t.Errorf("held counts %d for %q, want %d", got, sender, want)
+		}
+	}
+}
+
 // TestBroadcastReceivedExpires is #67: positions and touches nothing has
 // stamped for the log's hard cap go on the hourly pass; those stamped since
 // stay.

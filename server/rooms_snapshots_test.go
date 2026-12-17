@@ -10,6 +10,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -201,19 +202,76 @@ func TestClientsJudgeReadsStateUncopied(t *testing.T) {
 	const size = 20000
 	before := rooms_snapshot_save(room, snapshots_test_state(size))
 	judge := clients_judging(room, "@reader:example.org")
-	if judge.decide(1, "$message", "m.room.message", nil, before, false) {
+	if judge.decide(1, "$message", "m.room.message", nil, before, false, false) {
 		t.Fatal("CONTROL: a message before the reader joined was readable")
 	}
 	var start, end runtime.MemStats
 	runtime.ReadMemStats(&start)
 	for i := range 20 {
-		if judge.decide(int64(i+2), "$state"+strconv.Itoa(i), spec.MRoomMember, "@u1:example.org", before, false) {
+		if judge.decide(int64(i+2), "$state"+strconv.Itoa(i), spec.MRoomMember, "@u1:example.org", before, false, false) {
 			t.Fatal("THE POINT: another member's state event before the reader joined was readable")
 		}
 	}
 	runtime.ReadMemStats(&end)
 	if grown := end.TotalAlloc - start.TotalAlloc; grown > size*20 {
 		t.Errorf("THE POINT: judging 20 state events allocated %d bytes, copying a state of %d keys", grown, size)
+	}
+}
+
+// TestClientsJudgeReadsTheMarkWithTheRow: a redaction the server would not
+// apply, marked withheld, is left out of what a client is given, and one it
+// applied is given, by the mark its reader reads with the rest of the
+// event's row: a page of the timeline, an event by its id, the event nearest
+// a time. The judge reads no mark of its own, so a read failing apart from
+// the row never leaves out a redaction the server applied, which a client
+// would then go on showing the content of.
+func TestClientsJudgeReadsTheMarkWithTheRow(t *testing.T) {
+	snapshots_test_store(t)
+	const room = "!withheld:example.org"
+	judge := &clients_judge{room: room, user: "@reader:example.org", ceiling: clients_unbounded, seen: map[int64]clients_standing{0: {visibility: "world_readable"}}}
+	db := networks_database()
+	db.exec("insert into rooms (id, version, created) values (?, '10', 1)", room)
+	version, err := gomatrixserverlib.GetRoomVersion(gomatrixserverlib.RoomVersionV10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, private, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	redaction := func(depth int64, withheld int) string {
+		t.Helper()
+		proto := gomatrixserverlib.ProtoEvent{SenderID: "@a:example.org", RoomID: room, Type: spec.MRoomRedaction, PrevEvents: []string{}, AuthEvents: []string{}, Depth: depth, Redacts: "$message:example.org"}
+		if err := proto.SetContent(map[string]any{}); err != nil {
+			t.Fatal(err)
+		}
+		event, err := version.NewEventBuilderFromProtoEvent(&proto).Build(time.Now(), "example.org", gomatrixserverlib.KeyID("ed25519:1"), private)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db.exec("insert into events (id, room, type, key, sender, depth, body, received, ts, withheld) values (?, ?, ?, null, '@a:example.org', ?, ?, 1, ?, ?)", event.EventID(), room, spec.MRoomRedaction, depth, string(event.JSON()), depth, withheld)
+		db.exec("insert into stream (room, event) values (?, ?)", room, event.EventID())
+		return event.EventID()
+	}
+	withheld := redaction(1, 1)
+	applied := redaction(2, 0)
+	page, _, _ := clients_readable(judge, -clients_unbounded-1, clients_unbounded+1, 10, false)
+	if len(page) != 1 || page[0].event.EventID() != applied {
+		t.Errorf("THE POINT: a page of the timeline gives %d events, want the applied redaction alone", len(page))
+	}
+	if judge.visible(applied) == nil || judge.visible(withheld) != nil {
+		t.Errorf("THE POINT: by its id, the applied redaction is given %v, the withheld one %v", judge.visible(applied) != nil, judge.visible(withheld) != nil)
+	}
+	if nearest := rooms_nearest(room, 0, true, judge); nearest == nil || nearest.EventID() != applied {
+		t.Error("THE POINT: the event nearest a time is not the applied redaction past the withheld one")
+	}
+
+	db.exec("drop table events")
+	if !judge.decide(2, applied, spec.MRoomRedaction, nil, 0, false, false) {
+		t.Error("THE POINT: a redaction its row marks applied was left out where a mark read apart would fail")
+	}
+	if judge.decide(1, withheld, spec.MRoomRedaction, nil, 0, false, true) {
+		t.Error("THE POINT: a redaction its row marks withheld was given")
 	}
 }
 

@@ -240,6 +240,29 @@ func web_endpoints(listen string, ports []int) []web_endpoint {
 	return endpoints
 }
 
+// web_ports is the ports the configuration has the web server listen on:
+// [web] ports, else the one [web] port, 80 where neither is set.
+func web_ports() []int {
+	if ports := ini_ints_commas("web", "ports"); len(ports) > 0 {
+		return ports
+	}
+	return []int{ini_int("web", "port", 80)}
+}
+
+// web_served_plain says whether the configuration has the web server serve
+// the application in plain HTTP on a port (web_endpoints).
+func web_served_plain(port string) bool {
+	if port == "" {
+		return false
+	}
+	for _, endpoint := range web_endpoints("", web_ports()) {
+		if _, served, err := net.SplitHostPort(endpoint.address); err == nil && endpoint.kind == web_plain && served == port {
+			return true
+		}
+	}
+	return false
+}
+
 // web_socket is an endpoint opened: the listener and the server that answers
 // on it.
 type web_socket struct {
@@ -609,6 +632,9 @@ func web_action(c *gin.Context, a *App, name string, e *Entity, routing string) 
 			// API token authentication
 			if api_token == nil {
 				api_token = token_validate(bearer)
+				if api_token == nil {
+					web_bearer_invalid(c)
+				}
 				if api_token != nil && user != nil && api_token.User != user.UID {
 					debug("API token for another user ignored: token user=%q bound user=%q", api_token.User, user.UID)
 					api_token = nil
@@ -628,6 +654,9 @@ func web_action(c *gin.Context, a *App, name string, e *Entity, routing string) 
 		} else {
 			// JWT authentication — extract app claim for authorization
 			claims, err := jwt_verify_claims(bearer)
+			if err != nil {
+				web_bearer_invalid(c)
+			}
 			if err == nil && claims.User != "" && user != nil && claims.User != user.UID {
 				debug("API JWT for another user ignored: token user=%q bound user=%q", claims.User, user.UID)
 			} else if err == nil && claims.User != "" {
@@ -2044,6 +2073,15 @@ func same_user(a *User, b *User) bool {
 // later judges the cookie's request and not the token's.
 func web_set_aside(c *gin.Context) (user *User, app string, purpose string, bearer bool, carried bool) {
 	return web_auth(c), "", "", false, false
+}
+
+// web_bearer_invalid marks the answer to a request whose bearer this server
+// could not verify (an ended, unknown or forged token), whatever the status
+// the request goes on to get as it runs without it: a client holding the token
+// then knows to drop it and ask for another, where a refusal alone may be the
+// action's own (an attachment withheld from a reader whose token is good).
+func web_bearer_invalid(c *gin.Context) {
+	c.Header("WWW-Authenticate", `Bearer error="invalid_token"`)
 }
 
 // asset_token_ignored reports whether a credential minted for URL-borne use is

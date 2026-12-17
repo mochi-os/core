@@ -1236,7 +1236,7 @@ func directories_lacking(move directories_movement) string {
 	if !move.partial {
 		return ""
 	}
-	return ", and write anew from an elevated command prompt, with what they should hold, any files you recognise that the copy lacks, since another process held them open for writing, they could not be copied, or they were not regular files"
+	return ", and write anew from an elevated command prompt, with what they should hold, any files you recognise that the copy lacks, since another process held them open for writing, they could not be copied, they were too large to copy, or they were not regular files"
 }
 
 // directories_reported is the refusal of a start that moved moves out, each

@@ -15,6 +15,7 @@ package main
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -1942,6 +1943,116 @@ func TestDirectoriesFreezeCopiesADirectory(t *testing.T) {
 		t.Errorf("CONTROL: a file was copied to %q (held %v, partial %v)", got, held, partial)
 	}
 	directories_test_file(t, filepath.Join(place, "lone.txt-checked"), "lone")
+}
+
+// The copies one start makes of what it moves out take at most
+// directories_frozen_maximum bytes between them: a file past what is left is
+// moved but not copied, a directory's copy said to lack it, while what fits
+// is still copied, and each file reached is counted.
+func TestDirectoriesFreezeKeepsWithinItsMaximum(t *testing.T) {
+	place := directories_test_temporary(t)
+	large := strings.Repeat("a", 3*directories_frozen_entry)
+	directories_test_tree(t, place, map[string]string{
+		filepath.Join("db", "small.db"): "ab",
+		filepath.Join("db", "large.db"): large,
+		"lone.txt":                      large,
+	})
+	handle := directories_test_open(t, place)
+	trust := directories_test_trust(t)
+	trust.frozen = directories_frozen_maximum - 2*directories_frozen_entry - 100
+	copied, held, partial := directories_freeze(handle, place, "db", true, trust)
+	if copied != filepath.Join(place, "db-checked") || held || !partial {
+		t.Errorf("THE POINT: a directory holding a file past what is left was copied to %q, held %v, partial %v; want db-checked, lacking the large file", copied, held, partial)
+	}
+	directories_test_file(t, filepath.Join(place, "db-checked", "small.db"), "ab")
+	if _, err := os.Lstat(filepath.Join(place, "db-checked", "large.db")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("THE POINT: a file past what is left of the maximum was copied: %v", err)
+	}
+	if trust.frozen != directories_frozen_maximum-100 {
+		t.Errorf("the copies counted %d bytes, want an entry for each file reached, %d", trust.frozen-(directories_frozen_maximum-2*directories_frozen_entry-100), 2*directories_frozen_entry)
+	}
+	if got, held, partial := directories_freeze(handle, place, "lone.txt", false, trust); got != "" || held || partial {
+		t.Errorf("THE POINT: a file past what is left was copied to %q (held %v, partial %v)", got, held, partial)
+	}
+	if _, err := os.Lstat(filepath.Join(place, "lone.txt-checked")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a copy past the maximum was made: %v", err)
+	}
+}
+
+// What a copy does is bounded with what it writes: each entry is charged
+// before it is opened, whether or not it is copied in the end, and the walk
+// ends once what is left covers no further entry, so a planted directory of
+// many files, each too large to copy, is not opened file by file to the end.
+func TestDirectoriesFreezeStopsWhereItsMaximumEnds(t *testing.T) {
+	place := directories_test_temporary(t)
+	large := strings.Repeat("a", 3*directories_frozen_entry)
+	files := map[string]string{filepath.Join("other", "empty"): ""}
+	for i := range 20 {
+		files[filepath.Join("wide", fmt.Sprintf("%02d", i))] = large
+	}
+	directories_test_tree(t, place, files)
+	handle := directories_test_open(t, place)
+	trust := directories_test_trust(t)
+	trust.frozen = directories_frozen_maximum - 2*directories_frozen_entry - 100
+	step := directories_step
+	t.Cleanup(func() { directories_step = step })
+	reached := 0
+	directories_step = func() error {
+		reached++
+		return nil
+	}
+	copied, held, partial := directories_freeze(handle, place, "wide", true, trust)
+	directories_step = step
+	if copied != filepath.Join(place, "wide-checked") || held || !partial {
+		t.Errorf("CONTROL: twenty files too large to copy: copied to %q, held %v, partial %v; want wide-checked, partial", copied, held, partial)
+	}
+	if reached > 3 {
+		t.Errorf("THE POINT: the copy reached %d of twenty entries with room left for two", reached)
+	}
+	if listed, err := os.ReadDir(filepath.Join(place, "wide-checked")); err != nil || len(listed) != 0 {
+		t.Errorf("files too large to copy left %d copies (%v)", len(listed), err)
+	}
+	if trust.frozen != directories_frozen_maximum-100 {
+		t.Errorf("the copies counted %d bytes, want an entry for each of the two files reached, %d", trust.frozen-(directories_frozen_maximum-2*directories_frozen_entry-100), 2*directories_frozen_entry)
+	}
+	if got, _, _ := directories_freeze(handle, place, "other", true, trust); got != "" {
+		t.Errorf("THE POINT: with no entry's room left a copy was begun at %q", got)
+	}
+}
+
+// Each entry of a copy, an empty file or a directory included, is charged at
+// least directories_frozen_entry, so a planted tree of many empty entries is
+// bounded as one large file is: past what is left, the rest is not copied.
+func TestDirectoriesFreezeChargesEachEntry(t *testing.T) {
+	place := directories_test_temporary(t)
+	directories_test_tree(t, place, map[string]string{
+		filepath.Join("many", "a"):          "",
+		filepath.Join("many", "b"):          "",
+		filepath.Join("many", "c"):          "",
+		filepath.Join("many", "d"):          "",
+		filepath.Join("deep", "inner", "e"): "",
+	})
+	handle := directories_test_open(t, place)
+	trust := directories_test_trust(t)
+	trust.frozen = directories_frozen_maximum - 2*directories_frozen_entry
+	copied, held, partial := directories_freeze(handle, place, "many", true, trust)
+	if copied != filepath.Join(place, "many-checked") || held || !partial {
+		t.Errorf("THE POINT: four empty files with room for two: copied to %q, held %v, partial %v; want many-checked, partial", copied, held, partial)
+	}
+	listed, err := os.ReadDir(filepath.Join(place, "many-checked"))
+	if err != nil || len(listed) != 2 {
+		t.Errorf("THE POINT: four empty files with room for two left %d copies (%v), want 2", len(listed), err)
+	}
+	trust.frozen = directories_frozen_maximum - directories_frozen_entry
+	if copied, _, partial := directories_freeze(handle, place, "deep", true, trust); copied != filepath.Join(place, "deep-checked") || !partial {
+		t.Errorf("THE POINT: a directory and a file with room for one: copied to %q, partial %v", copied, partial)
+	}
+	if info, err := os.Lstat(filepath.Join(place, "deep-checked", "inner")); err != nil || !info.IsDir() {
+		t.Errorf("CONTROL: the directory that fit was not copied: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(place, "deep-checked", "inner", "e")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("THE POINT: a file was copied past the room its directory took: %v", err)
+	}
 }
 
 // A configuration file that is not the server's, here a directory where it

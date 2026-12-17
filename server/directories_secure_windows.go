@@ -2804,30 +2804,49 @@ func directories_enumerate(handle windows.Handle, path string) ([]directories_li
 
 // directories_list lists what handle, a directory open with
 // FILE_LIST_DIRECTORY, path, holds, through the handle itself rather than by
-// name (directories_listing).
+// name (directories_batch).
 func directories_list(handle windows.Handle, path string) ([]directories_listed, error) {
-	buffer := make([]uint64, 8192) // 64 KiB, aligned as the entries need
-	data := unsafe.Slice((*byte)(unsafe.Pointer(&buffer[0])), len(buffer)*8)
 	listed := []directories_listed{}
-	class := uint32(windows.FileFullDirectoryRestartInfo)
-	for {
-		err := windows.GetFileInformationByHandleEx(handle, class, &data[0], uint32(len(data)))
-		if errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+	for first := true; ; first = false {
+		entries, more, err := directories_batch(handle, path, first)
+		if err != nil {
+			return nil, err
+		}
+		if !more {
 			return listed, nil
 		}
-		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) && class == windows.FileFullDirectoryRestartInfo {
-			return listed, nil // an empty volume root, which lists not even . and ..
-		}
-		if err != nil {
-			return nil, fmt.Errorf("list %s: %w", path, err)
-		}
-		entries, valid := directories_listing(data)
-		if !valid {
-			return nil, fmt.Errorf("list %s: the listing is malformed", path)
-		}
 		listed = append(listed, entries...)
-		class = windows.FileFullDirectoryInfo
 	}
+}
+
+// directories_batch reads the next of what handle, a directory open with
+// FILE_LIST_DIRECTORY, path, holds, through the handle itself rather than by
+// name (directories_listing): as many entries as fill a buffer, from the first
+// when first is set. more is false, with no entries, once there are none
+// left. The buffer is its own, so a walk that goes into each directory it
+// meets before reading on holds no listing's buffer as it goes deeper.
+func directories_batch(handle windows.Handle, path string, first bool) ([]directories_listed, bool, error) {
+	buffer := make([]uint64, 8192) // 64 KiB, aligned as the entries need
+	data := unsafe.Slice((*byte)(unsafe.Pointer(&buffer[0])), len(buffer)*8)
+	class := uint32(windows.FileFullDirectoryInfo)
+	if first {
+		class = windows.FileFullDirectoryRestartInfo
+	}
+	err := windows.GetFileInformationByHandleEx(handle, class, &data[0], uint32(len(data)))
+	if errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+		return nil, false, nil
+	}
+	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) && first {
+		return nil, false, nil // an empty volume root, which lists not even . and ..
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("list %s: %w", path, err)
+	}
+	entries, valid := directories_listing(data)
+	if !valid {
+		return nil, false, fmt.Errorf("list %s: the listing is malformed", path)
+	}
+	return entries, true, nil
 }
 
 // directories_read applies directories_examine to name, an entry of the
@@ -2953,6 +2972,36 @@ type directories_trust struct {
 	haven      windows.Handle
 	refuge     string
 	configured bool
+	// frozen is how many bytes this start's copies of what it moved
+	// (directories_frozen) have taken, held within directories_frozen_maximum.
+	frozen int64
+}
+
+// directories_frozen_maximum bounds the bytes one start copies of what it
+// moves out (directories_frozen), so files another account planted cost at
+// most that much in copies however large they are; a file past what is left
+// is moved but not copied, and the refusal says to write it anew.
+const directories_frozen_maximum = 1 << 30
+
+// directories_frozen_entry is the least each entry of a copy is charged
+// against directories_frozen_maximum (directories_frozen_charge): a cluster,
+// what the volume spends on it however small, so a planted tree of empty files
+// and directories is bounded as surely as one large file. A directory's copy
+// charges each entry it reaches before it opens it, whether or not it is
+// copied in the end, so what a copy does is bounded as well as what it writes.
+const directories_frozen_entry = 4096
+
+// directories_frozen_charge takes what one entry of a copy costs, its size and
+// never less than directories_frozen_entry, less paid, what was taken for it
+// already, from what is left of the start's directories_frozen_maximum. False,
+// and nothing taken, when it does not fit.
+func directories_frozen_charge(trust *directories_trust, size, paid int64) bool {
+	size = max(size, directories_frozen_entry) - paid
+	if size > directories_frozen_maximum-trust.frozen {
+		return false
+	}
+	trust.frozen += size
+	return true
 }
 
 // release closes the directory what was moved out went into, and the places
@@ -3149,17 +3198,21 @@ func directories_expel(entry windows.Handle, name string, alien *directories_ali
 // handle of its own sharing reading alone, so no process writes to it as it
 // is copied (directories_frozen); a directory made again, with each regular
 // file in it copied so and each directory in it made again, however deep. It
-// returns the copy's path, empty when there is none; held, a file another
-// process held open for writing, of which there is then no copy; and partial,
-// a directory's copy that lacks something it held: a file another process
-// held open for writing, one that could not be read or copied, or what is
-// neither a regular file nor a directory, as a link or a junction is, which
-// is never followed.
+// returns the copy's path, empty when there is none, as once what is left of
+// directories_frozen_maximum covers not one entry, when nothing is opened;
+// held, a file another process held open for writing, of which there is then
+// no copy; and partial, a directory's copy that lacks something it held: a
+// file another process held open for writing, one that could not be read or
+// copied, what is neither a regular file nor a directory, as a link or a
+// junction is, which is never followed, or what lay past the maximum.
 func directories_freeze(handle windows.Handle, place, name string, directory bool, trust *directories_trust) (string, bool, bool) {
+	if directories_frozen_maximum-trust.frozen < directories_frozen_entry {
+		return "", false, false
+	}
 	frozen := name + "-checked"
 	destination := directories_join(place, frozen)
 	if !directory {
-		copied, held := directories_frozen(handle, name, directories_join(place, name), handle, frozen, destination, trust)
+		copied, held := directories_frozen(handle, name, directories_join(place, name), handle, frozen, destination, 0, trust)
 		if !copied {
 			return "", held, false
 		}
@@ -3187,55 +3240,67 @@ func directories_freeze(handle windows.Handle, place, name string, directory boo
 // directories_frozen_tree copies what source, a directory open at path,
 // holds into duplicate, the directory made for it at destination, as
 // directories_freeze says, and reports whether the copy lacks anything it
-// holds. A stop the server is told of ends it, the copy lacking what was
-// not reached.
+// holds. It reads source a batch at a time (directories_batch), never holding
+// a listing whole, and charges each entry before anything of it is opened
+// (directories_frozen_charge). A stop the server is told of ends it, as does
+// what is left of directories_frozen_maximum covering not one more entry, the
+// copy lacking what was not reached.
 func directories_frozen_tree(source windows.Handle, path string, duplicate windows.Handle, destination string, trust *directories_trust) bool {
-	listed, err := directories_enumerate(source, path)
+	listing, err := directories_again(source, directories_reading|windows.FILE_LIST_DIRECTORY, directories_sharing)
 	if err != nil {
 		return true
 	}
+	defer windows.CloseHandle(listing)
 	partial := false
-	for _, entry := range listed {
-		if directories_step() != nil {
+	for first := true; ; first = false {
+		listed, more, err := directories_batch(listing, path, first)
+		if err != nil {
 			return true
 		}
-		inner, copied := directories_join(path, entry.name), directories_join(destination, entry.name)
-		switch {
-		case entry.attributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0:
-			partial = true
-		case entry.attributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0:
-			child, err := directories_relative(source, entry.name, directories_reading, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE)
-			if err != nil {
-				partial = true
-				continue
+		if !more {
+			return partial
+		}
+		for _, entry := range listed {
+			if directories_step() != nil || !directories_frozen_charge(trust, 0, 0) {
+				return true
 			}
-			object, err := directories_examine(child, trust)
-			if err != nil || object.reparse() || !object.directory() {
-				windows.CloseHandle(child)
+			inner, copied := directories_join(path, entry.name), directories_join(destination, entry.name)
+			switch {
+			case entry.attributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0:
 				partial = true
-				continue
-			}
-			made, fresh, err := directories_make(duplicate, entry.name, directories_reading, directories_sharing, nil)
-			if err != nil || !fresh {
-				if err == nil {
-					windows.CloseHandle(made)
+			case entry.attributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0:
+				child, err := directories_relative(source, entry.name, directories_reading, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE)
+				if err != nil {
+					partial = true
+					continue
 				}
+				object, err := directories_examine(child, trust)
+				if err != nil || object.reparse() || !object.directory() {
+					windows.CloseHandle(child)
+					partial = true
+					continue
+				}
+				made, fresh, err := directories_make(duplicate, entry.name, directories_reading, directories_sharing, nil)
+				if err != nil || !fresh {
+					if err == nil {
+						windows.CloseHandle(made)
+					}
+					windows.CloseHandle(child)
+					partial = true
+					continue
+				}
+				if directories_frozen_tree(child, inner, made, copied, trust) {
+					partial = true
+				}
+				windows.CloseHandle(made)
 				windows.CloseHandle(child)
-				partial = true
-				continue
-			}
-			if directories_frozen_tree(child, inner, made, copied, trust) {
-				partial = true
-			}
-			windows.CloseHandle(made)
-			windows.CloseHandle(child)
-		default:
-			if done, _ := directories_frozen(source, entry.name, inner, duplicate, entry.name, copied, trust); !done {
-				partial = true
+			default:
+				if done, _ := directories_frozen(source, entry.name, inner, duplicate, entry.name, copied, directories_frozen_entry, trust); !done {
+					partial = true
+				}
 			}
 		}
 	}
-	return partial
 }
 
 // directories_frozen copies name, a regular file in the directory parent has
@@ -3244,9 +3309,11 @@ func directories_frozen_tree(source windows.Handle, path string, duplicate windo
 // is copied, and one still holding it open for writing refuses the open:
 // held then. Deleting is shared, so the handle the move was made through,
 // which asked for it alone and is still open, does not refuse it. What is not
-// a regular file is not copied, and a copy cut short is deleted, never left
-// to be taken for whole. True once it is copied.
-func directories_frozen(parent windows.Handle, name, path string, into windows.Handle, frozen, destination string, trust *directories_trust) (bool, bool) {
+// a regular file is not copied, nor one costing more than paid, what its
+// directory's copy charged for it already, and what is left of the start's
+// directories_frozen_maximum (directories_frozen_charge), and a copy cut short
+// is deleted, never left to be taken for whole. True once it is copied.
+func directories_frozen(parent windows.Handle, name, path string, into windows.Handle, frozen, destination string, paid int64, trust *directories_trust) (bool, bool) {
 	source, err := directories_create(parent, name, directories_reading|windows.FILE_READ_DATA, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE, nil)
 	if err != nil {
 		return false, errors.Is(err, windows.ERROR_SHARING_VIOLATION)
@@ -3254,6 +3321,13 @@ func directories_frozen(parent windows.Handle, name, path string, into windows.H
 	defer windows.CloseHandle(source)
 	object, err := directories_examine(source, trust)
 	if err != nil || object.reparse() || object.directory() || object.attributes&ini_device != 0 {
+		return false, false
+	}
+	var information windows.ByHandleFileInformation
+	if windows.GetFileInformationByHandle(source, &information) != nil {
+		return false, false
+	}
+	if !directories_frozen_charge(trust, int64(information.FileSizeHigh)<<32|int64(information.FileSizeLow), paid) {
 		return false, false
 	}
 	if err := directories_copy(source, path, into, frozen, destination, trust); err != nil {

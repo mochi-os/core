@@ -30,7 +30,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bluesky-social/indigo/atproto/atdata"
 	"github.com/jmoiron/sqlx"
+	"github.com/matrix-org/gomatrixserverlib"
+	"github.com/matrix-org/gomatrixserverlib/spec"
 	"github.com/ncruces/go-sqlite3"
 	sqlitedrv "github.com/ncruces/go-sqlite3/driver"
 	sl "go.starlark.net/starlark"
@@ -115,7 +118,7 @@ type DB struct {
 }
 
 const (
-	schema_version = 67
+	schema_version = 70
 )
 
 // withdrawals_schema is the current shape of directory.db's withdrawals
@@ -1241,10 +1244,111 @@ func networks_upgrade_5(db *DB) error {
 			return err
 		}
 	}
-	if err := repository_cite_held(db, ""); err != nil {
+	if err := networks_upgrade_5_cite(db); err != nil {
 		return err
 	}
 	return db.exec_e("update repositories set cited=1")
+}
+
+// networks_upgrade_5_cite is networks_upgrade_5's own copy of the citation
+// reading as the step was released (repository_cite_held, which the runtime
+// keeps and may change): it keeps the blobs every record held names, reading
+// the records one at a time and committing a thousand rows at a time.
+func networks_upgrade_5_cite(db *DB) error {
+	rows, err := db.internal.Query("select r.account, r.collection, r.rkey, n.data from records r join blocks n on n.account=r.account and n.cid=r.cid")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var tx *sql.Tx
+	pending := 0
+	defer func() {
+		if tx != nil {
+			tx.Rollback()
+		}
+	}()
+	for rows.Next() {
+		var holder, collection, rkey string
+		var data []byte
+		if err := rows.Scan(&holder, &collection, &rkey, &data); err != nil {
+			return err
+		}
+		for _, blob := range networks_upgrade_5_cited(data) {
+			if tx == nil {
+				if tx, err = db.internal.BeginTx(context.Background(), db_transaction_options); err != nil {
+					return err
+				}
+			}
+			if _, err := tx.Exec("insert or ignore into citations (account, path, blob) values (?, ?, ?)", holder, collection+"/"+rkey, blob); err != nil {
+				return err
+			}
+			if pending++; pending == 1000 {
+				err := tx.Commit()
+				tx, pending = nil, 0
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if tx == nil {
+		return nil
+	}
+	err = tx.Commit()
+	tx = nil
+	return err
+}
+
+// networks_upgrade_5_cited are the blobs a record's block names, however
+// deep, each once (networks_upgrade_5's copy of repository_cited).
+func networks_upgrade_5_cited(data []byte) []string {
+	record, err := atdata.UnmarshalCBOR(data)
+	if err != nil {
+		return nil
+	}
+	encoded, err := json.Marshal(record)
+	if err != nil {
+		return nil
+	}
+	var plain map[string]any
+	if json.Unmarshal(encoded, &plain) != nil {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	networks_upgrade_5_blobs(plain, func(id string) {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	})
+	return out
+}
+
+// networks_upgrade_5_blobs calls found for each blob a plain record names,
+// however deep (networks_upgrade_5's copy of xrpc_blobs_in and
+// bluesky_blob_cid).
+func networks_upgrade_5_blobs(v any, found func(string)) {
+	switch item := v.(type) {
+	case map[string]any:
+		if item["$type"] == "blob" {
+			ref, _ := item["ref"].(map[string]any)
+			if id, _ := ref["$link"].(string); id != "" {
+				found(id)
+			}
+			return
+		}
+		for _, inner := range item {
+			networks_upgrade_5_blobs(inner, found)
+		}
+	case []any:
+		for _, inner := range item {
+			networks_upgrade_5_blobs(inner, found)
+		}
+	}
 }
 
 // networks_upgrade_6 keeps with each follow and block record of the user's
@@ -1273,10 +1377,61 @@ func networks_upgrade_6(db *DB) error {
 	if err := db.exec_e("create index if not exists records_subject on records(account, collection, subject)"); err != nil {
 		return err
 	}
-	if err := repository_subjects(db, ""); err != nil {
+	if err := networks_upgrade_6_subjects(db); err != nil {
 		return err
 	}
 	return db.exec_e("update repositories set graphed=1")
+}
+
+// networks_upgrade_6_subjects is repository_subjects and repository_subject as
+// step 6 shipped them, for every account in the file: a released step never
+// changes, so it keeps its own copy of what the runtime may change later.
+func networks_upgrade_6_subjects(db *DB) error {
+	type named struct{ account, collection, rkey, subject string }
+	var found []named
+	rows, err := db.internal.Query("select r.account, r.collection, r.rkey, n.data from records r join blocks n on n.account=r.account and n.cid=r.cid where r.collection in ('app.bsky.graph.follow', 'app.bsky.graph.block')")
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var n named
+		var data []byte
+		if err := rows.Scan(&n.account, &n.collection, &n.rkey, &data); err != nil {
+			rows.Close()
+			return err
+		}
+		if data == nil {
+			continue
+		}
+		value, err := atdata.UnmarshalCBOR(data)
+		if err != nil {
+			continue
+		}
+		if n.subject, _ = value["subject"].(string); n.subject != "" {
+			found = append(found, n)
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	for start := 0; start < len(found); start += 1000 {
+		tx, err := db.internal.BeginTx(context.Background(), db_transaction_options)
+		if err != nil {
+			return err
+		}
+		for _, n := range found[start:min(start+1000, len(found))] {
+			if _, err := tx.Exec("update records set subject=? where account=? and collection=? and rkey=?", n.subject, n.account, n.collection, n.rkey); err != nil {
+				tx.Rollback()
+				return err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // notifications_upgrade_1 lays the per-user notification-delivery dedup (email
@@ -1610,7 +1765,7 @@ func db_app_system(u *User, app *App) *DB {
 }
 
 // db_system_steps are app.db's versioned steps.
-var db_system_steps = []func(*DB) error{system_upgrade_1, system_upgrade_2, system_upgrade_3, system_upgrade_4, system_upgrade_5, system_upgrade_6}
+var db_system_steps = []func(*DB) error{system_upgrade_1, system_upgrade_2, system_upgrade_3, system_upgrade_4, system_upgrade_5, system_upgrade_6, system_upgrade_7}
 
 // system_upgrade_4 takes out of an app.db laid by a 0.4.181-0.4.195 core, as
 // a backup exported by one brings it back, what those cores kept to version
@@ -2615,6 +2770,12 @@ func db_upgrade() {
 			db_upgrade_66()
 		case 67:
 			db_upgrade_67()
+		case 68:
+			db_upgrade_68()
+		case 69:
+			db_upgrade_69()
+		case 70:
+			db_upgrade_70()
 		default:
 			panic(fmt.Sprintf("No upgrade path for schema version %d", next))
 		}
@@ -5580,12 +5741,13 @@ func db_upgrade_60() {
 	networks.stmts_close()
 }
 
-// db_upgrade_61 marks among networks.db's Matrix events each redaction the
-// server would not apply (rooms_redact): one naming an event not held, or
-// one whose sender may not redact the event it names, which no client is
-// given. The redactions held before take 0, given as they were. A
-// networks.db with no events has nothing to change; rooms_tables lays the
-// same for new installs.
+// db_upgrade_61 gives networks.db's Matrix events withheld, the mark of a
+// redaction the server would not apply (rooms_redact): one naming an event
+// not held, or one whose sender may not redact the event it names, which no
+// client is given. It only lays the column: the redactions held before take
+// 0, given as they were, until db_upgrade_68 judges them. A networks.db with
+// no events has nothing to change; rooms_tables lays the same for new
+// installs.
 func db_upgrade_61() {
 	networks := db_open("db/networks.db")
 	found, err := networks.exists("select 1 from sqlite_master where type='table' and name='events'")
@@ -5805,6 +5967,287 @@ func db_upgrade_67() {
 	if lookup(users, "tokens table", "select 1 from sqlite_master where type='table' and name='tokens'") {
 		users.exec("update tokens set app='' where kind='password' and app!=''")
 		users.exec("create index if not exists tokens_expires on tokens(expires)")
+	}
+}
+
+// db_upgrade_68 judges each Matrix redaction networks.db holds unmarked as
+// rooms_redact judges one, and marks withheld each the server would not
+// apply: step 61 left those held before it given to every client, and a
+// client applies every redaction it is given. A redaction stays given where
+// the event it names is held in its room and its sender sent that event, is
+// on the same server as whoever did, or may redact it in the state before
+// the redaction: by the room's redact power, which from version 12 a creator
+// holds whatever the levels say. A rejected redaction, which the server never
+// judges, is withheld, as is one of a room whose version is not held. Where
+// the state before the redaction is not kept - an outlier, as a page of
+// history is held - the power is not asked and the redaction is withheld, as
+// one whose sender's power was judged absent would be. A redaction a later
+// judgement left given is judged the same again, but for one of the history a
+// development build judged since step 61 by its sender's power, which is
+// withheld. The step keeps its own copy of each reading, as a released step
+// never changes. A networks.db with no events has nothing to change.
+func db_upgrade_68() {
+	fail := func(what string, err error) {
+		panic(fmt.Sprintf("Schema upgrade 68: %s: %v", what, err))
+	}
+	networks := db_open("db/networks.db")
+	found, err := networks.exists("select 1 from sqlite_master where type='table' and name='events'")
+	if err != nil {
+		fail("events table lookup", err)
+	}
+	if !found {
+		return
+	}
+	held, err := networks.exists("select 1 from sqlite_master where type='table' and name='rooms'")
+	if err != nil {
+		fail("rooms table lookup", err)
+	}
+	versions := map[string]gomatrixserverlib.IRoomVersion{}
+	version := func(room string) gomatrixserverlib.IRoomVersion {
+		if !held {
+			return nil
+		}
+		if v, known := versions[room]; known {
+			return v
+		}
+		row, err := networks.row("select version from rooms where id=?", room)
+		if err != nil {
+			fail("room version read", err)
+		}
+		var v gomatrixserverlib.IRoomVersion
+		if row != nil {
+			if implementation, err := gomatrixserverlib.GetRoomVersion(gomatrixserverlib.RoomVersion(row_string(row, "version"))); err == nil {
+				v = implementation
+			}
+		}
+		versions[room] = v
+		return v
+	}
+	event := func(v gomatrixserverlib.IRoomVersion, id string) gomatrixserverlib.PDU {
+		if id == "" {
+			return nil
+		}
+		row, err := networks.row("select body, redacted from events where id=?", id)
+		if err != nil {
+			fail("event read", err)
+		}
+		if row == nil {
+			return nil
+		}
+		loaded, err := v.NewEventFromTrustedJSONWithEventID(id, []byte(row_string(row, "body")), row_int(row, "redacted") != 0)
+		if err != nil {
+			return nil
+		}
+		return loaded
+	}
+	// The create and power levels events of a stored state, by its chain of
+	// changes to a full copy; none for a chain that is broken, runs past 100
+	// steps or leaves its room, which is read as the empty state.
+	const create, levels = "m.room.create\x00", "m.room.power_levels\x00"
+	resolved := map[int64][2]string{}
+	resolve := func(snapshot int64) [2]string {
+		if ids, known := resolved[snapshot]; known {
+			return ids
+		}
+		var ids [2]string
+		settled := [2]bool{}
+		room := ""
+		for next, steps := snapshot, 0; ; steps++ {
+			if next <= 0 || steps > 100 {
+				ids = [2]string{}
+				break
+			}
+			row, err := networks.row("select room, base, state from snapshots where id=?", next)
+			if err != nil {
+				fail("snapshot read", err)
+			}
+			if row == nil || (room != "" && row_string(row, "room") != room) {
+				ids = [2]string{}
+				break
+			}
+			room = row_string(row, "room")
+			if row_int(row, "base") <= 0 {
+				var state map[string]string
+				if json.Unmarshal([]byte(row_string(row, "state")), &state) != nil {
+					ids = [2]string{}
+					break
+				}
+				for i, key := range []string{create, levels} {
+					if !settled[i] {
+						ids[i] = state[key]
+					}
+				}
+				break
+			}
+			var delta struct {
+				Set   map[string]string `json:"set"`
+				Unset []string          `json:"unset"`
+			}
+			if json.Unmarshal([]byte(row_string(row, "state")), &delta) != nil {
+				ids = [2]string{}
+				break
+			}
+			for i, key := range []string{create, levels} {
+				if settled[i] {
+					continue
+				}
+				if slices.Contains(delta.Unset, key) {
+					settled[i] = true
+				} else if id, set := delta.Set[key]; set {
+					ids[i], settled[i] = id, true
+				}
+			}
+			next = row_int(row, "base")
+		}
+		resolved[snapshot] = ids
+		return ids
+	}
+	// Whether a sender holds the room's redact power in a stored state.
+	empowered := func(v gomatrixserverlib.IRoomVersion, snapshot int64, sender string) bool {
+		var auth []gomatrixserverlib.PDU
+		for _, id := range resolve(snapshot) {
+			if loaded := event(v, id); loaded != nil {
+				auth = append(auth, loaded)
+			}
+		}
+		provider, err := gomatrixserverlib.NewAuthEvents(auth)
+		if err != nil {
+			return false
+		}
+		creator := ""
+		if made, _ := provider.Create(); made != nil {
+			if v.PrivilegedCreators() && slices.Contains(gomatrixserverlib.CreatorsFromCreateEvent(made), sender) {
+				return true
+			}
+			creator = string(made.SenderID())
+		}
+		power, err := gomatrixserverlib.NewPowerLevelContentFromAuthEvents(provider, creator)
+		return err == nil && power.UserLevel(spec.SenderID(sender)) >= power.Redact
+	}
+
+	// Whether a redaction is one the server would not apply.
+	refused := func(row map[string]any) bool {
+		id, room, sender := row_string(row, "id"), row_string(row, "room"), row_string(row, "sender")
+		v := version(room)
+		if v == nil || row_int(row, "rejected") != 0 {
+			return true
+		}
+		redaction, err := v.NewEventFromTrustedJSONWithEventID(id, []byte(row_string(row, "body")), row_int(row, "redacted") != 0)
+		if err != nil {
+			return true
+		}
+		target := redaction.Redacts()
+		if target == "" {
+			var content struct {
+				Redacts string `json:"redacts"`
+			}
+			json.Unmarshal(redaction.Content(), &content)
+			target = content.Redacts
+		}
+		named, err := networks.row("select room, sender from events where id=?", target)
+		if err != nil {
+			fail("redacted event read", err)
+		}
+		if target == "" || named == nil || row_string(named, "room") != room {
+			return true
+		}
+		author := row_string(named, "sender")
+		if author == sender {
+			return false
+		}
+		mine, err := spec.NewUserID(sender, true)
+		theirs, failure := spec.NewUserID(author, true)
+		if err == nil && failure == nil && mine.Domain() == theirs.Domain() {
+			return false
+		}
+		return row_int(row, "outlier") != 0 || row_int(row, "before") <= 0 || !empowered(v, row_int(row, "before"), sender)
+	}
+	// Each page's marks in one transaction. A start cut short finds those of
+	// the pages before marked, and the step, run again, judges the rest as it
+	// would have: judging one redaction reads no other's mark.
+	mark := func(ids []string) {
+		tx, err := networks.internal.Begin()
+		if err != nil {
+			fail("begin", err)
+		}
+		defer tx.Rollback()
+		for _, id := range ids {
+			if _, err := tx.Exec("update events set withheld=1 where id=? and key is null", id); err != nil {
+				fail("mark", err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			fail("commit", err)
+		}
+	}
+	// Paged by rowid, so no more than a page of the redactions, bodies and
+	// all, is held at once, and each page starts where the last ended.
+	last := int64(0)
+	for {
+		rows, err := networks.rows("select rowid, id, room, sender, body, redacted, rejected, outlier, before from events where rowid>? and type='m.room.redaction' and key is null and withheld=0 order by rowid limit 1000", last)
+		if err != nil {
+			fail("redactions read", err)
+		}
+		if len(rows) == 0 {
+			return
+		}
+		last = row_int(rows[len(rows)-1], "rowid")
+		var withheld []string
+		for _, row := range rows {
+			if refused(row) {
+				withheld = append(withheld, row_string(row, "id"))
+			}
+		}
+		if len(withheld) > 0 {
+			mark(withheld)
+		}
+	}
+}
+
+// db_upgrade_69 gives networks.db's Mastodon registrations when each was last
+// used, by which the least recently used goes past the bound on one server
+// (mastodon_clients_trim), the registrations held before taking 0, and
+// indexes the Matrix invitations by the user invited, by which the bounds on
+// a user's are counted (rooms_invite_keep) and their syncs list them. A
+// networks.db with no registrations or no invitations has nothing to change
+// there; networks_create and rooms_tables lay the same for new installs.
+func db_upgrade_69() {
+	networks := db_open("db/networks.db")
+	found, err := networks.exists("select 1 from sqlite_master where type='table' and name='clients'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 69: clients table lookup: %v", err))
+	}
+	if found {
+		have, err := networks.exists("select 1 from pragma_table_info('clients') where name='used'")
+		if err != nil {
+			panic(fmt.Sprintf("Schema upgrade 69: clients column lookup: %v", err))
+		}
+		if !have {
+			networks.exec("alter table clients add column used integer not null default 0")
+		}
+	}
+	found, err = networks.exists("select 1 from sqlite_master where type='table' and name='invites'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 69: invites table lookup: %v", err))
+	}
+	if found {
+		networks.exec("create index if not exists invites_user on invites(user)")
+	}
+}
+
+// db_upgrade_70 indexes the mentions in networks.db's queue by direction and
+// the address they came from, so the mentions one address has waiting
+// (webmention_waiting_maximum) are counted without reading the queue whole.
+// A networks.db with no mentions has nothing to change; db_create lays the
+// same for new installs.
+func db_upgrade_70() {
+	networks := db_open("db/networks.db")
+	found, err := networks.exists("select 1 from sqlite_master where type='table' and name='webmentions'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 70: webmentions table lookup: %v", err))
+	}
+	if found {
+		networks.exec("create index if not exists webmentions_address on webmentions(direction, address)")
 	}
 }
 

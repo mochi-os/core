@@ -137,11 +137,12 @@ var api_user = sls.FromStringDict(sl.String("mochi.user"), sl.StringDict{
 		"send":   sl.NewBuiltin("mochi.user.code.send", api_user_code_send),
 		"verify": sl.NewBuiltin("mochi.user.code.verify", api_user_code_verify),
 	}),
-	"count":  sl.NewBuiltin("mochi.user.count", api_user_count),
-	"create": sl.NewBuiltin("mochi.user.create", api_user_create),
-	"delete": sl.NewBuiltin("mochi.user.delete", api_user_delete),
-	"export": &user_export_module{},
-	"get":    &user_get_module{},
+	"count":    sl.NewBuiltin("mochi.user.count", api_user_count),
+	"create":   sl.NewBuiltin("mochi.user.create", api_user_create),
+	"delete":   sl.NewBuiltin("mochi.user.delete", api_user_delete),
+	"export":   &user_export_module{},
+	"failures": api_user_failures,
+	"get":      &user_get_module{},
 	"identity": sls.FromStringDict(sl.String("mochi.user.identity"), sl.StringDict{
 		"update": sl.NewBuiltin("mochi.user.identity.update", api_user_identity_update),
 	}),
@@ -352,8 +353,11 @@ func api_user_code_verify(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 // spend a step-up proof, returning True if valid (and consuming it), and mark
 // the request as having passed one (reauthentication_mark). The proof is
 // earned through mochi.user.code.verify / totp.verify / passkey.verify.
+// Requires user/reauthentication/write; user/sessions/write, which gated it
+// before and also revokes the user's sessions, is accepted for one release,
+// for an app deployed before it holds the new one.
 func api_user_session_reauthenticate(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	if err := require_permission(t, fn, "user/sessions/write"); err != nil {
+	if err := require_permission(t, fn, "user/reauthentication/write"); err != nil && require_permission(t, fn, "user/sessions/write") != nil {
 		return sl_error(fn, "%v", err)
 	}
 	user := principal_caller(t)

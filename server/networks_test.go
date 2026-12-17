@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -281,9 +282,10 @@ func TestOAuthRedirectPublicURL(t *testing.T) {
 	saved := web_https
 	web_https = true
 	t.Cleanup(func() { web_https = saved })
+	t.Setenv("MOCHI_WEB_PORTS", "443,8081")
 	from := func(host string, peer string) *gin.Context {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
-		c.Request = httptest.NewRequest("GET", "http://"+host+"/_/auth/oauth/github/begin", nil)
+		c.Request = oauth_reached(httptest.NewRequest("GET", "http://"+host+"/_/auth/oauth/github/begin", nil), "8081")
 		if peer != "" {
 			c.Request.RemoteAddr = peer
 		}
@@ -310,12 +312,15 @@ func TestOAuthRedirectPublicURL(t *testing.T) {
 		if got := oauth_redirect(at("a.example"), provider); got != "https://a.example:8443/_/auth/oauth/"+provider+"/callback" {
 			t.Errorf("THE POINT: %s begun on the public URL's host = %q, want the public URL", provider, got)
 		}
-		if got := oauth_redirect(at("example.com:80"), provider); got != "https://example.com:80/_/auth/oauth/"+provider+"/callback" {
-			t.Errorf("THE POINT: %s begun on another domain the server serves = %q, want that domain", provider, got)
-		}
 		if got := oauth_redirect(nil, provider); got != "https://a.example:8443/_/auth/oauth/"+provider+"/callback" {
 			t.Errorf("%s with no request at hand = %q, want the public URL", provider, got)
 		}
+	}
+	if got := oauth_redirect(at("example.com:80"), "github"); got != "https://example.com:80/_/auth/oauth/github/callback" {
+		t.Errorf("THE POINT: an ordinary provider begun on another domain the server serves = %q, want that domain as asked", got)
+	}
+	if got := oauth_redirect(at("example.com:80"), "mastodon"); got != "https://example.com/_/auth/oauth/mastodon/callback" {
+		t.Errorf("THE POINT: a network provider begun on another domain the server serves = %q, want that domain on the server's own port", got)
 	}
 	if got := oauth_redirect(at("b.example:80"), "github"); got != "https://b.example:80/_/auth/oauth/github/callback" {
 		t.Errorf("THE POINT: an ordinary provider begun on another domain = %q, want that domain", got)
@@ -348,6 +353,105 @@ func TestOAuthRedirectPublicURL(t *testing.T) {
 	}
 	if got := oauth_redirect(from("localhost:8081", "192.0.2.1:50000"), "mastodon"); got != "" {
 		t.Errorf("THE POINT: a network provider on a loopback name asked from elsewhere = %q, want none", got)
+	}
+}
+
+// oauth_reached is a request as it reaches the server on a port of its own,
+// which the server, not the client, gives its context.
+func oauth_reached(request *http.Request, port string) *http.Request {
+	address, _ := net.ResolveTCPAddr("tcp", net.JoinHostPort("127.0.0.1", port))
+	return request.WithContext(context.WithValue(request.Context(), http.LocalAddrContextKey, address))
+}
+
+// TestOAuthRedirectOneForEachHost: a network provider's callback is written
+// one way for each host the server serves and port it serves plain HTTP on -
+// the name as domain_normalise writes it, with the Host header's port where
+// the configuration serves the application on it and none otherwise or over
+// HTTPS - whatever letter case, trailing dot or other port the Host header
+// carries, since Mastodon keeps a registration for each callback the server
+// registers; a name only a wildcard row matches has none, as Bluesky's
+// client document has none there. An ordinary provider's stays the host as
+// asked, which the provider checks against its own registration.
+func TestOAuthRedirectOneForEachHost(t *testing.T) {
+	create_handles_test_env(t)
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('*.wild.example', 1, 1, 1)")
+	saved := web_https
+	t.Cleanup(func() { web_https = saved })
+	setting_set("oauth_public_url", "")
+	at := func(host string, port string) *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = oauth_reached(httptest.NewRequest("GET", "http://example.com/_/auth/oauth/mastodon/begin", nil), port)
+		c.Request.Host = host
+		return c
+	}
+	variants := []string{"example.com", "EXAMPLE.COM", "Example.Com.", "example.com.:443", "example.com:9999", "example.com:any", "example.com:"}
+
+	web_https = true
+	for _, host := range variants {
+		if got := oauth_redirect(at(host, "443"), "mastodon"); got != "https://example.com/_/auth/oauth/mastodon/callback" {
+			t.Errorf("THE POINT: a network provider begun over HTTPS by Host %q = %q, want the one callback on example.com", host, got)
+		}
+	}
+	for _, host := range []string{"x.wild.example", "X.Wild.Example.:8443"} {
+		if got := oauth_redirect(at(host, "443"), "mastodon"); got != "" {
+			t.Errorf("THE POINT: a network provider begun by %q, which only a wildcard row matches = %q, want none", host, got)
+		}
+	}
+	if got := oauth_redirect(at("example.com:9999", "443"), "github"); got != "https://example.com:9999/_/auth/oauth/github/callback" {
+		t.Errorf("an ordinary provider = %q, want the host as asked", got)
+	}
+
+	web_https = false
+	t.Setenv("MOCHI_WEB_PORTS", "80,8080")
+	for _, host := range variants {
+		if got := oauth_redirect(at(host, "8080"), "mastodon"); got != "http://example.com/_/auth/oauth/mastodon/callback" {
+			t.Errorf("THE POINT: a network provider begun over HTTP by Host %q, naming no port the server serves on = %q, want the one callback with no port", host, got)
+		}
+	}
+	for _, host := range []string{"example.com:8080", "EXAMPLE.COM.:8080"} {
+		if got := oauth_redirect(at(host, "8080"), "mastodon"); got != "http://example.com:8080/_/auth/oauth/mastodon/callback" {
+			t.Errorf("THE POINT: a network provider begun over HTTP on port 8080 by Host %q = %q, want the one callback on that port", host, got)
+		}
+		if got := oauth_redirect(at(host, "80"), "mastodon"); got != "http://example.com:8080/_/auth/oauth/mastodon/callback" {
+			t.Errorf("THE POINT: a network provider begun by Host %q whatever socket it reached = %q, want the one callback on the port named", host, got)
+		}
+	}
+	for host, want := range map[string]string{"LOCALHOST:9999": "http://localhost/", "localhost.": "http://localhost/", "localhost": "http://localhost/", "LOCALHOST.:8080": "http://localhost:8080/", "localhost:80": "http://localhost/"} {
+		c := at(host, "8081")
+		c.Request.RemoteAddr = "127.0.0.1:50000"
+		if got := oauth_redirect(c, "mastodon"); got != want+"_/auth/oauth/mastodon/callback" {
+			t.Errorf("THE POINT: a network provider begun from the machine itself by Host %q = %q, want the one loopback callback for that port, %s", host, got, want)
+		}
+	}
+}
+
+// TestOAuthRedirectBehindAProxy: behind a proxy on the same machine, which
+// reaches the server's own port and passes on the Host its client asked by,
+// a network provider's callback on a domain the server serves is on the
+// proxy's authority, the one the browser reaches, not the server's own port:
+// the configuration does not serve plain HTTP on the port the Host names,
+// so the callback names none.
+func TestOAuthRedirectBehindAProxy(t *testing.T) {
+	create_handles_test_env(t)
+	saved := web_https
+	web_https = false
+	t.Cleanup(func() { web_https = saved })
+	t.Setenv("MOCHI_WEB_PORTS", "8081")
+	setting_set("oauth_public_url", "")
+	proxied := func(host string) *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = oauth_reached(httptest.NewRequest("GET", "http://example.com/_/auth/oauth/mastodon/begin", nil), "8081")
+		c.Request.Host = host
+		c.Request.RemoteAddr = "127.0.0.1:50000"
+		return c
+	}
+	for _, host := range []string{"example.com", "example.com:443", "example.com:80"} {
+		if got := oauth_redirect(proxied(host), "mastodon"); got != "http://example.com/_/auth/oauth/mastodon/callback" {
+			t.Errorf("THE POINT: a network provider begun through a proxy by Host %q = %q, want the callback on the proxy's authority, with no port", host, got)
+		}
+	}
+	if got := oauth_redirect(proxied("example.com:8081"), "mastodon"); got != "http://example.com:8081/_/auth/oauth/mastodon/callback" {
+		t.Errorf("a network provider begun by Host naming the port the server serves on = %q, want that port", got)
 	}
 }
 

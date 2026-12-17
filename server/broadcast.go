@@ -52,6 +52,15 @@ const broadcast_key_maximum = 256
 // one subscriber.
 const broadcast_received_streams_maximum = 10000
 
+// broadcast_received_maximum bounds the positions a user's app holds from
+// every peer together, those it keeps (received.kept) aside: a peer id costs
+// nothing to mint, so the bound per peer alone let one remote add
+// broadcast_received_streams_maximum positions for each id it made up. Past it
+// a new position takes the place of another (broadcast_received_room), which,
+// as one expired (broadcast_received_expire), asks its start afresh if its
+// stream returns, and is replayed what the origin still holds from it.
+const broadcast_received_maximum = 50000
+
 // broadcast_skip_for reports whether a sequenced broadcast must be acknowledged
 // without running the app handler: the receiver owns `from` (their DB is the
 // canonical copy a subscriber handler would destroy), or is the excluded actor.
@@ -242,7 +251,8 @@ var ErrBroadcastPendingFull = errors.New("broadcast pending buffer full")
 //	log(key, peer, sequence, event, data, created)    what the sender can replay
 //	acknowledged(key, peer, subscriber, last)         how far each subscriber has applied
 //	subscribed(key, peer, subscriber, updated, since) who may replay, and from where (-1: not known)
-//	received(sender, entity, key, last, seen)         the receiver's watermark per stream
+//	received(sender, entity, key, last, seen, kept)   the receiver's watermark per stream
+//	held(sender, positions)                           the positions not kept per peer
 //	pending(peer, source, key, sequence, ...)         the receiver's out-of-order buffer
 //	buffered(peer, bytes)                             what pending holds per peer
 var api_broadcast = sls.FromStringDict(sl.String("mochi.broadcast"), sl.StringDict{
@@ -358,6 +368,50 @@ func system_upgrade_5(db *DB) error {
 func system_upgrade_6(db *DB) error {
 	moment := now()
 	return db.exec_e("insert or ignore into subscribed (key, peer, subscriber, updated) select key, peer, '', ? from sequence union select key, peer, '', ? from log", moment, moment)
+}
+
+// system_upgrade_7 marks the positions that room for another is never made
+// from, and counts the rest per peer. A position is kept (received.kept) when
+// its stream is the key's own and the app has touched the key, as every app
+// following another's entity does when it subscribes (broadcast_received_kept).
+// held counts the positions not kept that each peer holds, and under no sender
+// all of them, by triggers, so neither the bound on them nor the peer holding
+// the most is a scan of received (broadcast_received_room). received_seen
+// finds a peer's position stamped longest ago, and received_key the positions
+// of a key its touch marks. One transaction, so a step cut short leaves the
+// file as it was; it and the statements in it are frozen.
+func system_upgrade_7(db *DB) error {
+	tx, err := db.internal.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var done int
+	if err := tx.QueryRow("select count(*) from sqlite_master where type='table' and name='held'").Scan(&done); err != nil {
+		return err
+	}
+	if done > 0 {
+		return nil
+	}
+	for _, statement := range []string{
+		"alter table received add column kept integer not null default 0",
+		"update received set kept=1 where sender<>'' and entity=key and key in (select key from received where sender='' and entity='')",
+		"create index received_seen on received(sender, kept, seen)",
+		"create index received_key on received(key, entity)",
+		"create table held (sender text not null primary key, positions integer not null default 0)",
+		"create index held_positions on held(positions, sender)",
+		"insert into held (sender, positions) select sender, count(*) from received where sender<>'' and kept=0 group by sender",
+		"insert into held (sender, positions) select '', count(*) from received where sender<>'' and kept=0 having count(*) > 0",
+		"create trigger received_held_insert after insert on received when new.sender<>'' and new.kept=0 begin insert into held (sender, positions) values (new.sender, 1), ('', 1) on conflict(sender) do update set positions = held.positions + 1; end",
+		"create trigger received_held_delete after delete on received when old.sender<>'' and old.kept=0 begin update held set positions = positions - 1 where sender in (old.sender, ''); delete from held where sender in (old.sender, '') and positions <= 0; end",
+		"create trigger received_held_kept after update of kept on received when new.sender<>'' and old.kept=0 and new.kept<>0 begin update held set positions = positions - 1 where sender in (new.sender, ''); delete from held where sender in (new.sender, '') and positions <= 0; end",
+		"create trigger received_held_released after update of kept on received when new.sender<>'' and old.kept<>0 and new.kept=0 begin insert into held (sender, positions) values (new.sender, 1), ('', 1) on conflict(sender) do update set positions = held.positions + 1; end",
+	} {
+		if _, err := tx.Exec(statement); err != nil {
+			return fmt.Errorf("%s: %w", statement, err)
+		}
+	}
+	return tx.Commit()
 }
 
 // A subscription record expires on the same clock as the hard log cap: the gate
@@ -484,11 +538,11 @@ func broadcast_received_inbound(db *DB, peer, entity, key string, sequence int64
 		return row_int(row, "last")
 	}
 	shared := db.integer64("select coalesce(max(last), 0) from received where sender=? and entity=? and key=?", peer, key, key)
-	if shared <= 0 || !broadcast_received_room(db, peer, entity, key) {
+	if shared <= 0 || !broadcast_received_room(db, peer, false) {
 		return 0
 	}
 	last := min(shared, sequence-1)
-	db.exec("insert or ignore into received (sender, entity, key, last, seen) values (?, ?, ?, ?, 0)", peer, entity, key, last)
+	db.exec("insert or ignore into received (sender, entity, key, last, seen) values (?, ?, ?, ?, ?)", peer, entity, key, last, now())
 	broadcast_pending_sweep(db, peer, entity, key)
 	return last
 }
@@ -506,9 +560,12 @@ func broadcast_seen_get(db *DB, key string) int64 {
 // broadcast_touch_local stamps seen=now for key without an applied broadcast
 // (subscribe / re-subscribe / full resync, and non-broadcast apps). Uses a
 // sentinel row with no sender and no entity, so it never collides with a
-// stream's position row or the gap detector.
+// stream's position row or the gap detector. The key's own stream is the
+// app's from then on, so its positions are kept (broadcast_received_kept),
+// those it already holds included.
 func broadcast_touch_local(db *DB, key string) {
 	db.exec("insert into received (sender, entity, key, last, seen) values ('', '', ?, 0, ?) on conflict(sender, entity, key) do update set seen = excluded.seen", key, now())
+	db.exec("update received set kept=1 where key=? and entity=? and sender<>'' and kept=0", key, key)
 }
 
 // broadcast_advance_local is the public advance of the stream from entity on
@@ -532,21 +589,63 @@ func broadcast_advance_local(db *DB, peer, entity, key string, sequence int64) {
 // called by broadcast_pending_drain_chain so its own advance does not re-enter
 // the drain loop. Keep the SQL in sync with the public advance above.
 func broadcast_advance_local_simple(db *DB, peer, entity, key string, sequence int64) {
-	if !broadcast_received_room(db, peer, entity, key) {
-		debug("Broadcast not keeping a position for (peer=%q, entity=%q, key=%q): the peer holds %d streams", peer, entity, key, broadcast_received_streams_maximum)
-		return
+	kept := false
+	if !broadcast_received_anchored(db, peer, entity, key) {
+		kept = broadcast_received_kept(db, entity, key)
+		if !broadcast_received_room(db, peer, kept) {
+			debug("Broadcast not keeping a position for (peer=%q, entity=%q, key=%q): the peer holds %d streams", peer, entity, key, broadcast_received_streams_maximum)
+			return
+		}
 	}
 	// seen = now() stamps the host-local idle-resync (#165) signal on every
 	// applied broadcast - one chokepoint covering every app and event type.
 	// now() computed in Go, not in SQL, so tests can control it.
-	db.exec("insert into received (sender, entity, key, last, seen) values (?, ?, ?, ?, ?) on conflict(sender, entity, key) do update set last = max(received.last, excluded.last), seen = excluded.seen", peer, entity, key, sequence, now())
+	db.exec("insert into received (sender, entity, key, last, seen, kept) values (?, ?, ?, ?, ?, ?) on conflict(sender, entity, key) do update set last = max(received.last, excluded.last), seen = excluded.seen", peer, entity, key, sequence, now(), kept)
 }
 
-// broadcast_received_room reports whether the stream from entity on peer under
-// key may hold a position: it holds one already, or the peer holds fewer than
-// broadcast_received_streams_maximum.
-func broadcast_received_room(db *DB, peer, entity, key string) bool {
-	return broadcast_received_anchored(db, peer, entity, key) || db.integer("select count(*) from received where sender=?", peer) < broadcast_received_streams_maximum
+// broadcast_received_kept reports whether a new position of the stream entity
+// sends under key is kept: the key's own stream, of a key the app has touched
+// (mochi.broadcast.touch), as every app following another's entity does when
+// it subscribes. Anyone may send under any key from an entity of their own, so
+// no other stream is.
+func broadcast_received_kept(db *DB, entity, key string) bool {
+	if entity != key {
+		return false
+	}
+	touched, _ := db.exists("select 1 from received where sender='' and entity='' and key=?", key)
+	return touched
+}
+
+// The queries broadcast_received_room reads the bound with and makes room by:
+// how many positions not kept every peer holds together (held, the row with no
+// sender), and the deletion of the one stamped longest ago of the peer holding
+// the most of them. Each is a lookup by index, never a scan of received.
+const (
+	broadcast_received_held_total = "select coalesce(max(positions), 0) from held where sender=''"
+	broadcast_received_evict      = "delete from received where rowid=(select rowid from received where sender=(select sender from held where sender<>'' order by positions desc, sender desc limit 1) and kept=0 order by seen limit 1)"
+)
+
+// broadcast_received_room reports whether a new position may be written for a
+// stream from peer, kept as broadcast_received_kept answers for it: not once
+// the peer holds broadcast_received_streams_maximum. Past
+// broadcast_received_maximum positions not kept, one not kept takes the place
+// of the one stamped longest ago of the peer holding the most: peers minting
+// ids to hold positions displace one another, never a position kept, the
+// app's own touches (no sender), or the streams of a peer holding fewer.
+func broadcast_received_room(db *DB, peer string, kept bool) bool {
+	if db.integer("select count(*) from received where sender=?", peer) >= broadcast_received_streams_maximum {
+		return false
+	}
+	if kept {
+		return true
+	}
+	for over := db.integer(broadcast_received_held_total) - broadcast_received_maximum + 1; over > 0; over-- {
+		if err := db.exec_e(broadcast_received_evict); err != nil {
+			debug("Broadcast not keeping a position for a stream from %q: no room made: %v", peer, err)
+			return false
+		}
+	}
+	return true
 }
 
 // broadcast_received_expire deletes the positions, and the app's own touches,

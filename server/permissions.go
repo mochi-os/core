@@ -173,6 +173,12 @@ var permissions = []Permission{
 	// usable factors until re-verified. Restricted; Login and Settings hold it by
 	// default.
 	{"user/authentication/write", true, false},
+	// Spending a step-up proof (mochi.user.session.reauthenticate), which
+	// marks the request as one that confirmed it is the user, as removing a
+	// hosted account asks. An app that only asks for a step-up holds this,
+	// not user/sessions/write, which also revokes the user's sessions and
+	// other apps' tokens. Restricted, as the factor checks it follows are.
+	{"user/reauthentication/write", true, false},
 	// mochi.user.close schedules deletion and revokes every session - recoverable
 	// only if the user cancels in time. Restricted, matching user/export.
 	{"user/close", true, false},

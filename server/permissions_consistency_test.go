@@ -240,6 +240,8 @@ func TestDefaultAppsHoldWhatTheyCall(t *testing.T) {
 		"Settings": {"apps/read", "settings/write", "server/read",
 			"documents/read", "documents/write", "domains/read", "domains/write",
 			"user/verification/write",
+			// Its step-ups spend their proofs.
+			"user/reauthentication/write",
 			// notifications/category/list draws the notification categories page.
 			"notifications/read"},
 	}

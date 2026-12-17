@@ -8,6 +8,7 @@
 package main
 
 import (
+	"crypto/ed25519"
 	"crypto/sha1"
 	"crypto/sha256"
 	"database/sql"
@@ -25,6 +26,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrix-org/gomatrixserverlib"
+	"github.com/matrix-org/gomatrixserverlib/spec"
 	sl "go.starlark.net/starlark"
 	"mellium.im/sasl"
 )
@@ -1051,6 +1054,12 @@ func TestVersionedStepsKeepTheirSchema(t *testing.T) {
 	db_upgrade_67()
 	check("db_upgrade_67.users", versioning_schema(users))
 	check("db_upgrade_67.sessions", versioning_schema(sessions))
+	db_upgrade_68()
+	check("db_upgrade_68.networks", versioning_schema(db_open("db/networks.db")))
+	db_upgrade_69()
+	check("db_upgrade_69.networks", versioning_schema(db_open("db/networks.db")))
+	db_upgrade_70()
+	check("db_upgrade_70.networks", versioning_schema(db_open("db/networks.db")))
 
 	for name, steps := range map[string][]func(*DB) error{
 		"user":          db_user_steps["user"],
@@ -1557,6 +1566,199 @@ func TestSchema61MarksRedactionsWithheld(t *testing.T) {
 	db_create("networks")
 	if !versioning_column(db_open("db/networks.db"), "events", "withheld") {
 		t.Error("THE POINT: a new install's events have no mark of a redaction withheld")
+	}
+}
+
+// TestSchema68JudgesTheRedactionsHeld: schema 68 withholds each redaction
+// held unmarked that the server would not apply, judged as rooms_redact
+// judges one. A redaction by the event's own sender, by someone on that
+// sender's server, or by a member holding the redact power in the state
+// before it, read along its chain of changes, stays given; one by a member
+// without it, one naming an event not held or in another room, a rejected
+// one, an outlier whose state is not kept, one judged against a broken chain
+// and one of a room whose version is not held are withheld. Run again it
+// changes nothing; a networks.db with no events is left alone, and a lookup
+// it cannot read stops it.
+func TestSchema68JudgesTheRedactionsHeld(t *testing.T) {
+	test_bare_directory(t)
+	networks := db_open("db/networks.db")
+	rooms_tables(networks)
+	const room, elsewhere, unheld = "!r:a.example", "!e:a.example", "!u:a.example"
+	networks.exec("insert into rooms (id, version, created) values (?, '10', 1), (?, '10', 1)", room, elsewhere)
+	_, private, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := gomatrixserverlib.GetRoomVersion(gomatrixserverlib.RoomVersionV10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	depth := int64(0)
+	store := func(in string, sender string, kind string, key *string, content map[string]any, redacts string, before int64, rejected int, outlier int) string {
+		t.Helper()
+		depth++
+		proto := gomatrixserverlib.ProtoEvent{SenderID: sender, RoomID: in, Type: kind, StateKey: key, PrevEvents: []string{}, AuthEvents: []string{}, Depth: depth, Redacts: redacts}
+		if err := proto.SetContent(content); err != nil {
+			t.Fatal(err)
+		}
+		event, err := version.NewEventBuilderFromProtoEvent(&proto).Build(time.Now(), "a.example", gomatrixserverlib.KeyID("ed25519:1"), private)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stored any
+		if key != nil {
+			stored = *key
+		}
+		networks.exec("insert into events (id, room, type, key, sender, depth, body, rejected, outlier, before, received) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)", event.EventID(), in, kind, stored, sender, depth, string(event.JSON()), rejected, outlier, before)
+		return event.EventID()
+	}
+	empty := ""
+	alice, bob, carol, moderator, mallory := "@alice:a.example", "@bob:b.example", "@carol:b.example", "@moderator:m.example", "@mallory:m.example"
+	create := store(room, alice, spec.MRoomCreate, &empty, map[string]any{"creator": alice, "room_version": "10"}, "", 0, 0, 0)
+	levels := store(room, alice, spec.MRoomPowerLevels, &empty, map[string]any{"users": map[string]any{alice: 100, moderator: 50}, "redact": 50}, "", 0, 0, 0)
+	// The state before the redactions is a change from a full copy that
+	// holds the create event alone, which sets the power levels.
+	networks.exec("insert into snapshots (id, room, state, base, depth) values (1, ?, ?, 0, 0)", room, json_encode(map[string]string{rooms_key(spec.MRoomCreate, ""): create}))
+	networks.exec("insert into snapshots (id, room, state, base, depth) values (2, ?, ?, 1, 1)", room, json_encode(rooms_delta{Set: map[string]string{rooms_key(spec.MRoomPowerLevels, ""): levels}}))
+	message := func(in string) string {
+		return store(in, bob, "m.room.message", nil, map[string]any{"body": "hello"}, "", 2, 0, 0)
+	}
+	redaction := func(in string, sender string, target string, before int64, rejected int, outlier int) string {
+		return store(in, sender, spec.MRoomRedaction, nil, map[string]any{}, target, before, rejected, outlier)
+	}
+	given := map[string]string{
+		"its own sender's":                         redaction(room, bob, message(room), 2, 0, 0),
+		"one by someone on its sender's server":    redaction(room, carol, message(room), 2, 0, 0),
+		"one by a member with the power":           redaction(room, moderator, message(room), 2, 0, 0),
+		"an outlier of its own sender's":           redaction(room, bob, message(room), 0, 0, 1),
+		"one by the creator with no power levels":  redaction(room, alice, message(room), 1, 0, 0),
+		"one by a member with the power, as asked": redaction(room, alice, message(room), 2, 0, 0),
+	}
+	withheld := map[string]string{
+		"one by a member without the power":                 redaction(room, mallory, message(room), 2, 0, 0),
+		"one by a member whose power the chain has not set": redaction(room, moderator, message(room), 1, 0, 0),
+		"one naming an event not held":                      redaction(room, alice, "$absent", 2, 0, 0),
+		"one naming an event in another room":               redaction(room, alice, message(elsewhere), 2, 0, 0),
+		"a rejected one":                                    redaction(room, bob, message(room), 2, 1, 0),
+		"an outlier whose state is not kept":                redaction(room, moderator, message(room), 0, 0, 1),
+		"one judged against a broken chain":                 redaction(room, moderator, message(room), 3, 0, 0),
+		"one of a room whose version is not held":           redaction(unheld, bob, message(unheld), 0, 0, 0),
+	}
+	marked := func(id string) int64 {
+		row, _ := networks.row("select withheld from events where id=?", id)
+		return row_int(row, "withheld")
+	}
+	for range 2 {
+		db_upgrade_68()
+		for name, id := range given {
+			if marked(id) != 0 {
+				t.Errorf("THE POINT: %s redaction was withheld", name)
+			}
+		}
+		for name, id := range withheld {
+			if marked(id) != 1 {
+				t.Errorf("THE POINT: %s is given to clients still", name)
+			}
+		}
+	}
+	if found, _ := networks.exists("select 1 from events where type!='m.room.redaction' and withheld!=0"); found {
+		t.Error("an event that is no redaction was marked")
+	}
+
+	test_bare_directory(t)
+	db_upgrade_68()
+	if versioning_has(db_open("db/networks.db"), "events") {
+		t.Error("a networks.db with no events was given them")
+	}
+
+	// A lookup that cannot be read stops the step.
+	db_open("db/networks.db").internal.Close()
+	defer func() {
+		if message := fmt.Sprint(recover()); !strings.Contains(message, "Schema upgrade 68: events table lookup") {
+			t.Errorf("THE POINT: a lookup that could not be read answered %q, want the step stopped", message)
+		}
+	}()
+	db_upgrade_68()
+}
+
+// TestSchema68ReadsTheRedactionsAPageAtATime: schema 68 reads the
+// redactions it judges a page at a time by rowid, each going on from where
+// the last ended, never every one held, bodies and all, at once; and judges
+// every page, more than one of them marked here.
+func TestSchema68ReadsTheRedactionsAPageAtATime(t *testing.T) {
+	source, err := os.ReadFile("db.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := static_function_source(t, string(source), "func db_upgrade_68() {")
+	reads := 0
+	for line := range strings.SplitSeq(body, "\n") {
+		if strings.Contains(line, "type='m.room.redaction'") {
+			reads++
+			if !strings.Contains(line, "rowid>?") || !strings.Contains(line, "order by rowid limit ") {
+				t.Errorf("THE POINT: schema 68 reads the redactions with no page: %s", strings.TrimSpace(line))
+			}
+		}
+	}
+	if reads == 0 {
+		t.Fatal("CONTROL: schema 68 reads no redactions")
+	}
+
+	test_bare_directory(t)
+	networks := db_open("db/networks.db")
+	rooms_tables(networks)
+	tx, err := networks.internal.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2500 {
+		tx.Exec("insert into events (id, room, type, key, sender, depth, body, received) values (?, '!r:a.example', 'm.room.redaction', null, '@a:a.example', ?, '{}', 1)", fmt.Sprintf("$redaction%d", i), i)
+	}
+	tx.Exec("insert into events (id, room, type, key, sender, depth, body, received) values ('$message', '!r:a.example', 'm.room.message', null, '@a:a.example', 1, '{}', 1)")
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	db_upgrade_68()
+	if n := networks.integer("select count(*) from events where type='m.room.redaction' and withheld=1"); n != 2500 {
+		t.Errorf("THE POINT: %d of 2500 redactions of a room whose version is not held marked across the pages", n)
+	}
+	if n := networks.integer("select count(*) from events where type!='m.room.redaction' and withheld!=0"); n != 0 {
+		t.Error("an event that is no redaction was marked")
+	}
+}
+
+// TestSchema69MarksRegistrationsUsedAndIndexesInvitations: schema 69 gives
+// networks.db's Mastodon registrations when each was last used, those held
+// before kept as never, and indexes the Matrix invitations by the user
+// invited, once however often it runs; a networks.db with neither is given
+// neither, and a new install has both.
+func TestSchema69MarksRegistrationsUsedAndIndexesInvitations(t *testing.T) {
+	test_bare_directory(t)
+	networks := db_open("db/networks.db")
+	networks.exec("create table clients (host text not null, network text not null, id text not null, secret text not null, redirect text not null default '', created integer not null, primary key (host, network, redirect))")
+	networks.exec("insert into clients (host, network, id, secret, redirect, created) values ('social.example', 'mastodon', 'c-kept', 's-kept', 'https://a.example/_/auth/oauth/mastodon/callback', 1)")
+	networks.exec("create table invites (room text not null, user text not null, version text not null, sender text not null, body text not null, state text not null, created integer not null, primary key (room, user, sender))")
+	for range 2 {
+		db_upgrade_69()
+		if !versioning_column(networks, "clients", "used") {
+			t.Fatal("THE POINT: the registrations have no time of last use")
+		}
+		if !versioning_has(networks, "invites_user") {
+			t.Fatal("THE POINT: the invitations are not indexed by user")
+		}
+	}
+	if row, _ := networks.row("select id, secret, created, used from clients where host='social.example'"); row_string(row, "id") != "c-kept" || row_string(row, "secret") != "s-kept" || row_int(row, "created") != 1 || row_int(row, "used") != 0 {
+		t.Errorf("THE POINT: a registration held before is %v, want it kept, never used", row)
+	}
+	test_bare_directory(t)
+	db_upgrade_69()
+	if versioning_has(db_open("db/networks.db"), "clients") || versioning_has(db_open("db/networks.db"), "invites") {
+		t.Error("a networks.db with no registrations and no invitations was given them")
+	}
+	test_bare_directory(t)
+	db_create("networks")
+	if !versioning_column(db_open("db/networks.db"), "clients", "used") || !versioning_has(db_open("db/networks.db"), "invites_user") {
+		t.Error("THE POINT: a new install's registrations have no time of last use, or its invitations no index by user")
 	}
 }
 

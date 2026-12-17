@@ -796,6 +796,11 @@ func (c *git_chain) loose(hash plumbing.Hash) (io.ReadCloser, int64, error) {
 		return nil, 0, err
 	}
 	_, size, err := reader.Header()
+	if err == nil && size < 0 {
+		// go-git reads the header's size as any signed number, and a base
+		// of a negative size is a slice no allocation can make.
+		err = fmt.Errorf("%s declares a size of %d: %w", hash, size, objfile.ErrNegativeSize)
+	}
 	if err != nil {
 		reader.Close()
 		file.Close()
@@ -5836,16 +5841,23 @@ var (
 // repositories app metered them all together.
 var rate_limit_git_archive = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 6, window: 60}
 
+// git_archive_version names the archives git_archive_serve keeps as written by
+// the archive writers as they are. A change to what they write raises it, so an
+// archive kept from before is never served in place of one built afresh.
+const git_archive_version = 1
+
 // git_archive_path names where git_archive_serve keeps the archive of commit,
 // in format with its entries under prefix, of the repository entity of
 // owner's app: in the owner's part of the app's cache, evicted with the app's
-// own entries, after which a request builds it again. Empty with no cache.
+// own entries, after which a request builds it again, but under a folder whose
+// leading dot no name of mochi.cache may have (path_valid), so the app cannot
+// write what is served as the repository's archive. Empty with no cache.
 func git_archive_path(owner *User, app *App, entity string, commit plumbing.Hash, format, prefix string) string {
 	if cache_dir == "" {
 		return ""
 	}
 	digest := sha256.Sum256([]byte(prefix))
-	return filepath.Join(cache_dir, "apps", owner.UID, app.id, "git", "archive", entity, fmt.Sprintf("%s-%s.%s", commit, hex.EncodeToString(digest[:8]), format))
+	return filepath.Join(cache_dir, "apps", owner.UID, app.id, ".git", "archive", strconv.Itoa(git_archive_version), entity, fmt.Sprintf("%s-%s.%s", commit, hex.EncodeToString(digest[:8]), format))
 }
 
 // git_archive_serve writes the archive kept at path to destination, first
@@ -10306,7 +10318,10 @@ func git_receive(file *os.File, staging, repo_path string, budget int64) (*idxfi
 // A refusal by the meter refuses the push. Any other error leaves the file as
 // it came, for the push to be stored object by object, by the parse that
 // stored every push before packs were kept: it decides whether the pack is
-// sound, as it always has.
+// sound, as it always has. That parse reads whole every base in the repository
+// a reference delta names, so no such error is answered before each of those
+// bases has been held to the size its deltas declare: a pack the first pass
+// cannot read to its end is refused, as no parse stores it either.
 func git_index(file *os.File, repo_path string, meter git_meter) (index *idxfile.MemoryIndex, err error) {
 	// A first pass reads what the entries' headers say: each whole object's
 	// size and each delta's, charged before any object is resolved, and the
@@ -10314,12 +10329,12 @@ func git_index(file *os.File, repo_path string, meter git_meter) (index *idxfile
 	// only from a store it has written every object of the pack to, and that
 	// writing is what storing a push object by object costs.
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return nil, err
+		return nil, &git_refusal{reason: fmt.Sprintf("the pack cannot be read: %v", err)}
 	}
 	scanner := packfile.NewScanner(file)
 	_, count, err := scanner.Header()
 	if err != nil {
-		return nil, err
+		return nil, &git_refusal{reason: fmt.Sprintf("the pack cannot be read: %v", err)}
 	}
 	if count > git_entries_maximum {
 		return nil, &git_refusal{reason: fmt.Sprintf("the pack holds %d entries, over the %d limit", count, git_entries_maximum)}
@@ -10344,7 +10359,7 @@ func git_index(file *os.File, repo_path string, meter git_meter) (index *idxfile
 	for range count {
 		header, err := scanner.NextObjectHeader()
 		if err != nil {
-			return nil, err
+			return nil, &git_refusal{reason: fmt.Sprintf("the pack cannot be read: %v", err)}
 		}
 		if err := scan.entry(); err != nil {
 			return nil, err
@@ -10369,7 +10384,7 @@ func git_index(file *os.File, repo_path string, meter git_meter) (index *idxfile
 		}
 		written, _, err := scanner.NextObject(content)
 		if err != nil {
-			return nil, err
+			return nil, &git_refusal{reason: fmt.Sprintf("the pack cannot be read: %v", err)}
 		}
 		// What a delta makes is known only from its own first bytes, and
 		// go-git's parse builds it whole in memory before saying how large it
@@ -10405,6 +10420,43 @@ func git_index(file *os.File, repo_path string, meter git_meter) (index *idxfile
 			short = fmt.Errorf("an entry declaring %d bytes inflates to %d", header.Length, written)
 		}
 	}
+
+	// Which deltas a reference names are in the pack is known only once they
+	// are resolved, so every base the repository holds is appended; one it
+	// lacks has to be in the pack, which the parse finds out. A base appended
+	// that the pack carries as well is caught below: the index lists an
+	// object once, and the pack then holds more objects than its index.
+	//
+	// Each is checked here, before any other fault of the pack is looked at:
+	// a pack not kept is stored object by object (git_loosen), whose parse
+	// reads such a base whole as well.
+	repository := git_kept(repo_path)
+	defer repository.Close()
+	var bases []plumbing.Hash
+	var lengths []int64
+	var appended int64
+	for _, hash := range candidates {
+		base, err := repository.EncodedObject(plumbing.AnyObject, hash)
+		if errors.Is(err, plumbing.ErrObjectNotFound) {
+			continue
+		}
+		if err != nil {
+			info("git_index: the base %s in %s cannot be read: %v", hash, repo_path, err)
+			return nil, &git_refusal{reason: fmt.Sprintf("the pack holds a delta onto %s, which the repository cannot read", hash)}
+		}
+		// A delta onto an object of another size than it declares can never
+		// apply, and both parses read its base whole before finding so, twice
+		// on the kept path: an entry of a few dozen bytes naming a large file
+		// would cost the file's size in memory. The declared size is held to
+		// git_delta_maximum, so this bounds every base read.
+		if declared := referenced[hash]; uint64(base.Size()) != declared {
+			return nil, &git_refusal{reason: fmt.Sprintf("the pack holds a delta onto %s declaring it %d bytes, which the repository holds as %d", hash, declared, base.Size())}
+		}
+		bases = append(bases, hash)
+		lengths = append(lengths, base.Size())
+		appended += base.Size()
+	}
+
 	if short != nil {
 		return nil, short
 	}
@@ -10434,36 +10486,6 @@ func git_index(file *os.File, repo_path string, meter git_meter) (index *idxfile
 		return nil, nil
 	}
 
-	// Which deltas a reference names are in the pack is known only once they
-	// are resolved, so every base the repository holds is appended; one it
-	// lacks has to be in the pack, which the parse finds out. A base appended
-	// that the pack carries as well is caught below: the index lists an
-	// object once, and the pack then holds more objects than its index.
-	repository := git_kept(repo_path)
-	defer repository.Close()
-	var bases []plumbing.Hash
-	var lengths []int64
-	var appended int64
-	for _, hash := range candidates {
-		base, err := repository.EncodedObject(plumbing.AnyObject, hash)
-		if errors.Is(err, plumbing.ErrObjectNotFound) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		// A delta onto an object of another size than it declares can never
-		// apply, and both parses read its base whole before finding so, twice
-		// on the kept path: an entry of a few dozen bytes naming a large file
-		// would cost the file's size in memory. The declared size is held to
-		// git_delta_maximum, so this bounds every base read.
-		if declared := referenced[hash]; uint64(base.Size()) != declared {
-			return nil, &git_refusal{reason: fmt.Sprintf("the pack holds a delta onto %s declaring it %d bytes, which the repository holds as %d", hash, declared, base.Size())}
-		}
-		bases = append(bases, hash)
-		lengths = append(lengths, base.Size())
-		appended += base.Size()
-	}
 	// The bases are whole copies of objects the repository holds, and the
 	// account is charged for them as for the pushed objects, in the meter's
 	// own unit. When they do not fit the pack is not kept: its objects are

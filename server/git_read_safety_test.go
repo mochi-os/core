@@ -17,6 +17,7 @@ package main
 import (
 	"archive/tar"
 	"bytes"
+	"compress/zlib"
 	"context"
 	"errors"
 	"fmt"
@@ -30,14 +31,17 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/go-git/go-billy/v5/osfs"
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
+	"github.com/go-git/go-git/v5/plumbing/format/objfile"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/storer"
 	"github.com/go-git/go-git/v5/storage"
@@ -545,6 +549,42 @@ func TestPushWalkReadsADeltaThroughItsBase(t *testing.T) {
 	}
 }
 
+// TestChainRefusesALooseBaseOfNegativeSize: go-git reads a loose object's
+// header size as any signed number, and git_chain made a slice of that size
+// for a delta's base, which panicked on a negative one. It is refused.
+func TestChainRefusesALooseBaseOfNegativeSize(t *testing.T) {
+	directory := t.TempDir()
+	hash := plumbing.NewHash("0123456789abcdef0123456789abcdef01234567")
+	name := hash.String()
+	path := filepath.Join(directory, "objects", name[:2], name[2:])
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	var data bytes.Buffer
+	compressor := zlib.NewWriter(&data)
+	compressor.Write([]byte("blob -5\x00"))
+	compressor.Close()
+	if err := os.WriteFile(path, data.Bytes(), 0444); err != nil {
+		t.Fatal(err)
+	}
+	chain := &git_chain{context: context.Background(), stored: &git_stored{}, files: osfs.New(directory)}
+	var err error
+	func() {
+		defer func() {
+			if problem := recover(); problem != nil {
+				err = fmt.Errorf("panicked: %v", problem)
+			}
+		}()
+		var base git_base
+		if base, err = chain.base(hash, 1); err == nil {
+			base.release()
+		}
+	}()
+	if !errors.Is(err, objfile.ErrNegativeSize) {
+		t.Errorf("THE POINT: a loose base declaring -5 bytes gave %v, want it refused", err)
+	}
+}
+
 // TestBlobReadsADeltaThroughItsBase is #88: a file over git_held_maximum that
 // a pushed pack holds as a delta was read by go-git's stream, which went back
 // to the start of its base at every copy from before where the last ended,
@@ -832,6 +872,45 @@ func TestArchiveIsKept(t *testing.T) {
 	second, err := read_archive(t, thread, id, "192.0.2.1")
 	if err != nil || !bytes.Equal(first, second) {
 		t.Errorf("THE POINT: the archive asked for again was built again (%d bytes, %v), not read from what was kept", len(second), err)
+	}
+}
+
+// TestArchiveIsKeptWhereTheAppCannotWrite: archives were kept in the app's
+// own part of the cache under a name mochi.cache could write, so the app could
+// put any bytes where the repository's archive was then served from, and the
+// name carried nothing of the writer, so a change to the archive writers went
+// on serving what the old ones had kept. The archive stays in the owner's part
+// of the app's cache, under a name no mochi.cache call may have, and its name
+// carries git_archive_version.
+func TestArchiveIsKeptWhereTheAppCannotWrite(t *testing.T) {
+	id, owner, _, thread := read_archive_env(t, "planted")
+	tip, err := git_open(owner, test_app, id)
+	if err != nil {
+		t.Fatalf("git_open: %v", err)
+	}
+	hash := read_resolve(t, tip, "main")
+	git_close(tip.Storer)
+	path := git_archive_path(owner, test_app, id, *hash, "zip", "")
+	base := filepath.Join(cache_dir, "apps", owner.UID, test_app.id)
+	name, err := filepath.Rel(base, path)
+	if err != nil || !filepath.IsLocal(name) {
+		t.Fatalf("THE POINT: the archive is kept at %s, outside the owner's part of the app's cache, %s", path, base)
+	}
+	if !slices.Contains(strings.Split(filepath.ToSlash(name), "/"), strconv.Itoa(git_archive_version)) {
+		t.Errorf("THE POINT: the archive's name %s does not carry the writer's version %d", name, git_archive_version)
+	}
+
+	write := sl.NewBuiltin("mochi.cache.write", api_cache_write)
+	if _, err := api_cache_write(thread, write, sl.Tuple{sl.String("control"), sl.String("bytes")}, nil); err != nil {
+		t.Fatalf("CONTROL: the app could not write its own cache: %v", err)
+	}
+	api_cache_write(thread, write, sl.Tuple{sl.String(filepath.ToSlash(name)), sl.String("planted")}, nil)
+	served, err := read_archive(t, thread, id, "192.0.2.1")
+	if err != nil {
+		t.Fatalf("the archive was not served: %v", err)
+	}
+	if string(served) == "planted" {
+		t.Error("THE POINT: the app wrote the bytes served as the repository's archive")
 	}
 }
 

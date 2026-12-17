@@ -109,6 +109,11 @@ func webmention_mention(source string, target string) int {
 func TestWebmentionReceive(t *testing.T) {
 	_, _, calls := create_webmention_test_env(t)
 	blog := create_webmention_pages(t)
+	// Every source here is on one host and sent from one address, more of
+	// them in a minute than a sender's share (TestWebmentionSourceIsAStrangers).
+	saved_unverified := network_unverified
+	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 100, window: 60}
+	t.Cleanup(func() { network_unverified = saved_unverified })
 	target := "https://example.com/feeds/wmfp00001/post1"
 	blog.set("/reply", webmention_page{body: `<html><head><title>A reply</title></head><body>
 <article class="h-entry">
@@ -386,9 +391,12 @@ func TestWebmentionResent(t *testing.T) {
 // for the requests strangers cause and the share of the address the mention
 // came from, never on the budget the server's own requests to the host draw
 // on; one the sender's share holds back waits to be tried again, while
-// another address's is fetched. A source that links to the target verifies
-// the mention and gives back what it took, so a relay sending many genuine
-// mentions from one address has them all fetched.
+// another address's is fetched. A source that links to the target gives back
+// nothing it took: a link says nothing of who sent the mention, and gave any
+// page linking here a way to have its host fetched without end from one
+// address. A mention held back was never fetched, so it waits for the share
+// spending none of its attempts: a relay's burst of mentions, whose sources
+// share a host, is fetched as the share allows rather than given up.
 func TestWebmentionSourceIsAStrangers(t *testing.T) {
 	_, _, calls := create_webmention_test_env(t)
 	blog := create_webmention_pages(t)
@@ -442,12 +450,62 @@ func TestWebmentionSourceIsAStrangers(t *testing.T) {
 	if !sources["/three"] || (sources["/one"] == sources["/two"]) {
 		t.Errorf("THE POINT: the sources checked with the server's own budget for their host spent were %v, want one of the first address's and the second's", sources)
 	}
-	if !sources["/four"] || !sources["/five"] {
-		t.Errorf("THE POINT: the sources checked were %v, want both of the third address's, whose mentions verified", sources)
+	if sources["/four"] == sources["/five"] {
+		t.Errorf("THE POINT: the sources checked were %v, want one of the third address's, whose sources link to the target but verify nothing", sources)
 	}
-	waiting, _ := networks_database().rows("select source, address, attempts from webmentions")
-	if len(waiting) != 1 || row_string(waiting[0], "address") != "192.0.2.1" || row_int(waiting[0], "attempts") != 1 {
-		t.Errorf("THE POINT: the mention past its sender's share was kept as %v, want one of the first address's waiting to be tried again", waiting)
+	waiting, _ := networks_database().rows("select source, address, attempts, next from webmentions order by address")
+	if len(waiting) != 2 || row_string(waiting[0], "address") != "192.0.2.1" || row_string(waiting[1], "address") != "192.0.2.3" {
+		t.Fatalf("THE POINT: the mentions past their senders' shares were kept as %v, want one each of the first and third addresses' waiting to be tried again", waiting)
+	}
+	for _, row := range waiting {
+		if attempts := row_int(row, "attempts"); attempts != 0 {
+			t.Errorf("THE POINT: the mention of %s the share held back spent %d attempt(s), want none", row_string(row, "source"), attempts)
+		}
+		if next := row_int(row, "next"); next <= now() || next > now()+int64(network_unverified.window)+1 {
+			t.Errorf("the mention of %s the share held back is due at %d, want once the share has room, within %d s of %d", row_string(row, "source"), next, network_unverified.window+1, now())
+		}
+	}
+}
+
+// TestWebmentionWaitingIsBoundedPerAddress: a mention the sender's share holds
+// back waits without end, so the mentions one address may have waiting are
+// bounded, an IPv6 address counting by its /64; past it a mention is refused
+// for its sender to send again later, but a mention already waiting may be
+// sent again, and another address's is taken.
+func TestWebmentionWaitingIsBoundedPerAddress(t *testing.T) {
+	create_webmention_test_env(t)
+	target := "https://example.com/feeds/wmfp00001/post1"
+	saved_waiting, saved_limit := webmention_waiting_maximum, rate_limit_webmention
+	webmention_waiting_maximum = 2
+	rate_limit_webmention = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 100, window: 60}
+	t.Cleanup(func() { webmention_waiting_maximum, rate_limit_webmention = saved_waiting, saved_limit })
+	mention := func(from string, source string) int {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "/webmention/wmfeed1", strings.NewReader(url.Values{"source": {"https://blog.example.net/" + source}, "target": {target}}.Encode()))
+		c.Request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		c.Request.Host = "example.com"
+		c.Request.RemoteAddr = from
+		webmention_route(c)
+		return w.Code
+	}
+	for _, source := range []string{"one", "two"} {
+		if code := mention("[2001:db8::1]:1234", source); code != http.StatusAccepted {
+			t.Fatalf("CONTROL: the mention of %s = %d", source, code)
+		}
+	}
+	if code := mention("[2001:db8::2]:1234", "three"); code != http.StatusTooManyRequests {
+		t.Errorf("THE POINT: a mention past its /64's waiting mentions = %d, want %d", code, http.StatusTooManyRequests)
+	}
+	if code := mention("[2001:db8::2]:1234", "two"); code != http.StatusAccepted {
+		t.Errorf("a mention already waiting, sent again, = %d, want %d", code, http.StatusAccepted)
+	}
+	if code := mention("192.0.2.9:1234", "three"); code != http.StatusAccepted {
+		t.Errorf("another address's mention = %d, want %d", code, http.StatusAccepted)
+	}
+	if n := networks_database().integer("select count(*) from webmentions where direction='received'"); n != 3 {
+		t.Errorf("%d mentions waiting, want 3", n)
 	}
 }
 

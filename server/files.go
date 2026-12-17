@@ -1373,10 +1373,11 @@ func cache_cleanup() {
 	marker := filepath.Join(cache_dir, directories_marker)
 	apps := filepath.Join(cache_dir, "apps") + string(os.PathSeparator)
 	// A partial a transfer is appending to is left alone, as the eviction
-	// walk leaves it, judged as the walk reaches it, since an append may have
-	// begun since the walk started.
+	// walk leaves it, judged as it is removed and under the holds' lock
+	// (cache_remove_unheld), since an append may begin at any moment of the
+	// walk, between a look at its hold and the removal included.
 	filepath.Walk(cache_dir, func(path string, information os.FileInfo, err error) error {
-		if err != nil || information.IsDir() || path == marker || cache_held(path) {
+		if err != nil || information.IsDir() || path == marker {
 			return nil
 		}
 		// An app's entry ages from its last use, which cache_used records in
@@ -1388,7 +1389,7 @@ func cache_cleanup() {
 			used = file_accessed(information)
 		}
 		if used.Before(cutoff) {
-			os.Remove(path)
+			cache_remove_unheld(path)
 		}
 		return nil
 	})

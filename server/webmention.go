@@ -25,6 +25,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -52,15 +53,24 @@ const webmention_content_maximum = 5000
 // rate_limit_webmention bounds the mentions one address sends.
 var rate_limit_webmention = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 30, window: 60}
 
+// webmention_waiting_maximum is the most mentions one address may have
+// waiting to be checked. A mention waits, spending none of its attempts, for
+// as long as the address's share of its source's host is spent
+// (network_unverified), and a relay's sources share a host, so past it a
+// mention is refused for its sender to send again later. A variable so tests
+// can lower it.
+var webmention_waiting_maximum = 100
+
 // webmention_caller calls an app's function as a user; tests replace it.
 var webmention_caller = app_call_as_server
 
 // webmention_tables makes the queue in networks.db: each mention received
-// and not yet checked, with the address its sender sent it from, and each to
-// send, by direction, source and target.
+// and not yet checked, with the address its sender sent it from, an IPv6 one
+// as its /64, and each to send, by direction, source and target.
 func webmention_tables(db *DB) {
 	db.exec("create table if not exists webmentions (id integer primary key autoincrement, direction text not null, source text not null, target text not null, user text not null default '', app text not null default '', entity text not null default '', attempts integer not null default 0, next integer not null, created integer not null, address text not null default '', unique (direction, source, target))")
 	db.exec("create index if not exists webmentions_next on webmentions(next)")
+	db.exec("create index if not exists webmentions_address on webmentions(direction, address)")
 }
 
 // webmention_engine is the engine answering senders.
@@ -107,7 +117,8 @@ func webmention_here(value string) bool {
 }
 
 // webmention_accept takes a mention for an entity's page: refused where the
-// addresses are not web pages or the target is not here, accepted otherwise
+// addresses are not web pages or the target is not here, or while its sender's
+// address has webmention_waiting_maximum others waiting, accepted otherwise
 // and queued to be checked. A mention sent again replaces the one waiting.
 func webmention_accept(c *gin.Context, id string) {
 	if !rate_limit_webmention.allow(rate_limit_client_key(c)) {
@@ -130,7 +141,12 @@ func webmention_accept(c *gin.Context, id string) {
 		c.AbortWithStatus(http.StatusNotFound)
 		return
 	}
-	webmention_queue("received", source, target, user.UID, a.id, e.ID, rate_limit_client_ip(c))
+	address := rate_limit_client_key(c)
+	if networks_database().integer("select count(*) from webmentions where direction='received' and address=? and (source<>? or target<>?)", address, source, target) >= webmention_waiting_maximum {
+		c.AbortWithStatus(http.StatusTooManyRequests)
+		return
+	}
+	webmention_queue("received", source, target, user.UID, a.id, e.ID, address)
 	c.AbortWithStatus(http.StatusAccepted)
 }
 
@@ -212,16 +228,23 @@ func webmention_work() {
 	wait.Wait()
 }
 
-// webmention_attempt tries one claimed mention, and moves it on: to its next
-// try, twice as long away, when it failed for a reason that may pass, or out
-// once done with. Background writes: one the database refuses is reported,
-// and the claim lapses for a later round to take the mention again.
+// webmention_attempt tries one claimed mention, and moves it on: to when this
+// server's own limits have room, spending none of its attempts, where they
+// refused the request; to its next try, twice as long away, when it failed
+// for a reason that may pass; or out once done with. Background writes: one
+// the database refuses is reported, and the claim lapses for a later round to
+// take the mention again.
 func webmention_attempt(db *DB, row map[string]any, id, claimed int64) {
 	var again bool
+	var due int64
 	if row_string(row, "direction") == "received" {
-		again = webmention_check(row)
+		again, due = webmention_check(row)
 	} else {
 		again = webmention_tell(row)
+	}
+	if due > 0 {
+		db.exec_bg("webmention", "update webmentions set next=? where id=? and next=?", due, id, claimed)
+		return
 	}
 	attempts := row_int(row, "attempts") + 1
 	// A mention sent again meanwhile moved its time back: it stays, to be
@@ -257,41 +280,45 @@ func webmention_fetch(base context.Context, user *User, page string) (int, strin
 // a source that is gone, or no longer links to the target, as a deletion.
 // The source is the sender's choice, so it is fetched as a sender's request
 // (network_sender), charged to the sender's address's share, never to the
-// budget the server's own requests to its host draw on; a source that links
-// to the target verifies the mention, and gives back what it took
-// (network_verified), so a relay sending many genuine mentions from one
-// address spends the share only on those that do not. Answers whether to
-// try again, which a failure to reach the source or a server error asks for.
-func webmention_check(row map[string]any) bool {
+// budget the server's own requests to its host draw on. A source that links
+// to the target gives nothing back (network_verified): a link says nothing of
+// who sent the mention, and any page linking here would otherwise let one
+// address have its host fetched without spending its share. Answers whether
+// to try again, which a failure to reach the source or a server error asks
+// for, and, where this server's own limits refused the request, the sender's
+// share among them, when they have room: the source was never asked, so the
+// refusal is a wait, not a failed try.
+func webmention_check(row map[string]any) (bool, int64) {
 	user, a := user_by_uid(row_string(row, "user")), app_by_id(row_string(row, "app"))
 	if user == nil || a == nil {
-		return false
+		return false, 0
 	}
 	source, target := row_string(row, "source"), row_string(row, "target")
 	ctx := network_sender(context.Background(), row_string(row, "address"))
 	defer network_settled(ctx)
 	status, final, _, body, err := webmention_fetch(ctx, user, source)
+	var limited *RateLimitError
+	if errors.As(err, &limited) {
+		return true, now() + int64(limited.Retry) + 1
+	}
 	if err != nil || status >= 500 || status == http.StatusTooManyRequests {
-		return true
+		return true, 0
 	}
 	mention := Map{"source": source, "target": target, "entity": row_string(row, "entity"), "deleted": false}
 	switch {
 	case status == http.StatusGone || status == http.StatusNotFound:
 		mention["deleted"] = true
 	case status < 200 || status >= 300:
-		return false
+		return false, 0
 	default:
 		document, err := html.Parse(strings.NewReader(string(body)))
 		if err != nil {
-			return false
+			return false, 0
 		}
 		base := webmention_base(document, final)
 		if !webmention_links(document, base, target) {
 			mention["deleted"] = true
 		} else {
-			if address, err := url.Parse(final); err == nil {
-				network_verified(ctx, address.Hostname())
-			}
 			for k, v := range webmention_entry(document, base, source, target) {
 				mention[k] = v
 			}
@@ -300,7 +327,7 @@ func webmention_check(row map[string]any) bool {
 	if _, err := webmention_caller(user, a, "webmention/receive", app_call_on(webmention_domain(row_string(row, "entity"), target), mention)); err != nil {
 		info("Webmention from %s to %s not taken: %v", source, target, err)
 	}
-	return false
+	return false, 0
 }
 
 // webmention_domain is the domain a received mention's call is made for

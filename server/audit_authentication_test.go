@@ -93,15 +93,15 @@ func TestBothPlatformsEmitTheSameAuthenticationEvent(t *testing.T) {
 	}
 }
 
-// TestEveryAuthenticationChangeIsStillAudited pins the ten call sites. A rename
+// TestEveryAuthenticationChangeIsStillAudited pins the eleven call sites. A rename
 // that quietly drops one leaves that change unrecorded, which is worse than the
 // misleading name it replaced.
 func TestEveryAuthenticationChangeIsStillAudited(t *testing.T) {
 	expected := map[string][]string{
 		"authentication.go": {
 			"methods_changed", "methods_changed", "admin_reset",
-			"totp_enabled", "totp_enabled", "totp_disabled",
-			"recovery_regenerated",
+			"failures_cleared", "totp_enabled", "totp_enabled",
+			"totp_disabled", "recovery_regenerated",
 		},
 		"oauth.go":    {`"oauth_unlinked_"+provider`},
 		"passkeys.go": {"passkey_registered", "passkey_deleted"},
@@ -119,7 +119,7 @@ func TestEveryAuthenticationChangeIsStillAudited(t *testing.T) {
 		}
 		total += calls
 	}
-	if total != 10 {
-		t.Errorf("%d authentication changes are audited across the server, want 10", total)
+	if total != 11 {
+		t.Errorf("%d authentication changes are audited across the server, want 11", total)
 	}
 }

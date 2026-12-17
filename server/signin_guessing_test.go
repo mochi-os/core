@@ -305,9 +305,11 @@ func TestRecoveryWorkIsTheSameOnEveryPath(t *testing.T) {
 	}
 }
 
-// TestRecoveryStopsAfterTheRunOfWrongCodes: a wrong recovery code counts
-// against the account, and past the run of wrong guesses none is taken.
-func TestRecoveryStopsAfterTheRunOfWrongCodes(t *testing.T) {
+// TestRecoveryCountsAndOpensATrippedAccount: a wrong recovery code counts
+// against the account, and past the run of wrong guesses the right one is
+// still taken: it is too long to guess, and it is what lets the owner of a
+// tripped account in.
+func TestRecoveryCountsAndOpensATrippedAccount(t *testing.T) {
 	guessing_env(t, "u-break", "break@example.com")
 	hash, _ := bcrypt.GenerateFromPassword([]byte("abcdabcdabcd"), bcrypt.DefaultCost)
 	db_open("db/users.db").exec("insert into recovery (user, hash, created) values ('u-break', ?, 1)", string(hash))
@@ -320,9 +322,28 @@ func TestRecoveryStopsAfterTheRunOfWrongCodes(t *testing.T) {
 	for i := 1; i < account_failures_maximum; i++ {
 		account_failures_add("u-break")
 	}
-	w, compared := recovery_attempt(t, "break@example.com", "abcd-abcd-abcd", "")
-	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "email_code_required") || len(compared) != 0 {
-		t.Errorf("THE POINT: the right code was taken after the run of wrong ones: %d %s", w.Code, w.Body.String())
+	if !account_failures_tripped("u-break") {
+		t.Fatal("CONTROL: the run did not trip the account")
+	}
+	if w, _ := recovery_attempt(t, "break@example.com", "abcd-abcd-abcd", ""); w.Code != http.StatusOK {
+		t.Errorf("THE POINT: the right code was refused after the run of wrong ones: %d %s", w.Code, w.Body.String())
+	}
+	if account_failures_tripped("u-break") {
+		t.Error("THE POINT: the account stayed tripped after its owner signed in with a recovery code, so the step-up goes on refusing the authenticator")
+	}
+}
+
+// TestRecoveryNotCountedWithoutCodes: a wrong recovery code is a guess at a
+// factor only where the account holds codes; against one with none it counts
+// nothing, as a stranger could otherwise keep its authenticator refused by
+// sending codes it can never hold.
+func TestRecoveryNotCountedWithoutCodes(t *testing.T) {
+	guessing_env(t, "u-none", "none@example.com")
+	if w, _ := recovery_attempt(t, "none@example.com", "wxyz-wxyz-wxyz", ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("CONTROL: a code for an account holding none: %d", w.Code)
+	}
+	if row, _ := db_open("db/sessions.db").row("select count from failures where user='u-none'"); row != nil {
+		t.Errorf("THE POINT: a recovery code was counted against an account holding none: %v", row)
 	}
 }
 
@@ -471,9 +492,6 @@ func TestTrippedOpenerWhereEmailIsOff(t *testing.T) {
 		if w := guessing_totp("off@example.com", guessing_right(t)); w.Code != http.StatusForbidden {
 			t.Fatalf("CONTROL: requiring %q, the authenticator alone after the run: %d %s", methods, w.Code, w.Body.String())
 		}
-		if w, _ := recovery_attempt(t, "off@example.com", "abcd-abcd-abcd", ""); w.Code != http.StatusForbidden {
-			t.Fatalf("CONTROL: requiring %q, a recovery code alone after the run: %d %s", methods, w.Code, w.Body.String())
-		}
 		w := guessing_verify(t, "off@example.com")
 		var answer struct {
 			Remaining []string `json:"remaining"`
@@ -518,37 +536,34 @@ func TestTrippedOpenerWhereEmailIsOff(t *testing.T) {
 	}
 }
 
-// TestTrippedTripNeedsAnOpener: where the operator has switched email codes
-// off and the account has no passkey or provider, nothing unguessable could
-// open its sign-in, so the run is not applied and the gates' spacing stands
-// alone: the right authenticator code signs in.
-func TestTrippedTripNeedsAnOpener(t *testing.T) {
+// TestTrippedWithNothingElseStaysTripped: where the operator has switched
+// email codes off and the account has no passkey, provider or recovery code,
+// the run still holds: the gates' spacing alone would leave the authenticator
+// to be guessed. The refusal asks for no emailed code nothing would send, and a
+// recovery code the owner makes still lets them in.
+func TestTrippedWithNothingElseStaysTripped(t *testing.T) {
 	guessing_env(t, "u-noemail", "noemail@example.com")
 	setting_set("auth_email", "disabled")
 	t.Cleanup(func() { setting_set("auth_email", "allowed") })
 	for i := 0; i < account_failures_maximum; i++ {
 		account_failures_add("u-noemail")
 	}
-	if w := guessing_totp("noemail@example.com", guessing_right(t)); w.Code != http.StatusOK || strings.Contains(w.Body.String(), "mfa") {
-		t.Errorf("THE POINT: an account nothing could open was kept out past the run: %d %s", w.Code, w.Body.String())
+	w := guessing_totp("noemail@example.com", guessing_right(t))
+	if w.Code != http.StatusForbidden {
+		t.Errorf("THE POINT: an account with nothing else to open it took the authenticator alone past the run: %d %s", w.Code, w.Body.String())
 	}
-	if !account_failures_tripped("u-noemail") {
-		t.Error("CONTROL: the count did not hold")
+	if strings.Contains(w.Body.String(), "email_code_required") || !strings.Contains(w.Body.String(), "too_many_logins") {
+		t.Errorf("THE POINT: the refusal asked for an emailed code nothing would send: %s", w.Body.String())
+	}
+	thread := create_test_thread(user_by_uid("u-noemail"), create_internal_app("settings"))
+	verify := sl.NewBuiltin("mochi.user.totp.verify", api_user_totp_verify)
+	if result, err := api_user_totp_verify(thread, verify, sl.Tuple{sl.String(guessing_step(t, 1))}, nil); err != nil || result != sl.None {
+		t.Errorf("THE POINT: the step-up took the authenticator alone past the run: %v %v", result, err)
 	}
 	hash, _ := bcrypt.GenerateFromPassword([]byte("abcdabcdabcd"), bcrypt.DefaultCost)
 	db_open("db/users.db").exec("insert into recovery (user, hash, created) values ('u-noemail', ?, 1)", string(hash))
 	if w, _ := recovery_attempt(t, "noemail@example.com", "abcd-abcd-abcd", ""); w.Code != http.StatusOK {
-		t.Errorf("THE POINT: a recovery code was refused for an account nothing could open: %d %s", w.Code, w.Body.String())
-	}
-	thread := create_test_thread(user_by_uid("u-noemail"), create_internal_app("settings"))
-	verify := sl.NewBuiltin("mochi.user.totp.verify", api_user_totp_verify)
-	if result, err := api_user_totp_verify(thread, verify, sl.Tuple{sl.String(guessing_step(t, 1))}, nil); err != nil || result == sl.None {
-		t.Errorf("THE POINT: the step-up of an account nothing could open took no authenticator code: %v %v", result, err)
-	}
-
-	guessing_passkey("u-noemail")
-	if w := guessing_totp("noemail@example.com", guessing_step(t, 1)); w.Code != http.StatusForbidden {
-		t.Errorf("CONTROL: an account a passkey opens took the authenticator alone past the run: %d %s", w.Code, w.Body.String())
+		t.Errorf("THE POINT: a recovery code was refused for a tripped account: %d %s", w.Code, w.Body.String())
 	}
 }
 
@@ -787,5 +802,168 @@ func TestSecondFactorGuessesLockTheAuthenticator(t *testing.T) {
 	}
 	if account_lockout_length(40) != account_lockout_maximum {
 		t.Errorf("a long run of trips is not held to the maximum: %d", account_lockout_length(40))
+	}
+}
+
+// opener_thread is a Starlark thread for an internal app acting as uid, the
+// context the user's own factor builtins read.
+func opener_thread(uid, username, role string) *sl.Thread {
+	thread := &sl.Thread{Name: "test"}
+	thread.SetLocal("user", &User{UID: uid, Username: username, Role: role})
+	thread.SetLocal("app", &App{id: "test-app", internal: &AppVersion{}})
+	return thread
+}
+
+// opener_enrolling gives u-open an authenticator enrolment waiting on its
+// first code, and answers that code.
+func opener_enrolling(t *testing.T) string {
+	t.Helper()
+	db_open("db/users.db").exec("delete from totp where user='u-open'")
+	key, err := totp.Generate(totp.GenerateOpts{Issuer: "Mochi", AccountName: "open@example.com"})
+	if err != nil {
+		t.Fatalf("generating a secret: %v", err)
+	}
+	db_open("db/users.db").exec("insert into totp (user, secret, verified, pending, created) values ('u-open', ?, 0, ?, 1)", key.Secret(), key.Secret())
+	code, err := totp.GenerateCode(key.Secret(), time.Now())
+	if err != nil {
+		t.Fatalf("generating a code: %v", err)
+	}
+	return code
+}
+
+// TestEnrolmentIssuesCodesWithNothingElseToOpen: an authenticator enrolled
+// where nothing unguessable would open the account once wrong codes trip it
+// (email codes off server-wide, no passkey, provider or recovery codes) comes
+// with recovery codes, made in the same step and answered with it.
+func TestEnrolmentIssuesCodesWithNothingElseToOpen(t *testing.T) {
+	guessing_env(t, "u-open", "open@example.com")
+	db_open("db/users.db").exec("delete from totp where user='u-open'")
+	verify := sl.NewBuiltin("mochi.user.totp.verify", api_user_totp_verify)
+	thread := opener_thread("u-open", "open@example.com", "")
+
+	result, err := api_user_totp_verify(thread, verify, sl.Tuple{sl.String(opener_enrolling(t))}, nil)
+	if err != nil || result != sl.True {
+		t.Fatalf("CONTROL: with email codes on, an enrolment answers True: %v %v", result, err)
+	}
+	if recovery_held("u-open") {
+		t.Fatal("CONTROL: recovery codes were made for an account the emailed code opens")
+	}
+
+	setting_set("auth_email", "disabled")
+	t.Cleanup(func() { setting_set("auth_email", "allowed") })
+	account_stepup.reset("u-open")
+	result, err = api_user_totp_verify(thread, verify, sl.Tuple{sl.String(opener_enrolling(t))}, nil)
+	if err != nil {
+		t.Fatalf("the enrolment was refused: %v", err)
+	}
+	answer, ok := result.(*sl.Dict)
+	if !ok {
+		t.Fatalf("THE POINT: an enrolment leaving nothing else to open the account answered %v, not the codes", result)
+	}
+	codes, _, _ := answer.Get(sl.String("codes"))
+	list, ok := codes.(sl.Indexable)
+	if !ok || list.Len() != recovery_code_count {
+		t.Fatalf("THE POINT: the answer carries no full set of codes: %v", answer)
+	}
+	row, _ := db_open("db/users.db").row("select count(*) as count from recovery where user='u-open'")
+	if row_int(row, "count") != int64(recovery_code_count) {
+		t.Errorf("the codes answered were not kept: %v", row)
+	}
+	if verified, _ := db_open("db/users.db").row("select verified from totp where user='u-open'"); row_int(verified, "verified") != 1 {
+		t.Error("the authenticator was not enabled with its codes")
+	}
+}
+
+// TestEnrolmentRefusedWhenNoCodesCanBeMade: with recovery codes off as well,
+// nothing can be made to open the account, so the enrolment is refused and the
+// authenticator stays off.
+func TestEnrolmentRefusedWhenNoCodesCanBeMade(t *testing.T) {
+	guessing_env(t, "u-open", "open@example.com")
+	setting_set("auth_email", "disabled")
+	setting_set("auth_recovery", "disabled")
+	t.Cleanup(func() { setting_set("auth_email", "allowed"); setting_set("auth_recovery", "allowed") })
+	verify := sl.NewBuiltin("mochi.user.totp.verify", api_user_totp_verify)
+	thread := opener_thread("u-open", "open@example.com", "")
+
+	_, err := api_user_totp_verify(thread, verify, sl.Tuple{sl.String(opener_enrolling(t))}, nil)
+	var refusal *Refusal
+	if !errors.As(err, &refusal) || refusal.Key != "errors.method_opener" {
+		t.Errorf("THE POINT: an enrolment nothing could open was not refused: %v", err)
+	}
+	if verified, _ := db_open("db/users.db").row("select verified from totp where user='u-open'"); row_int(verified, "verified") != 0 {
+		t.Error("THE POINT: the refused enrolment enabled the authenticator")
+	}
+}
+
+// TestLastOpenerCannotBeRemoved: while the authenticator signs the account in,
+// the last thing that would open it once wrong codes trip it cannot be taken
+// away, whether a passkey or the recovery codes; an account already without one
+// is not held by a change that leaves it so.
+func TestLastOpenerCannotBeRemoved(t *testing.T) {
+	user := guessing_env(t, "u-open", "open@example.com")
+	user.Methods = ""
+	users := db_open("db/users.db")
+	users.exec("update users set methods='' where uid='u-open'")
+	users.exec("insert into credentials (id, user, public_key, created) values (?, 'u-open', ?, 1)", []byte("key-open"), []byte("public"))
+
+	if blocked := user_factor_removal_blocked(user, "passkey"); blocked != "" {
+		t.Fatalf("CONTROL: with email codes on, the last passkey can go: %q", blocked)
+	}
+	setting_set("auth_email", "disabled")
+	t.Cleanup(func() { setting_set("auth_email", "allowed") })
+	if blocked := user_factor_removal_blocked(user, "passkey"); blocked != "opener" {
+		t.Errorf("THE POINT: the last passkey went with only the authenticator left to open the account: %q", blocked)
+	}
+	if refusal := user_factor_removal_refusal(user, "passkey"); refusal == nil || refusal.Key != "errors.method_opener" {
+		t.Errorf("the refusal is not the one the page shows: %v", refusal)
+	}
+	if blocked := user_factor_removal_blocked(user, "totp"); blocked != "" {
+		t.Errorf("removing the authenticator itself was refused: %q", blocked)
+	}
+
+	users.exec("insert into recovery (user, hash, created) values ('u-open', 'hash', 1)")
+	if blocked := user_factor_removal_blocked(user, "passkey"); blocked != "" {
+		t.Errorf("CONTROL: with recovery codes held, the last passkey can go: %q", blocked)
+	}
+	users.exec("delete from credentials where user='u-open'")
+	if refused := user_method_refusal(user, "recovery", "disabled"); refused != "opener" {
+		t.Errorf("THE POINT: recovery codes were turned off with nothing else to open the account: %q", refused)
+	}
+
+	users.exec("delete from recovery where user='u-open'")
+	if refused := user_method_refusal(user, "passkey", "disabled"); refused != "" {
+		t.Errorf("an account already without an opener was held by a change that leaves it so: %q", refused)
+	}
+}
+
+// TestAdministratorClearsTheLock: an administrator forgets a user's run of
+// wrong guesses and lifts the authenticator's lock; no one else may.
+func TestAdministratorClearsTheLock(t *testing.T) {
+	guessing_env(t, "u-open", "open@example.com")
+	db_open("db/users.db").exec("insert into users (uid, username, role) values ('u-admin', 'admin@example.com', 'administrator')")
+	for range account_failures_maximum {
+		account_failures_add("u-open")
+	}
+	db_open("db/sessions.db").exec("insert into lockouts (user, count, trips, expires, updated) values ('u-open', 10, 1, ?, ?)", now()+3600, now())
+	clear := sl.NewBuiltin("mochi.user.failures.clear", api_user_failures_clear)
+
+	if _, err := api_user_failures_clear(opener_thread("u-open", "open@example.com", ""), clear, sl.Tuple{sl.String("u-open")}, nil); err == nil {
+		t.Error("CONTROL: a user who is not an administrator cleared a lock")
+	}
+	if !account_failures_tripped("u-open") {
+		t.Fatal("CONTROL: the account is not tripped before the clear")
+	}
+	result, err := api_user_failures_clear(opener_thread("u-admin", "admin@example.com", "administrator"), clear, sl.Tuple{sl.String("u-open")}, nil)
+	if err != nil || result != sl.True {
+		t.Fatalf("the clear failed: %v %v", result, err)
+	}
+	if account_failures_tripped("u-open") {
+		t.Error("THE POINT: the account is still tripped after an administrator cleared it")
+	}
+	if held, _ := db_open("db/sessions.db").exists("select 1 from lockouts where user='u-open'"); held {
+		t.Error("THE POINT: the authenticator's lock outlived the clear")
+	}
+	if result, _ := api_user_failures_clear(opener_thread("u-admin", "admin@example.com", "administrator"), clear, sl.Tuple{sl.String("u-nobody")}, nil); result != sl.False {
+		t.Errorf("an unknown user answered %v", result)
 	}
 }

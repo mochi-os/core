@@ -57,16 +57,30 @@ func mastodon_host(server string) (string, error) {
 	return server, nil
 }
 
+// mastodon_registrations_maximum bounds the registrations kept on one server.
+// There is one a redirect (oauth_redirect): the public URL, each domain the
+// server serves by a row of its own, and the loopback names a development
+// instance is reached by. A server that takes up every name it is reached by
+// as a domain ([development] registration) can have more domains than this,
+// so past it the least recently used goes (mastodon_clients_trim), and a
+// sign-in on the domain it was for registers anew.
+const mastodon_registrations_maximum = 64
+
 // mastodon_client is Mochi's registration on a server for a redirect, made on
 // first use and kept in networks.db for every user. The server checks the
 // redirect against the registration, so each redirect - the public URL and
 // each domain the server serves (oauth_redirect) - has its own, and a
 // ceremony begun on one domain never replaces the registration a ceremony
-// under way on another is to complete with.
+// under way on another is to complete with. Each use marks it used, which
+// keeps it among the mastodon_registrations_maximum kept on one server.
 func mastodon_client(ctx context.Context, user *User, host string, redirect string) (string, string, error) {
 	db := db_open("db/networks.db")
-	row, _ := db.row("select id, secret from clients where host=? and network='mastodon' and redirect=?", host, redirect)
+	row, err := db.row("select id, secret from clients where host=? and network='mastodon' and redirect=?", host, redirect)
+	if err != nil {
+		return "", "", err
+	}
 	if row != nil {
+		db.exec("update clients set used=? where host=? and network='mastodon' and redirect=?", now(), host, redirect)
 		return row_string(row, "id"), row_string(row, "secret"), nil
 	}
 	l := &linked{user: user, id: "", kind: "", data: map[string]any{}}
@@ -86,8 +100,27 @@ func mastodon_client(ctx context.Context, user *User, host string, redirect stri
 	if status < 200 || status > 299 || answer.ID == "" || answer.Secret == "" {
 		return "", "", fmt.Errorf("the server did not register Mochi: %v", linked_failure(status, body))
 	}
-	db.exec("insert into clients (host, network, redirect, id, secret, created) values (?, 'mastodon', ?, ?, ?, ?) on conflict(host, network, redirect) do update set id=excluded.id, secret=excluded.secret, created=excluded.created", host, redirect, answer.ID, answer.Secret, now())
+	db.exec("insert into clients (host, network, redirect, id, secret, created, used) values (?, 'mastodon', ?, ?, ?, ?, ?) on conflict(host, network, redirect) do update set id=excluded.id, secret=excluded.secret, created=excluded.created, used=excluded.used", host, redirect, answer.ID, answer.Secret, now(), now())
+	mastodon_clients_trim(db, host)
 	return answer.ID, answer.Secret, nil
+}
+
+// mastodon_clients_trim keeps no more than mastodon_registrations_maximum
+// registrations on a server: those for a redirect oauth_redirect no longer
+// builds (oauth_built) go, then the least recently used past the bound, so a
+// registration is never refused for the room older ones take.
+func mastodon_clients_trim(db *DB, host string) {
+	rows, err := db.rows("select redirect from clients where host=? and network='mastodon'", host)
+	if err != nil {
+		warn("Mastodon registrations on %s not read: %v", host, err)
+		return
+	}
+	for _, row := range rows {
+		if redirect := row_string(row, "redirect"); !oauth_built("mastodon", redirect) {
+			db.exec("delete from clients where host=? and network='mastodon' and redirect=?", host, redirect)
+		}
+	}
+	db.exec("delete from clients where host=? and network='mastodon' and redirect not in (select redirect from clients where host=? and network='mastodon' order by used desc, created desc limit ?)", host, host, mastodon_registrations_maximum)
 }
 
 // mastodon_prepare readies a link ceremony: the server is checked against the

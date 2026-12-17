@@ -279,3 +279,65 @@ func networks_database() *DB {
 		t.Errorf("THE POINT: the check found %q, want %q", found, want)
 	}
 }
+
+// TestNetworksUpgradesKeepTheirOwnCopies: networks_upgrade_5 fills the
+// citations and networks_upgrade_6 the subjects of the records held, each
+// with its own copy of the reading, never the runtime's repository_cite_held
+// or repository_subjects, which later changes may change: a released step runs
+// on every file made before it and so never changes. Every function of this
+// package a step reaches is its own.
+func TestNetworksUpgradesKeepTheirOwnCopies(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileset := token.NewFileSet()
+	declared := map[string]*ast.FuncDecl{}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fileset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, declaration := range file.Decls {
+			if function, ok := declaration.(*ast.FuncDecl); ok && function.Recv == nil {
+				declared[function.Name.Name] = function
+			}
+		}
+	}
+	for _, step := range []string{"networks_upgrade_5", "networks_upgrade_6"} {
+		if declared[step] == nil || len(declared) < 1000 {
+			t.Fatalf("CONTROL: %d functions read, and %s among them %v", len(declared), step, declared[step] != nil)
+		}
+		seen := map[string]bool{}
+		queue := []string{step}
+		for len(queue) > 0 {
+			name := queue[0]
+			queue = queue[1:]
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			ast.Inspect(declared[name].Body, func(node ast.Node) bool {
+				call, ok := node.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				if called, ok := call.Fun.(*ast.Ident); ok && declared[called.Name] != nil {
+					if called.Name == step || strings.HasPrefix(called.Name, step+"_") {
+						queue = append(queue, called.Name)
+					} else {
+						t.Errorf("THE POINT: %s reaches %s, which the runtime shares: a released step keeps its own copy", name, called.Name)
+					}
+				}
+				return true
+			})
+		}
+		if len(seen) < 2 {
+			t.Errorf("CONTROL: %s reaches no copy of its own, so the walk read nothing", step)
+		}
+	}
+}

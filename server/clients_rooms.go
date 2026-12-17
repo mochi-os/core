@@ -319,17 +319,17 @@ func (j *clients_judge) standing(snapshot int64) clients_standing {
 // event. The state such an event makes differs, for the rule, from the state
 // before it only where the event sets the visibility: one setting the user's
 // own membership is theirs to read whatever it is. A redaction the server
-// would not apply is no one's to read (rooms_redact): a client applies every
-// one it is given.
-func (j *clients_judge) decide(position int64, id string, kind string, key any, before int64, rejected bool) bool {
+// would not apply, marked withheld, is no one's to read (rooms_redact): a
+// client applies every one it is given. The mark is read with the rest of
+// the event's row, by the caller, so it is never read apart and lost to a
+// read that failed.
+func (j *clients_judge) decide(position int64, id string, kind string, key any, before int64, rejected bool, withheld bool) bool {
 	if position > j.ceiling {
 		return false
 	}
 	state, keyed := key.(string)
-	if kind == spec.MRoomRedaction && !keyed {
-		if found, _ := networks_database().exists("select 1 from events where id=? and withheld=1", id); found {
-			return false
-		}
+	if kind == spec.MRoomRedaction && !keyed && withheld {
+		return false
 	}
 	if kind == spec.MRoomMember && keyed && state == j.user {
 		return true
@@ -350,17 +350,17 @@ func (j *clients_judge) decide(position int64, id string, kind string, key any, 
 
 // allows says whether the user may read a stored event at a position.
 func (j *clients_judge) allows(position int64, id string) bool {
-	row, _ := networks_database().row("select type, key, rejected, before from events where id=?", id)
+	row, _ := networks_database().row("select type, key, rejected, before, withheld from events where id=?", id)
 	if row == nil {
 		return false
 	}
-	return j.decide(position, id, row_string(row, "type"), row["key"], row_int(row, "before"), row_int(row, "rejected") != 0)
+	return j.decide(position, id, row_string(row, "type"), row["key"], row_int(row, "before"), row_int(row, "rejected") != 0, row_int(row, "withheld") != 0)
 }
 
 // earlier says whether the user may read the room's past fetched from other
 // servers, below all of its timeline here.
 func (j *clients_judge) earlier() bool {
-	return j.decide(-clients_unbounded, "", "", nil, 0, false)
+	return j.decide(-clients_unbounded, "", "", nil, 0, false, false)
 }
 
 // clients_readable is a page of a room's timeline between two positions, both
@@ -405,10 +405,10 @@ func clients_readable_narrowed(judge *clients_judge, narrowing *clients_narrowin
 			return out, reached, true
 		}
 		page := min(clients_scan-read, limit-len(out)+clients_history_maximum)
-		rows, _ := db.rows("select s.position, s.event, e.type, e.key, e.rejected, e.before from "+from+" where "+where+" and s.position>? and s.position<? order by s.position "+order+" limit ?", append(slices.Clone(args), after, before, page)...)
+		rows, _ := db.rows("select s.position, s.event, e.type, e.key, e.rejected, e.before, e.withheld from "+from+" where "+where+" and s.position>? and s.position<? order by s.position "+order+" limit ?", append(slices.Clone(args), after, before, page)...)
 		var ids []string
 		for _, row := range rows {
-			if judge.decide(row_int(row, "position"), row_string(row, "event"), row_string(row, "type"), row["key"], row_int(row, "before"), row_int(row, "rejected") != 0) {
+			if judge.decide(row_int(row, "position"), row_string(row, "event"), row_string(row, "type"), row["key"], row_int(row, "before"), row_int(row, "rejected") != 0, row_int(row, "withheld") != 0) {
 				ids = append(ids, row_string(row, "event"))
 			}
 		}
@@ -1631,9 +1631,9 @@ func clients_threads(c *gin.Context, s *clients_session, room string) {
 	}
 	// The replies in threads, walked through their relations: the room's by
 	// the room, a thread's by its root.
-	replies := "select s.position, s.event, r.target, e.type, e.key, e.rejected, e.before from relations r cross join stream s on s.event=r.event cross join events e on e.id=s.event where r.relation='m.thread' and s.room=?"
+	replies := "select s.position, s.event, r.target, e.type, e.key, e.rejected, e.before, e.withheld from relations r cross join stream s on s.event=r.event cross join events e on e.id=s.event where r.relation='m.thread' and s.room=?"
 	readable := func(row map[string]any) bool {
-		return judge.decide(row_int(row, "position"), row_string(row, "event"), row_string(row, "type"), row["key"], row_int(row, "before"), row_int(row, "rejected") != 0)
+		return judge.decide(row_int(row, "position"), row_string(row, "event"), row_string(row, "type"), row["key"], row_int(row, "before"), row_int(row, "rejected") != 0, row_int(row, "withheld") != 0)
 	}
 	// Whether a thread has a reply the user may read from where the page
 	// began on, by which an earlier page listed it.

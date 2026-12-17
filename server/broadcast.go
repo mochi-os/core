@@ -600,8 +600,31 @@ func broadcast_advance_local_simple(db *DB, peer, entity, key string, sequence i
 	// seen = now() stamps the host-local idle-resync (#165) signal on every
 	// applied broadcast - one chokepoint covering every app and event type.
 	// now() computed in Go, not in SQL, so tests can control it.
-	db.exec("insert into received (sender, entity, key, last, seen, kept) values (?, ?, ?, ?, ?, ?) on conflict(sender, entity, key) do update set last = max(received.last, excluded.last), seen = excluded.seen", peer, entity, key, sequence, now(), kept)
+	stamp := now()
+	db.exec("insert into received (sender, entity, key, last, seen, kept) values (?, ?, ?, ?, ?, ?) on conflict(sender, entity, key) do update set last = max(received.last, excluded.last), seen = excluded.seen", peer, entity, key, sequence, stamp, kept)
+	if entity == key {
+		// A kept stream renews the touch that keeps it (broadcast_touch_kept),
+		// at most once in broadcast_touch_refresh, with the stamp its position
+		// has, so the key reads no fresher (broadcast_seen_get).
+		db.exec("insert into received (sender, entity, key, last, seen) select '', '', key, 0, seen from received where sender=? and entity=? and key=? and kept<>0 on conflict(sender, entity, key) do update set seen=excluded.seen where received.seen<excluded.seen-?", peer, entity, key, broadcast_touch_refresh)
+	}
 }
+
+// broadcast_touch_refresh is the longest a kept stream's advances go without
+// renewing the touch that keeps it (broadcast_advance_local_simple), so a
+// busy stream writes it once in that time, not with every event.
+const broadcast_touch_refresh = 86400
+
+// broadcast_touch_kept is how long the app's touch of a key keeps the key's
+// own stream (broadcast_received_kept) once neither the app nor the stream
+// has stamped it: twice a position's own life (broadcast_received_expire).
+// Apps touch a key they follow when they subscribe, fill or resync it after
+// it has been idle, never while its stream keeps arriving, so the stream's
+// kept advances renew the touch; and a stream silent past a position's life
+// comes back to a position written afresh, which the touch, outliving the
+// old one, still keeps. A key neither stamps for this long is followed no
+// more as far as the server can tell, and its stream comes back as any other.
+const broadcast_touch_kept = 2 * broadcast_log_age_maximum
 
 // broadcast_received_kept reports whether a new position of the stream entity
 // sends under key is kept: the key's own stream, of a key the app has touched
@@ -616,11 +639,15 @@ func broadcast_received_kept(db *DB, entity, key string) bool {
 	return touched
 }
 
-// The queries broadcast_received_room reads the bound with and makes room by:
-// how many positions not kept every peer holds together (held, the row with no
-// sender), and the deletion of the one stamped longest ago of the peer holding
-// the most of them. Each is a lookup by index, never a scan of received.
+// The queries broadcast_received_room reads the bounds with and makes room
+// by: how many positions a peer holds, those not kept read from held and
+// those kept counted, which only the app's touches make; how many positions
+// not kept every peer holds together (held, the row with no sender); and the
+// deletion of the one stamped longest ago of the peer holding the most of
+// them. Each is a lookup by index, never a scan of received or of a peer's
+// positions not kept.
 const (
+	broadcast_received_peer_total = "select coalesce((select positions from held where sender=?), 0) + (select count(*) from received where sender=? and kept>0)"
 	broadcast_received_held_total = "select coalesce(max(positions), 0) from held where sender=''"
 	broadcast_received_evict      = "delete from received where rowid=(select rowid from received where sender=(select sender from held where sender<>'' order by positions desc, sender desc limit 1) and kept=0 order by seen limit 1)"
 )
@@ -633,7 +660,7 @@ const (
 // ids to hold positions displace one another, never a position kept, the
 // app's own touches (no sender), or the streams of a peer holding fewer.
 func broadcast_received_room(db *DB, peer string, kept bool) bool {
-	if db.integer("select count(*) from received where sender=?", peer) >= broadcast_received_streams_maximum {
+	if db.integer(broadcast_received_peer_total, peer, peer) >= broadcast_received_streams_maximum {
 		return false
 	}
 	if kept {
@@ -648,13 +675,15 @@ func broadcast_received_room(db *DB, peer string, kept bool) bool {
 	return true
 }
 
-// broadcast_received_expire deletes the positions, and the app's own touches,
-// that nothing has stamped for broadcast_log_age_maximum: past it the origin's
-// log no longer holds what came after them, so a stream that returns asks its
-// start afresh (broadcast_resync_point), and nothing else ever deletes a
-// position. Run on the hourly walk of every app.db (broadcast_pending_stalled).
+// broadcast_received_expire deletes the positions that nothing has stamped
+// for broadcast_log_age_maximum: past it the origin's log no longer holds
+// what came after them, so a stream that returns asks its start afresh
+// (broadcast_resync_point), and nothing else ever deletes a position. The
+// app's own touches go after broadcast_touch_kept. Run on the hourly walk of
+// every app.db (broadcast_pending_stalled).
 func broadcast_received_expire(db *DB) {
-	if err := db.exec_e("delete from received where seen < ?", now()-broadcast_log_age_maximum); err != nil {
+	moment := now()
+	if err := db.exec_e("delete from received where seen<? and (sender<>'' or seen<?)", moment-broadcast_log_age_maximum, moment-broadcast_touch_kept); err != nil {
 		debug("Broadcast positions not expired: %v", err)
 	}
 }

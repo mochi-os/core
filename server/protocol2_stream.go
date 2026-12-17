@@ -309,11 +309,12 @@ func stream_dispatch(st *Stream, open *Frame, user *User, to, peer string) {
 		payer:           st.payer,
 		opened:          true,
 	}
-	// The connection's address class, for e.header("network"): st.remote is
-	// set by receive_stream only, so a self-loop has none.
+	// The connection's address classes, for e.header("network") and
+	// e.header("site"): st.remote is set by receive_stream only, so a
+	// self-loop has none.
 	if st.remote != "" {
 		if address, err := multiaddr.NewMultiaddr(st.remote); err == nil {
-			e.network, e.relayed = event_network(address)
+			e.network, e.site, e.relayed = event_network(address)
 		}
 	}
 

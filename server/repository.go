@@ -932,23 +932,24 @@ func repository_cite_held(db *DB, account string) error {
 // they are read: a repository that came without them, after
 // networks_upgrade_5 filled the rest, has them filled from its records under
 // its writer, so no record changes while they are read, and is marked cited.
+// A read that fails is its error, never citations taken as whole.
 func repository_citations(user *User, account string) error {
 	db := repository_database(user)
 	defer db.close()
 	if db == nil {
 		return fmt.Errorf("the user's networks.db could not be opened")
 	}
-	cited := func() bool {
-		uncited, _ := db.exists("select 1 from repositories where account=? and cited=0", account)
-		return !uncited
+	cited := func() (bool, error) {
+		uncited, err := db.exists("select 1 from repositories where account=? and cited=0", account)
+		return !uncited, err
 	}
-	if cited() {
-		return nil
+	if whole, err := cited(); err != nil || whole {
+		return err
 	}
 	release := repository_lock(user, account)
 	defer release()
-	if cited() {
-		return nil
+	if whole, err := cited(); err != nil || whole {
+		return err
 	}
 	if err := repository_cite_held(db, account); err != nil {
 		return err

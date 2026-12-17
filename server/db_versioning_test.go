@@ -1060,6 +1060,13 @@ func TestVersionedStepsKeepTheirSchema(t *testing.T) {
 	check("db_upgrade_69.networks", versioning_schema(db_open("db/networks.db")))
 	db_upgrade_70()
 	check("db_upgrade_70.networks", versioning_schema(db_open("db/networks.db")))
+	// peers.db's records as schema 70 left them, for db_upgrade_71 to change.
+	records := db_open("db/peers.db")
+	records.exec("create table records ( id text not null primary key, record blob not null, sequence integer not null, updated integer not null )")
+	db_upgrade_71()
+	check("db_upgrade_71.peers", versioning_schema(records))
+	db_upgrade_72()
+	check("db_upgrade_72.networks", versioning_schema(db_open("db/networks.db")))
 
 	for name, steps := range map[string][]func(*DB) error{
 		"user":          db_user_steps["user"],
@@ -1759,6 +1766,36 @@ func TestSchema69MarksRegistrationsUsedAndIndexesInvitations(t *testing.T) {
 	db_create("networks")
 	if !versioning_column(db_open("db/networks.db"), "clients", "used") || !versioning_has(db_open("db/networks.db"), "invites_user") {
 		t.Error("THE POINT: a new install's registrations have no time of last use, or its invitations no index by user")
+	}
+}
+
+// TestSchema71GivesPeerRecordsTheirExpires: schema 71 gives peers.db's signed
+// records the Expires of the announcement that last refreshed each, the records
+// held before kept with 0, once however often it runs; a peers.db with no
+// records is given none, and a new install has the column.
+func TestSchema71GivesPeerRecordsTheirExpires(t *testing.T) {
+	test_bare_directory(t)
+	peers := db_open("db/peers.db")
+	peers.exec("create table records ( id text not null primary key, record blob not null, sequence integer not null, updated integer not null )")
+	peers.exec("insert into records ( id, record, sequence, updated ) values ( 'kept', 'envelope', 7, 9 )")
+	for range 2 {
+		db_upgrade_71()
+		if !versioning_column(peers, "records", "expires") {
+			t.Fatal("THE POINT: the records have no Expires")
+		}
+	}
+	if row, _ := peers.row("select record, sequence, updated, expires from records where id='kept'"); row_string(row, "record") != "envelope" || row_int(row, "sequence") != 7 || row_int(row, "updated") != 9 || row_int(row, "expires") != 0 {
+		t.Errorf("THE POINT: a record held before is %v, want it kept, with Expires 0", row)
+	}
+	test_bare_directory(t)
+	db_upgrade_71()
+	if versioning_has(db_open("db/peers.db"), "records") {
+		t.Error("a peers.db with no records was given them")
+	}
+	test_bare_directory(t)
+	db_create("peers")
+	if !versioning_column(db_open("db/peers.db"), "records", "expires") {
+		t.Error("THE POINT: a new install's records have no Expires")
 	}
 }
 

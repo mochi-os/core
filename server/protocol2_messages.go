@@ -149,9 +149,10 @@ type Receiver struct {
 	ready       bool                       // a message frame has arrived; the read deadline rolls per frame
 	delivered   bool                       // a message has been handed to a worker
 
-	// The address class of the connection (event_network), for the events its
-	// messages become.
+	// The address classes of the connection (event_network), for the events
+	// its messages become.
 	network string
+	site    string
 	relayed bool
 }
 
@@ -216,7 +217,7 @@ func receive_messages_guarded(s p2p_network.Stream) {
 		written:   make(chan struct{}),
 		claimed:   map[string]bool{},
 	}
-	r.network, r.relayed = event_network(s.Conn().RemoteMultiaddr())
+	r.network, r.site, r.relayed = event_network(s.Conn().RemoteMultiaddr())
 
 	// One sender needs one stream; a peer holding more is holding slots of a
 	// protocol whose inbound limit every other server shares.
@@ -661,6 +662,7 @@ func (r *Receiver) dispatch_message(f *Frame) {
 		reply:   reply,
 		marked:  tracked,
 		network: r.network,
+		site:    r.site,
 		relayed: r.relayed,
 	}
 	if !worker_dispatch(key, a.id, wf) {

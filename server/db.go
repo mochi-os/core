@@ -118,8 +118,13 @@ type DB struct {
 }
 
 const (
-	schema_version = 70
+	schema_version = 72
 )
+
+// peer_records_schema is the current shape of peers.db's records table, shared
+// by db_create and the test harness as health_schema is. db_upgrade_71 must not
+// use it: it adds its column to the shape earlier installs laid.
+const peer_records_schema = "create table if not exists records ( id text not null primary key, record blob not null, sequence integer not null, updated integer not null, expires integer not null default 0 )"
 
 // withdrawals_schema is the current shape of directory.db's withdrawals
 // table, shared by db_create and the test harness as health_schema is.
@@ -467,7 +472,7 @@ func db_create(names ...string) {
 		// Claimed display names per peer with their verification verdict
 		peers.exec("create table if not exists names ( id text not null, name text not null, updated integer not null, primary key ( id, name ) )")
 		// Latest signed peer record per peer: self-certifying addresses
-		peers.exec("create table if not exists records ( id text not null primary key, record blob not null, sequence integer not null, updated integer not null )")
+		peers.exec(peer_records_schema)
 	}
 
 	if lay("networks") {
@@ -2776,6 +2781,10 @@ func db_upgrade() {
 			db_upgrade_69()
 		case 70:
 			db_upgrade_70()
+		case 71:
+			db_upgrade_71()
+		case 72:
+			db_upgrade_72()
 		default:
 			panic(fmt.Sprintf("No upgrade path for schema version %d", next))
 		}
@@ -6249,6 +6258,39 @@ func db_upgrade_70() {
 	if found {
 		networks.exec("create index if not exists webmentions_address on webmentions(direction, address)")
 	}
+}
+
+// db_upgrade_71 gives peers.db's signed records the Expires of the subject's
+// own announcement that last refreshed each, so a replay of that announcement
+// after a restart refreshes nothing (peer_record_refresh); the records held
+// before take 0. A peers.db with no records table has nothing to change;
+// db_create lays the same for new installs.
+func db_upgrade_71() {
+	peers := db_open("db/peers.db")
+	found, err := peers.exists("select 1 from sqlite_master where type='table' and name='records'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 71: records table lookup: %v", err))
+	}
+	if !found {
+		return
+	}
+	have, err := peers.exists("select 1 from pragma_table_info('records') where name='expires'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 71: records column lookup: %v", err))
+	}
+	if !have {
+		peers.exec("alter table records add column expires integer not null default 0")
+	}
+}
+
+// db_upgrade_72 gives networks.db the registration that issued each linked
+// Mastodon account's token, which the trim keeps while an account cites it, so
+// the token can be revoked at unlink (mastodon_unlink). Accounts linked before
+// are recorded by none. db_create lays the same for new installs.
+func db_upgrade_72() {
+	networks := db_open("db/networks.db")
+	networks.exec("create table if not exists linked (user text not null, account text not null, host text not null, network text not null, client text not null, primary key (user, account))")
+	networks.exec("create index if not exists linked_client on linked(host, network, client)")
 }
 
 // db_upgrade_12 adds the handle registry to users.db; db_create carries the

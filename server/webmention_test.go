@@ -554,6 +554,45 @@ func TestWebmentionDomainIsTheEntitys(t *testing.T) {
 	}
 }
 
+// TestWebmentionSendWaitsForOwnLimits: a mention whose endpoint discovery or
+// post this server's own budget for the host refuses waits until the budget
+// has room, spending none of its attempts: the target was never asked.
+func TestWebmentionSendWaitsForOwnLimits(t *testing.T) {
+	alice, a, _ := create_webmention_test_env(t)
+	sites := create_webmention_pages(t)
+	sites.set("/headed", webmention_page{headers: map[string]string{"Link": `</endpoint>; rel="webmention"`}, body: `<html></html>`})
+	saved := rate_limit_host
+	t.Cleanup(func() { rate_limit_host = saved })
+	address, _ := url.Parse(sites.server.URL)
+	host := url_host(address.Hostname())
+	thread := create_test_thread(alice, a)
+	for _, refused := range []string{"discovery", "post"} {
+		networks_database().exec("delete from webmentions")
+		// The budget allows one request a minute: spent beforehand, the
+		// discovery is refused; left, the discovery spends it and the post is
+		// refused.
+		rate_limit_host = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1, window: 60}
+		if refused == "discovery" && !rate_limit_host.allow(host) {
+			t.Fatal("CONTROL: the budget for the host was spent before the test spent it")
+		}
+		api_webmention_send(thread, sl.NewBuiltin("mochi.webmention.send", nil), sl.Tuple{sl.String("https://example.com/feeds/wmfp00001/post1"), sl.NewList([]sl.Value{sl.String(sites.server.URL + "/headed")})}, nil)
+		webmention_work()
+		if len(sites.received()) != 0 {
+			t.Fatalf("CONTROL: with the %s refused, the endpoint was told", refused)
+		}
+		row, _ := networks_database().row("select attempts, next from webmentions where direction='sent'")
+		if row == nil {
+			t.Fatalf("THE POINT: the mention whose %s the server's own budget refused was dropped", refused)
+		}
+		if attempts := row_int(row, "attempts"); attempts != 0 {
+			t.Errorf("THE POINT: the mention whose %s the server's own budget refused spent %d attempt(s), want none", refused, attempts)
+		}
+		if next := row_int(row, "next"); next <= now() || next > now()+rate_limit_host.window+1 {
+			t.Errorf("the mention whose %s was refused is due at %d, want once the budget has room, within %d s of %d", refused, next, rate_limit_host.window+1, now())
+		}
+	}
+}
+
 // TestWebmentionDelay: a mention to send waits webmention_delay, so the page
 // the app has just changed is in place when the target fetches it.
 func TestWebmentionDelay(t *testing.T) {

@@ -1377,6 +1377,11 @@ func networks_create(db *DB) {
 	// on a server (mastodon_client), and the least recently used go past the
 	// bound (mastodon_clients_trim).
 	db.exec("create table if not exists clients (host text not null, network text not null, id text not null, secret text not null, redirect text not null default '', created integer not null, used integer not null default 0, primary key (host, network, redirect))")
+	// The registration that issued each linked account's token, which the
+	// trim keeps while an account cites it, so the token can still be revoked
+	// at unlink (mastodon_issued, mastodon_unlink).
+	db.exec("create table if not exists linked (user text not null, account text not null, host text not null, network text not null, client text not null, primary key (user, account))")
+	db.exec("create index if not exists linked_client on linked(host, network, client)")
 	db.exec("create table if not exists keys (name text not null primary key, algorithm text not null, public text not null, private text not null, created integer not null)")
 	// The clients registered to sign users in, and the tokens of their own
 	// (signin.go).

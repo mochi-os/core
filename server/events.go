@@ -45,9 +45,11 @@ type Event struct {
 	opened bool
 	// network is the address class of the connection the event arrived on
 	// (event_network), "" when it is not known: a broadcast, a self-loop, a
-	// buffered event replayed. relayed is set when that connection came
-	// through a relay, whose own address the class then names.
+	// buffered event replayed. site is the class of the IPv6 /48 enclosing
+	// that address, "" for IPv4. relayed is set when that connection came
+	// through a relay, whose own address the classes then name.
 	network string
+	site    string
 	relayed bool
 }
 
@@ -62,16 +64,19 @@ var (
 // e.header("network") gives it to a handler: an HMAC under a key of this
 // server's own of the IPv4 address or IPv6 /64 the connection came from
 // (rate_limit_prefix), so an app can count requests by network without
-// learning addresses, and identities a host mints share its class. relayed
-// says the connection came through a relay: the address is then the relay's.
-// The class is "" for an address with no IP in it, or before the key can be
-// read.
-func event_network(address multiaddr.Multiaddr) (string, bool) {
+// learning addresses, and identities a host mints share its class. site, as
+// e.header("site") gives it, is the HMAC under the same key of the IPv6 /48
+// enclosing the address (rate_limit_site), so a host holding a /48, and with
+// it 65,536 /64s, is still one key an app can count; it is "" for IPv4,
+// whose whole address is its only class. relayed says the connection came
+// through a relay: the address is then the relay's. Both classes are "" for
+// an address with no IP in it, or before the key can be read.
+func event_network(address multiaddr.Multiaddr) (network string, site string, relayed bool) {
 	if address == nil {
-		return "", false
+		return "", "", false
 	}
 	_, err := address.ValueForProtocol(multiaddr.P_CIRCUIT)
-	relayed := err == nil
+	relayed = err == nil
 	ip := ""
 	for _, protocol := range []int{multiaddr.P_IP4, multiaddr.P_IP6} {
 		if value, err := address.ValueForProtocol(protocol); err == nil {
@@ -80,7 +85,7 @@ func event_network(address multiaddr.Multiaddr) (string, bool) {
 		}
 	}
 	if ip == "" {
-		return "", relayed
+		return "", "", relayed
 	}
 	event_network_secret_lock.Lock()
 	if event_network_secret == nil {
@@ -93,11 +98,20 @@ func event_network(address multiaddr.Multiaddr) (string, bool) {
 	secret := event_network_secret
 	event_network_secret_lock.Unlock()
 	if secret == nil {
-		return "", relayed
+		return "", "", relayed
 	}
-	mac := hmac.New(sha256.New, secret)
-	mac.Write([]byte(rate_limit_prefix(ip)))
-	return hex.EncodeToString(mac.Sum(nil)[:16]), relayed
+	class := func(prefix string) string {
+		mac := hmac.New(sha256.New, secret)
+		mac.Write([]byte(prefix))
+		return hex.EncodeToString(mac.Sum(nil)[:16])
+	}
+	network = class(rate_limit_prefix(ip))
+	// A /48 carries its length ("2001:db8:1::/48"), and a /64 or an IPv4
+	// address never does, so a site's input never equals a network's.
+	if prefix := rate_limit_site(ip); prefix != "" {
+		site = class(prefix)
+	}
+	return network, site, relayed
 }
 
 var (
@@ -786,8 +800,11 @@ func (e *Event) sl_dump(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 // app, services, peer). "local" -> bool: true iff the event originated
 // in-process on this host (see the case below). "network" -> string: an
 // opaque key for the address class of the connection the event arrived on
-// (event_network), "" when not known. "relayed" -> string: "1" when that
-// connection came through a relay, whose address "network" then names, else "".
+// (event_network), "" when not known. "site" -> string: an opaque key for the
+// IPv6 /48 enclosing that address, so an app can count a host by the /48 it
+// holds as well as by each /64 (event_network), "" for IPv4 or when not known.
+// "relayed" -> string: "1" when that connection came through a relay, whose
+// address "network" and "site" then name, else "".
 func (e *Event) sl_header(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if len(args) != 1 {
 		return sl_error(fn, "syntax: <header: string>")
@@ -820,6 +837,8 @@ func (e *Event) sl_header(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 		return sl.Bool(net_id != "" && e.peer == net_id), nil
 	case "network":
 		return sl.String(e.network), nil
+	case "site":
+		return sl.String(e.site), nil
 	case "relayed":
 		if e.relayed {
 			return sl.String("1"), nil

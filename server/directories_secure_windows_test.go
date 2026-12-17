@@ -2047,11 +2047,42 @@ func TestDirectoriesFreezeChargesEachEntry(t *testing.T) {
 	if copied, _, partial := directories_freeze(handle, place, "deep", true, trust); copied != filepath.Join(place, "deep-checked") || !partial {
 		t.Errorf("THE POINT: a directory and a file with room for one: copied to %q, partial %v", copied, partial)
 	}
-	if info, err := os.Lstat(filepath.Join(place, "deep-checked", "inner")); err != nil || !info.IsDir() {
+	if information, err := os.Lstat(filepath.Join(place, "deep-checked", "inner")); err != nil || !information.IsDir() {
 		t.Errorf("CONTROL: the directory that fit was not copied: %v", err)
 	}
 	if _, err := os.Lstat(filepath.Join(place, "deep-checked", "inner", "e")); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("THE POINT: a file was copied past the room its directory took: %v", err)
+	}
+}
+
+// A directory's copy goes directories_frozen_depth levels deep and no
+// deeper, each level holding handles open as the copy goes through it: a
+// directory past that is not opened, and the copy said to lack it, while
+// one at that depth is copied with what it holds.
+func TestDirectoriesFreezeStopsAtItsDepth(t *testing.T) {
+	place := directories_test_temporary(t)
+	level := func(n int) string {
+		return strings.TrimSuffix(strings.Repeat("a"+string(filepath.Separator), n), string(filepath.Separator))
+	}
+	directories_test_tree(t, place, map[string]string{
+		filepath.Join("whole", level(directories_frozen_depth), "last"):  "last",
+		filepath.Join("deep", level(directories_frozen_depth), "last"):   "last",
+		filepath.Join("deep", level(directories_frozen_depth+1), "past"): "past",
+	})
+	handle := directories_test_open(t, place)
+	trust := directories_test_trust(t)
+	copied, held, partial := directories_freeze(handle, place, "whole", true, trust)
+	if copied != filepath.Join(place, "whole-checked") || held || partial {
+		t.Errorf("CONTROL: a tree %d levels deep was copied to %q, held %v, partial %v; want it whole", directories_frozen_depth, copied, held, partial)
+	}
+	directories_test_file(t, filepath.Join(place, "whole-checked", level(directories_frozen_depth), "last"), "last")
+	copied, held, partial = directories_freeze(handle, place, "deep", true, trust)
+	if copied != filepath.Join(place, "deep-checked") || held || !partial {
+		t.Errorf("THE POINT: a tree deeper than %d levels was copied to %q, held %v, partial %v; want deep-checked, lacking what lies deeper", directories_frozen_depth, copied, held, partial)
+	}
+	directories_test_file(t, filepath.Join(place, "deep-checked", level(directories_frozen_depth), "last"), "last")
+	if _, err := os.Lstat(filepath.Join(place, "deep-checked", level(directories_frozen_depth+1))); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("THE POINT: a directory past the depth was copied: %v", err)
 	}
 }
 

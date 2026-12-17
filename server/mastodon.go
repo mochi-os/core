@@ -105,10 +105,16 @@ func mastodon_client(ctx context.Context, user *User, host string, redirect stri
 	return answer.ID, answer.Secret, nil
 }
 
+// mastodon_uncited is the condition of a registration no linked account's
+// token was issued by (mastodon_issued), which alone the trim may delete: a
+// cited one's secret is what revokes that token at unlink (mastodon_unlink).
+const mastodon_uncited = "not exists (select 1 from linked where linked.host=clients.host and linked.network=clients.network and linked.client=clients.id)"
+
 // mastodon_clients_trim keeps no more than mastodon_registrations_maximum
-// registrations on a server: those for a redirect oauth_redirect no longer
-// builds (oauth_built) go, then the least recently used past the bound, so a
-// registration is never refused for the room older ones take.
+// registrations no linked account cites on a server: those for a redirect
+// oauth_redirect no longer builds (oauth_built) go, then the least recently
+// used past the bound, so a registration is never refused for the room older
+// ones take. A cited one stays until its account is unlinked.
 func mastodon_clients_trim(db *DB, host string) {
 	rows, err := db.rows("select redirect from clients where host=? and network='mastodon'", host)
 	if err != nil {
@@ -117,10 +123,31 @@ func mastodon_clients_trim(db *DB, host string) {
 	}
 	for _, row := range rows {
 		if redirect := row_string(row, "redirect"); !oauth_built("mastodon", redirect) {
-			db.exec("delete from clients where host=? and network='mastodon' and redirect=?", host, redirect)
+			db.exec("delete from clients where host=? and network='mastodon' and redirect=? and "+mastodon_uncited, host, redirect)
 		}
 	}
-	db.exec("delete from clients where host=? and network='mastodon' and redirect not in (select redirect from clients where host=? and network='mastodon' order by used desc, created desc limit ?)", host, host, mastodon_registrations_maximum)
+	db.exec("delete from clients where host=? and network='mastodon' and "+mastodon_uncited+" and redirect not in (select redirect from clients where host=? and network='mastodon' and "+mastodon_uncited+" order by used desc, created desc limit ?)", host, host, mastodon_registrations_maximum)
+}
+
+// mastodon_issued records which registration issued a newly linked account's
+// token, so the trim keeps its secret for as long as the account may need it
+// to revoke the token (mastodon_unlink).
+func mastodon_issued(user *User, account string, data map[string]any) {
+	client, _ := data["client"].(string)
+	server, _ := data["server"].(string)
+	if user == nil || account == "" || client == "" || server == "" {
+		return
+	}
+	db_open("db/networks.db").exec("insert into linked (user, account, host, network, client) values (?, ?, ?, 'mastodon', ?) on conflict(user, account) do update set host=excluded.host, network=excluded.network, client=excluded.client", user.UID, account, server, client)
+}
+
+// mastodon_unlink ends a linked account's token on its server with the
+// registration that issued it, best effort, and lets the trim have that
+// registration again. An account linked before its registration was recorded
+// names none, and its token is left to the user to end on the server.
+func mastodon_unlink(ctx context.Context, l *linked) {
+	mastodon_revoke(ctx, l.user, l.get("server"), l.get("client"), l.get("token"))
+	db_open("db/networks.db").exec("delete from linked where user=? and account=?", l.user.UID, l.id)
 }
 
 // mastodon_prepare readies a link ceremony: the server is checked against the
@@ -181,6 +208,7 @@ func mastodon_callback(ctx context.Context, user *User, st *oauth_state, code st
 		return nil, nil, fmt.Errorf("the token exchange failed: %v", linked_failure(status, body))
 	}
 	l.data["token"] = token.Token
+	l.data["client"] = st.Client
 	l.data["scopes"] = strings.Fields(token.Scope)
 	profile, err := mastodon_profile(ctx, l)
 	if err != nil {

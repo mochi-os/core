@@ -821,6 +821,43 @@ func TestXrpcBlobsCited(t *testing.T) {
 	}
 }
 
+// TestXrpcBlobsUnreadable: listMissingBlobs and checkAccountStatus answer
+// InternalError when what they read cannot be read, whether the citations are
+// whole or the citations themselves, never an answer missing what could not be
+// read as though it were the whole.
+func TestXrpcBlobsUnreadable(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	access, _ := xrpc_signin(t, alice)
+	id := repository_cid(cid_raw, []byte("first")).String()
+	record := map[string]any{"$type": "app.bsky.feed.post", "text": "one", "createdAt": "2026-12-14T00:00:00Z", "embed": map[string]any{"$type": "app.bsky.embed.images", "images": []any{map[string]any{"alt": "one", "image": map[string]any{"$type": "blob", "ref": map[string]any{"$link": id}, "mimeType": "image/png", "size": 10}}}}}
+	if w, _ := xrpc_call(t, "POST", "com.atproto.repo.putRecord", access, map[string]any{"repo": did, "collection": "app.bsky.feed.post", "rkey": "3one", "record": record}, nil); w.Code != http.StatusOK {
+		t.Fatalf("putRecord = %d %s", w.Code, w.Body.String())
+	}
+	answers := func(when string, want int) {
+		t.Helper()
+		for _, method := range []string{"com.atproto.repo.listMissingBlobs", "com.atproto.server.checkAccountStatus"} {
+			w, answer := xrpc_call(t, "GET", method, access, nil, nil)
+			if w.Code != want || (want != http.StatusOK && answer["error"] != "InternalError") {
+				t.Errorf("THE POINT: %s, %s = %d %v, want %d", when, method, w.Code, answer, want)
+			}
+		}
+	}
+	answers("CONTROL: with everything readable", http.StatusOK)
+
+	db := repository_database(alice)
+	defer db.close()
+	// Whether the citations are whole cannot be read.
+	db.exec("alter table repositories drop column cited")
+	answers("with the citations' wholeness unreadable", http.StatusInternalServerError)
+	db.exec("alter table repositories add column cited integer not null default 1")
+	answers("CONTROL: with the wholeness readable again", http.StatusOK)
+
+	// The citations themselves cannot be read.
+	db.exec("alter table citations rename to unreadable")
+	answers("with the citations unreadable", http.StatusInternalServerError)
+}
+
 // TestXrpcForward: the methods of the network an app asks for go to the
 // index, or the service the app names, with a token signed by the account's
 // key for the service and the method, and the answer comes back; an unknown

@@ -1396,12 +1396,30 @@ var mastodon_streams = map[string]map[*mastodon_stream]bool{}
 var mastodon_streams_token = map[string]map[*mastodon_stream]bool{}
 var mastodon_streams_lock sync.Mutex
 
+// mastodon_token_connections_maximum bounds the streaming connections one
+// token holds at once, and mastodon_user_connections_maximum those of one
+// user across their tokens. Each is a socket or an event stream, a reader, a
+// heartbeat and a queue of 64 events, given back by the in-flight count once
+// accepted; a client opens one or two (Mastodon's web interface one for the
+// user's streams, a few more for columns), so eight a token, and thirty-two a
+// user across a phone, a desktop and a browser or two, leave real use room
+// while a token in a script cannot hold the server's connections.
+const (
+	mastodon_token_connections_maximum = 8
+	mastodon_user_connections_maximum  = 32
+)
+
 // mastodon_stream_add and mastodon_stream_remove keep the registries of
-// connections.
-func mastodon_stream_add(st *mastodon_stream) {
+// connections. mastodon_stream_add adds one only while its token and its user
+// are under their bounds, checked and added under one lock, so a burst of
+// connections cannot pass them together, and answers whether it did.
+func mastodon_stream_add(st *mastodon_stream) bool {
 	mastodon_streams_lock.Lock()
 	defer mastodon_streams_lock.Unlock()
 	uid, hash := st.session.user.UID, st.session.token.Hash
+	if len(mastodon_streams_token[hash]) >= mastodon_token_connections_maximum || len(mastodon_streams[uid]) >= mastodon_user_connections_maximum {
+		return false
+	}
 	if mastodon_streams[uid] == nil {
 		mastodon_streams[uid] = map[*mastodon_stream]bool{}
 	}
@@ -1410,6 +1428,7 @@ func mastodon_stream_add(st *mastodon_stream) {
 		mastodon_streams_token[hash] = map[*mastodon_stream]bool{}
 	}
 	mastodon_streams_token[hash][st] = true
+	return true
 }
 
 func mastodon_stream_remove(st *mastodon_stream) {
@@ -1577,7 +1596,12 @@ func mastodon_streaming(c *gin.Context, parts []string) {
 		}
 		st.follow(name)
 	}
-	mastodon_stream_add(st)
+	// Refused before a socket is accepted or an event stream begun, so the
+	// refusal is an HTTP status.
+	if !mastodon_stream_add(st) {
+		mastodon_error(c, http.StatusTooManyRequests, "Too many streaming connections")
+		return
+	}
 	defer mastodon_stream_remove(st)
 	// A token deleted since is told by st.ended; one past its expiry, or
 	// gone however it went, is found on the heartbeat, as is the fediverse

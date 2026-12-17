@@ -242,7 +242,7 @@ func webmention_attempt(db *DB, row map[string]any, id, claimed int64) {
 	if row_string(row, "direction") == "received" {
 		again, due = webmention_check(row)
 	} else {
-		again = webmention_tell(row)
+		again, due = webmention_tell(row)
 	}
 	if due > 0 {
 		db.exec_bg("webmention", "update webmentions set next=? where id=? and next=?", due, id, claimed)
@@ -363,56 +363,68 @@ func webmention_domain(entity string, target string) string {
 }
 
 // webmention_tell sends a mention: finds the target's endpoint and posts the
-// two addresses there. Answers whether to try again.
-func webmention_tell(row map[string]any) bool {
+// two addresses there. Answers whether to try again and, where this server's
+// own limits refused the discovery or the post, when they have room: the
+// target was never asked, so the refusal is a wait, not a failed try, as
+// webmention_check and delivery treat it.
+func webmention_tell(row map[string]any) (bool, int64) {
 	user := user_by_uid(row_string(row, "user"))
 	if user == nil {
-		return false
+		return false, 0
 	}
 	source, target := row_string(row, "source"), row_string(row, "target")
-	endpoint, again := webmention_discover(user, target)
+	endpoint, again, due := webmention_discover(user, target)
 	if endpoint == "" {
-		return again
+		return again, due
 	}
 	form := url.Values{}
 	form.Set("source", source)
 	form.Set("target", target)
 	status, _, err := websub_send(context.Background(), user, websub_timeout, http.MethodPost, endpoint, "application/x-www-form-urlencoded", []byte(form.Encode()), nil)
+	var limited *RateLimitError
+	if errors.As(err, &limited) {
+		return true, now() + int64(limited.Retry) + 1
+	}
 	if err != nil || status >= 500 || status == http.StatusTooManyRequests {
-		return true
+		return true, 0
 	}
 	if status >= 400 {
 		debug("Webmention endpoint %s refused %s: %d", endpoint, source, status)
 	}
-	return false
+	return false, 0
 }
 
 // webmention_discover finds a page's endpoint: the first webmention link in
 // its headers, else the first link or anchor with that relation in its
 // document, resolved against the page; "" where it names none. Answers too
-// whether the page should be asked again.
-func webmention_discover(user *User, target string) (string, bool) {
+// whether the page should be asked again and, where this server's own limits
+// refused the request, when they have room.
+func webmention_discover(user *User, target string) (string, bool, int64) {
 	status, final, headers, body, err := webmention_fetch(context.Background(), user, target)
+	var limited *RateLimitError
+	if errors.As(err, &limited) {
+		return "", true, now() + int64(limited.Retry) + 1
+	}
 	if err != nil || status >= 500 || status == http.StatusTooManyRequests {
-		return "", true
+		return "", true, 0
 	}
 	if status < 200 || status >= 300 {
-		return "", false
+		return "", false, 0
 	}
 	base, _ := url.Parse(final)
 	for _, value := range headers.Values("Link") {
 		for _, link := range link_values(value) {
 			if link.relation("webmention") {
-				return webmention_resolve(base, link.href), false
+				return webmention_resolve(base, link.href), false, 0
 			}
 		}
 	}
 	if !strings.Contains(strings.ToLower(headers.Get("Content-Type")), "html") {
-		return "", false
+		return "", false, 0
 	}
 	document, err := html.Parse(strings.NewReader(string(body)))
 	if err != nil {
-		return "", false
+		return "", false, 0
 	}
 	if b := webmention_base(document, final); b != nil {
 		base = b
@@ -434,7 +446,7 @@ func webmention_discover(user *User, target string) (string, bool) {
 		return false
 	}
 	walk(document)
-	return found, false
+	return found, false, 0
 }
 
 // === Links ===

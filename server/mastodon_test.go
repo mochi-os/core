@@ -575,6 +575,63 @@ func TestMastodonRegistrationsBounded(t *testing.T) {
 	}
 }
 
+// TestMastodonUnlinkRevokes: a linked account records the registration that
+// issued its token, the trim keeps that registration while the account cites
+// it, and unlinking ends the token on its server with that registration and
+// lets the trim have the registration again.
+func TestMastodonUnlinkRevokes(t *testing.T) {
+	alice := create_linked_test_env(t)
+	fake := create_mastodon_fake(t)
+	thread := linked_thread(alice)
+	fn := sl.NewBuiltin("test", nil)
+	host := fake_host(fake.server)
+	session := login_create(alice.UID, "", "", "")
+	begun := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("mastodon")}, linked_kwargs("server", host, "target", "/settings/networks")))
+	q := oauth_hop(t, "mastodon", begun["url"].(string), session).Query()
+	fake.lock.Lock()
+	fake.challenge = q.Get("code_challenge")
+	client := fake.client
+	fake.lock.Unlock()
+	_, location := link_return("mastodon", "state="+q.Get("state")+"&code=code-1", session)
+	id := strings.TrimPrefix(location, "/settings/networks?linked=")
+	if l := linked_get(alice, id); l == nil || l.get("token") != "mtok" || l.get("client") != client {
+		t.Fatalf("THE POINT (recorded): the linked account %+v names no registration, want %q", l, client)
+	}
+	networks := db_open("db/networks.db")
+	if n := networks.integer("select count(*) from linked where user=? and account=? and host=? and network='mastodon' and client=?", alice.UID, id, host, client); n != 1 {
+		t.Fatalf("THE POINT (cited): %d citations of the registration that issued the token, want 1", n)
+	}
+
+	// Made stale: a redirect oauth_redirect no longer builds, and the least
+	// recently used, which the trim would otherwise take first.
+	networks.exec("update clients set redirect='http://gone.example/_/auth/oauth/mastodon/callback', used=0 where host=? and id=?", host, client)
+	networks.exec("insert into clients (host, network, redirect, id, secret, created, used) values (?, 'mastodon', 'http://gone2.example/_/auth/oauth/mastodon/callback', 'uncited', 's', 1, 0)", host)
+	mastodon_clients_trim(networks, host)
+	if n := networks.integer("select count(*) from clients where host=? and id='uncited'", host); n != 0 {
+		t.Error("CONTROL: a stale registration no account cites is kept")
+	}
+	if n := networks.integer("select count(*) from clients where host=? and id=?", host, client); n != 1 {
+		t.Fatal("THE POINT (kept): the trim took the registration a linked account cites, whose secret revokes its token")
+	}
+
+	if removed, err := api_account_remove(thread, fn, sl.Tuple{sl.String(id)}, nil); err != nil || removed != sl.True {
+		t.Fatalf("remove = %v %v", removed, err)
+	}
+	fake.lock.Lock()
+	revokes := fake.revokes
+	fake.lock.Unlock()
+	if revokes != 1 {
+		t.Errorf("THE POINT (revoked): %d revocations at the server, want the unlinked account's token ended with its registration", revokes)
+	}
+	if n := networks.integer("select count(*) from linked where user=? and account=?", alice.UID, id); n != 0 {
+		t.Error("THE POINT (released): the unlinked account still cites the registration")
+	}
+	mastodon_clients_trim(networks, host)
+	if n := networks.integer("select count(*) from clients where host=? and id=?", host, client); n != 0 {
+		t.Error("THE POINT (released): the stale registration is kept after the account citing it was unlinked")
+	}
+}
+
 // TestMastodonMobileLink: a native app's link runs the consent in the system
 // browser and lands the account at the exchange, with nothing stored before.
 func TestMastodonMobileLink(t *testing.T) {

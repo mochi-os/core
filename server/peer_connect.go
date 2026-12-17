@@ -529,7 +529,7 @@ func peer_publish_event(e *Event) {
 	// Prefer the signed record: self-certifying and replay-protected.
 	// Fall back to the plain address list when absent or unverifiable,
 	// so peers that predate signed records still publish addresses.
-	if !peer_record_apply(e.origin, e.get("record", ""), source) {
+	if !peer_record_apply(e.origin, e.get("record", ""), source, atoi(e.expires, 0)) {
 		if announced := e.get("addresses", ""); announced != "" {
 			peer_apply_addresses(e.origin, strings.Split(announced, ","), source)
 		}
@@ -648,12 +648,18 @@ func peer_record_event(e *Event) {
 	if current {
 		peer_record_seen(id)
 	}
+	// Only the subject's own Expires bounds its later refreshes: a third
+	// party's says nothing of when the subject last announced.
+	expires := int64(0)
+	if e.origin == id {
+		expires = atoi(e.expires, 0)
+	}
 	if newer {
-		peer_record_store(id, sequence, data)
+		peer_record_store(id, sequence, data, expires)
 	} else if e.origin == id {
 		// The subject relaying its own record held: as fresh as its own
 		// announcement (peer_record_apply). Another's relay refreshes nothing.
-		peer_record_refresh(id, sequence, data)
+		peer_record_refresh(id, sequence, data, expires)
 	}
 }
 

@@ -2184,6 +2184,67 @@ func TestAtprotoGraphPast500(t *testing.T) {
 	}
 }
 
+// TestAtprotoGraphLiftsEveryRecord: an unfollow or an unblock deletes every
+// record of the collection naming the person, not the one the lookup finds
+// first, so a second follow or block a client or an import wrote does not
+// keep the person followed or blocked on the network.
+func TestAtprotoGraphLiftsEveryRecord(t *testing.T) {
+	alice, _ := create_atproto_test_env(t)
+	ctx := context.Background()
+	if err := atproto_account_create(ctx, alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	row := account_hosted_get(alice, "b1")
+	bob, carol, dave := "did:plc:bobbobbobbobbobbobbobbob", "did:plc:carolcarolcarolcarolcaro", "did:plc:davedavedavedavedavedave"
+	if _, err := atproto_follow(ctx, alice, row, bob); err != nil {
+		t.Fatal(err)
+	}
+	if err := atproto_block_account(ctx, alice, "b1", carol, true); err != nil {
+		t.Fatal(err)
+	}
+	var ops []repository_operation
+	for _, written := range []struct{ collection, rkey, subject string }{
+		{"app.bsky.graph.follow", "3g998", bob},
+		{"app.bsky.graph.follow", "3g999", bob},
+		{"app.bsky.graph.follow", "3g997", dave},
+		{"app.bsky.graph.block", "3g998", carol},
+		{"app.bsky.graph.block", "3g997", dave},
+	} {
+		_, data, c, err := repository_encode(map[string]any{"$type": written.collection, "subject": written.subject, "createdAt": "2026-11-23T00:00:00Z", "via": "a client"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ops = append(ops, repository_operation{path: written.collection + "/" + written.rkey, cid: &c, data: data})
+	}
+	if _, err := repository_test_commit(alice, "b1", ops); err != nil {
+		t.Fatal(err)
+	}
+	networks := repository_database(alice)
+	defer networks.close()
+	naming := func(collection, did string) int {
+		return networks.integer("select count(*) from records where account='b1' and collection=? and subject=?", collection, did)
+	}
+	if naming("app.bsky.graph.follow", bob) != 3 || naming("app.bsky.graph.block", carol) != 2 {
+		t.Fatalf("CONTROL: %d follows of bob and %d blocks of carol, want 3 and 2", naming("app.bsky.graph.follow", bob), naming("app.bsky.graph.block", carol))
+	}
+
+	if err := atproto_unfollow(ctx, alice, row, bob); err != nil {
+		t.Fatal(err)
+	}
+	if n := naming("app.bsky.graph.follow", bob); n != 0 {
+		t.Errorf("THE POINT: unfollowing bob left %d follow records naming him", n)
+	}
+	if err := atproto_block_account(ctx, alice, "b1", carol, false); err != nil {
+		t.Fatal(err)
+	}
+	if n := naming("app.bsky.graph.block", carol); n != 0 {
+		t.Errorf("THE POINT: unblocking carol left %d block records naming her", n)
+	}
+	if naming("app.bsky.graph.follow", dave) != 1 || naming("app.bsky.graph.block", dave) != 1 {
+		t.Error("lifting bob and carol deleted a record naming someone else")
+	}
+}
+
 // TestAtprotoGraphByTheIndex: a follow or a block is found by the person the
 // records index keeps beside it, which its writing sets, so a new follow or a
 // block reads no record of the collection; a repository that came without the

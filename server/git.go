@@ -504,6 +504,74 @@ const git_offset_maximum = 10000
 // so tests can lower it.
 var git_push_commands_maximum = 50000
 
+// git_push_excess is the read failure of a push naming more references than
+// git_push_commands_maximum, before the rest of its commands are read.
+var git_push_excess = errors.New("push names too many references")
+
+// git_commands_reader hands a push's body on to the decoder, reading each
+// pkt-line's length before any of the line goes on, and fails the read of
+// the line past lines, so a push naming more references than a push may is
+// refused with the rest of its command list neither read nor decoded. The
+// first flush packet ends the list, and the pack after it passes untouched.
+// lines leaves room for the one shallow line a push may carry before its
+// commands, the decoded commands being counted exactly once decoded.
+type git_commands_reader struct {
+	reader  io.ReadCloser
+	lines   int
+	length  [4]byte
+	held    []byte
+	payload int
+	through bool
+	failure error
+}
+
+func (r *git_commands_reader) Read(p []byte) (int, error) {
+	if r.failure != nil {
+		return 0, r.failure
+	}
+	if len(r.held) > 0 {
+		n := copy(p, r.held)
+		r.held = r.held[n:]
+		return n, nil
+	}
+	if r.through || len(p) == 0 {
+		return r.reader.Read(p)
+	}
+	if r.payload > 0 {
+		n, err := r.reader.Read(p[:min(len(p), r.payload)])
+		r.payload -= n
+		return n, err
+	}
+	n, err := io.ReadFull(r.reader, r.length[:])
+	r.held = r.length[:n]
+	if err != nil {
+		// A body ending inside a length is the decoder's to refuse.
+		r.through = true
+		if n == 0 {
+			return 0, err
+		}
+		return r.Read(p)
+	}
+	length, failure := strconv.ParseUint(string(r.length[:]), 16, 16)
+	switch {
+	case failure != nil || length < 4:
+		// The flush packet ends the command list, and anything else short
+		// of a line is the decoder's to refuse.
+		r.through = true
+	case r.lines <= 0:
+		r.held, r.failure = nil, git_push_excess
+		return 0, r.failure
+	default:
+		r.lines--
+		r.payload = int(length) - 4
+	}
+	return r.Read(p)
+}
+
+func (r *git_commands_reader) Close() error {
+	return r.reader.Close()
+}
+
 // git_link_maximum is the longest symlink target the archive writer reads. A
 // symlink-mode blob can hold anything a pusher stores; a real target is under
 // PATH_MAX, so a longer one is skipped rather than read whole.
@@ -11964,15 +12032,20 @@ func git_receive_pack(c *gin.Context, repo_path string, reader io.ReadCloser, ow
 		defer storage_expire(owner.UID, time.Now())
 	}
 
-	// Decode the reference update request from the client
+	// Decode the reference update request from the client. Each command is
+	// judged, applied and recorded under the owner's push lock, and nothing
+	// else bounds how many a push names: one naming more is refused as its
+	// commands are read (git_commands_reader), and exactly once decoded.
 	req := packp.NewReferenceUpdateRequest()
-	if err := req.Decode(reader); err != nil {
+	if err := req.Decode(&git_commands_reader{reader: reader, lines: git_push_commands_maximum + 1}); errors.Is(err, git_push_excess) {
+		info("git_receive_pack: push to %s names over %d references", repo_path, git_push_commands_maximum)
+		c.String(http.StatusBadRequest, "A push may name at most %d references", git_push_commands_maximum) // i18n-ok: git protocol, read by the client not a person
+		return true
+	} else if err != nil {
 		info("git_receive_pack: failed to decode request for %s: %v", repo_path, err)
 		c.String(http.StatusBadRequest, "Failed to decode request: %v", err) // i18n-ok: git protocol, read by the client not a person
 		return true
 	}
-	// Each command is judged, applied and recorded under the owner's push
-	// lock, and nothing else bounds how many a push names.
 	if len(req.Commands) > git_push_commands_maximum {
 		info("git_receive_pack: push to %s names %d references, over %d", repo_path, len(req.Commands), git_push_commands_maximum)
 		c.String(http.StatusBadRequest, "A push may name at most %d references", git_push_commands_maximum) // i18n-ok: git protocol, read by the client not a person

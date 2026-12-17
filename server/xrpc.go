@@ -1183,8 +1183,16 @@ func xrpc_account_status(c *gin.Context) {
 	}
 	db := repository_database(s.user)
 	defer db.close()
+	// A count that cannot be read fails the answer, never reads as none.
+	failed := db == nil
 	count := func(sql string) int64 {
-		row, _ := db.row(sql, s.id)
+		if failed {
+			return 0
+		}
+		row, err := db.row(sql, s.id)
+		if err != nil {
+			failed = true
+		}
 		return row_int(row, "n")
 	}
 	r := repository_get(s.user, s.id)
@@ -1199,12 +1207,17 @@ func xrpc_account_status(c *gin.Context) {
 	records := count("select count(*) as n from records where account=?")
 	blobs := count("select count(*) as n from blobs where account=?")
 	expected := count("select count(distinct blob) as n from citations where account=?")
+	held := count("select count(*) as n from blocks where account=?")
+	if failed {
+		xrpc_fail(c, http.StatusInternalServerError, "InternalError", "The repository could not be read")
+		return
+	}
 	c.JSON(http.StatusOK, map[string]any{
 		"activated":          !atproto_deactivated(s.row),
 		"validDid":           strings.HasPrefix(s.did, "did:plc:"),
 		"repoCommit":         head,
 		"repoRev":            rev,
-		"repoBlocks":         count("select count(*) as n from blocks where account=?"),
+		"repoBlocks":         held,
 		"indexedRecords":     records,
 		"privateStateValues": 0,
 		"expectedBlobs":      max(expected, blobs),
@@ -1263,9 +1276,17 @@ func xrpc_missing_blobs(c *gin.Context) {
 	}
 	db := repository_database(s.user)
 	defer db.close()
+	if db == nil {
+		xrpc_fail(c, http.StatusInternalServerError, "InternalError", "The repository could not be read")
+		return
+	}
 	blobs := []any{}
 	limit := atproto_limit(c, 500, 1000)
-	rows, _ := db.rows("select c.blob, min(c.path) as path from citations c where c.account=? and c.blob>? and not exists (select 1 from blobs b where b.account=c.account and b.cid=c.blob) group by c.blob order by c.blob limit ?", s.id, c.Query("cursor"), limit)
+	rows, err := db.rows("select c.blob, min(c.path) as path from citations c where c.account=? and c.blob>? and not exists (select 1 from blobs b where b.account=c.account and b.cid=c.blob) group by c.blob order by c.blob limit ?", s.id, c.Query("cursor"), limit)
+	if err != nil {
+		xrpc_fail(c, http.StatusInternalServerError, "InternalError", "The repository could not be read")
+		return
+	}
 	last := ""
 	for _, row := range rows {
 		last = row_string(row, "blob")

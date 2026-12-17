@@ -324,6 +324,9 @@ func linked_store(user *User, kind string, profile *linked_profile, data map[str
 		}
 		return id
 	}()
+	if kind == "mastodon" {
+		mastodon_issued(user, id, data)
+	}
 	row, _ := db.row("select id, type, label, identifier, data, created, verified, enabled, \"default\", device from accounts where id=?", id)
 	if l := linked_from(user, row); l != nil && linked_held(kind) {
 		linked_stop(user.UID, id)
@@ -405,6 +408,8 @@ func linked_forget(ctx context.Context, l *linked) {
 		matrix_logout(ctx, l)
 	case "bluesky":
 		bluesky_forget(ctx, l)
+	case "mastodon":
+		mastodon_unlink(ctx, l)
 	}
 }
 

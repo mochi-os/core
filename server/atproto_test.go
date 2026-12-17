@@ -2909,6 +2909,92 @@ func TestAtprotoSubscribeHandshake(t *testing.T) {
 	}
 }
 
+// TestAtprotoSubscribeBounded: the stream holds at most
+// stream_subscribers_maximum subscriptions, stream_address_maximum of one
+// address and stream_site_maximum of one IPv6 /48; past any a subscription is
+// refused with 429 before its socket is accepted, and one that ends gives its
+// place back, once.
+func TestAtprotoSubscribeBounded(t *testing.T) {
+	create_atproto_test_env(t)
+	var releases []func()
+	t.Cleanup(func() {
+		for _, release := range releases {
+			release()
+		}
+	})
+	take := func(address string, site string) bool {
+		t.Helper()
+		release, admitted := stream_admit(address, site)
+		if admitted {
+			releases = append(releases, release)
+		}
+		return admitted
+	}
+	for range stream_address_maximum {
+		if !take("192.0.2.1", "") {
+			t.Fatal("CONTROL: a subscription under the bounds was refused")
+		}
+	}
+	if take("192.0.2.1", "") {
+		t.Error("THE POINT: an address's subscription past its bound was admitted")
+	}
+	// The /64s of one /48 each hold their own four, and the /48 its sixteen.
+	for i := range stream_site_maximum {
+		if !take(fmt.Sprintf("2001:db8:1:%x::/64", i/stream_address_maximum), "2001:db8:1::/48") {
+			t.Fatalf("CONTROL: the /48's subscription %d, under the bounds, was refused", i)
+		}
+	}
+	if take("2001:db8:1:ffff::/64", "2001:db8:1::/48") {
+		t.Error("THE POINT: a /48's subscription past its bound, from a /64 holding none, was admitted")
+	}
+	// The release of the first gives one place back, however often it runs.
+	releases[0]()
+	releases[0]()
+	if !take("192.0.2.1", "") || take("192.0.2.1", "") {
+		t.Error("THE POINT: a released place was not given back once")
+	}
+	admitted := func() int {
+		stream_lock.Lock()
+		defer stream_lock.Unlock()
+		return stream_admitted
+	}
+	for i := 0; admitted() < stream_subscribers_maximum; i++ {
+		if !take(fmt.Sprintf("198.51.%d.%d", i/250, i%250), "") {
+			t.Fatalf("CONTROL: subscription %d under the bounds was refused", admitted())
+		}
+	}
+	if take("203.0.113.9", "") {
+		t.Error("THE POINT: a subscription past the server's bound was admitted")
+	}
+
+	// The handler asks for its place before it accepts the socket.
+	for _, release := range releases {
+		release()
+	}
+	releases = nil
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, _ := gin.CreateTestContext(w)
+		c.Request = r
+		atproto_route(c)
+	}))
+	defer server.Close()
+	for range stream_address_maximum {
+		take("127.0.0.1", "")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	address := "ws" + strings.TrimPrefix(server.URL, "http") + "/xrpc/com.atproto.sync.subscribeRepos"
+	if _, response, err := websocket.Dial(ctx, address, &websocket.DialOptions{Host: "example.com"}); err == nil || response == nil || response.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("THE POINT: a subscription past the address's bound was not refused with 429: %v", err)
+	}
+	releases[0]()
+	conn, _, err := websocket.Dial(ctx, address, &websocket.DialOptions{Host: "example.com"})
+	if err != nil {
+		t.Fatalf("THE POINT: a subscription with a place free was refused: %v", err)
+	}
+	conn.Close(websocket.StatusNormalClosure, "")
+}
+
 // TestAtprotoSubscribeRepairs: a relay subscribing from the present has missed
 // what went before, so the accounts it lacks are looked for shortly after and
 // reach it on its subscription; one subscribing through another host has the

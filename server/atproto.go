@@ -1391,6 +1391,65 @@ var stream_lock sync.Mutex
 // subscribed through.
 var stream_subscribers = map[chan struct{}]string{}
 
+// stream_subscribers_maximum bounds the subscriptions to the stream held at
+// once, stream_address_maximum those of one address (an IPv6 one by its /64,
+// rate_limit_client_key) and stream_site_maximum those of one IPv6 /48
+// (rate_limit_site). subscribeRepos asks for no account, and each subscription
+// is a socket, a reader and a writer polling the stream for as long as its
+// subscriber holds it, given back by the in-flight count once accepted. A
+// relay holds one a host it crawls, so 256 leaves every relay of the network
+// room on each host served, four an address leaves a relay room to reconnect
+// while its last connection is not yet seen closed, and sixteen a /48 holds
+// one holder of 65,536 /64s to four addresses' worth, so no one client can
+// take every place.
+const (
+	stream_subscribers_maximum = 256
+	stream_address_maximum     = 4
+	stream_site_maximum        = 16
+)
+
+// stream_admitted counts the subscriptions admitted (stream_admit), and
+// stream_holders those of each address and each /48; under stream_lock.
+var (
+	stream_admitted int
+	stream_holders  = map[string]int{}
+)
+
+// stream_admit takes a place for a subscription from an address and the /48
+// it lies in ("" for IPv4), under the bounds above, before the socket is
+// accepted, so a refusal is an HTTP status. Answers the place's release, run
+// once however often it is called, or false when there is no place.
+func stream_admit(address string, site string) (func(), bool) {
+	stream_lock.Lock()
+	defer stream_lock.Unlock()
+	if stream_admitted >= stream_subscribers_maximum || stream_holders[address] >= stream_address_maximum || (site != "" && stream_holders[site] >= stream_site_maximum) {
+		return nil, false
+	}
+	// A /48 carries its length and an address or a /64 never does, so the
+	// two never share a count.
+	keys := []string{address}
+	if site != "" {
+		keys = append(keys, site)
+	}
+	stream_admitted++
+	for _, key := range keys {
+		stream_holders[key]++
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			stream_lock.Lock()
+			defer stream_lock.Unlock()
+			stream_admitted--
+			for _, key := range keys {
+				if stream_holders[key]--; stream_holders[key] <= 0 {
+					delete(stream_holders, key)
+				}
+			}
+		})
+	}, true
+}
+
 // stream_frame encodes an event for the wire.
 func stream_frame(kind string, body map[string]any) ([]byte, error) {
 	header, err := atdata.MarshalCBOR(map[string]any{"op": int64(1), "t": kind})
@@ -1569,6 +1628,12 @@ func atproto_subscribe(c *gin.Context) {
 	// event of another host as its cursor, whether that host shares the
 	// server.
 	ahead := max(stream_host_last(host), stream_clock())
+	release, admitted := stream_admit(rate_limit_client_key(c), rate_limit_site(c.RemoteIP()))
+	if !admitted {
+		atproto_error(c, http.StatusTooManyRequests, "RateLimitExceeded")
+		return
+	}
+	defer release()
 	ws, err := websocket.Accept(c.Writer, c.Request, &websocket.AcceptOptions{InsecureSkipVerify: true})
 	if err != nil {
 		return
@@ -2266,6 +2331,37 @@ func atproto_graph(user *User, account string, collection string, did string) (s
 	return row_string(row, "rkey"), nil
 }
 
+// atproto_graphs is every record of a graph collection the account holds
+// naming a person: the one atproto_graph finds first, then each other the
+// records index keeps beside the person, so an unfollow or an unblock lifts
+// them all where a client or an import wrote more than one. The caller holds
+// the repository's writer. A read that fails is its error, never no record.
+func atproto_graphs(user *User, account string, collection string, did string) ([]string, error) {
+	first, err := atproto_graph(user, account, collection, did)
+	if err != nil {
+		return nil, err
+	}
+	db := repository_database(user)
+	if db == nil {
+		return nil, fmt.Errorf("the user's networks.db could not be opened")
+	}
+	defer db.close()
+	rows, err := db.rows("select rkey from records where account=? and collection=? and subject=?", account, collection, did)
+	if err != nil {
+		return nil, err
+	}
+	var rkeys []string
+	if first != "" {
+		rkeys = append(rkeys, first)
+	}
+	for _, row := range rows {
+		if rkey := row_string(row, "rkey"); rkey != "" && rkey != first {
+			rkeys = append(rkeys, rkey)
+		}
+	}
+	return rkeys, nil
+}
+
 // atproto_follow follows a person as a hosted Bluesky account: a follow record,
 // and the following row the apps read, accepted at once since the network
 // has no acceptance. Following them again writes nothing. Answers the
@@ -2304,8 +2400,9 @@ func atproto_follow(ctx context.Context, user *User, row map[string]any, did str
 	return uri, nil
 }
 
-// atproto_unfollow deletes the follow record, found by the row before it goes,
-// and then the row.
+// atproto_unfollow deletes every follow record naming the person, found by
+// the row before it goes and by the records index (atproto_graphs), and then
+// the row.
 func atproto_unfollow(ctx context.Context, user *User, row map[string]any, did string) error {
 	if err := atproto_stopped(row); err != nil {
 		return err
@@ -2317,11 +2414,11 @@ func atproto_unfollow(ctx context.Context, user *User, row map[string]any, did s
 	if r == nil {
 		return fmt.Errorf("account has no repository")
 	}
-	rkey, err := atproto_graph(user, id, "app.bsky.graph.follow", did)
+	rkeys, err := atproto_graphs(user, id, "app.bsky.graph.follow", did)
 	if err != nil {
 		return err
 	}
-	if rkey != "" {
+	for _, rkey := range rkeys {
 		if _, err := repository_remove(ctx, r, "app.bsky.graph.follow", rkey, false); err != nil {
 			return err
 		}
@@ -2346,8 +2443,9 @@ func atproto_block(ctx context.Context, user *User, did string, on bool) {
 	}
 }
 
-// atproto_block_account writes or deletes one account's block record for a
-// person, under the repository's writer.
+// atproto_block_account writes one account's block record for a person, or
+// deletes every one naming them (atproto_graphs), under the repository's
+// writer.
 func atproto_block_account(ctx context.Context, user *User, id string, did string, on bool) error {
 	release := repository_lock(user, id)
 	defer release()
@@ -2355,17 +2453,24 @@ func atproto_block_account(ctx context.Context, user *User, id string, did strin
 	if r == nil {
 		return nil
 	}
+	if !on {
+		rkeys, err := atproto_graphs(user, id, "app.bsky.graph.block", did)
+		if err != nil {
+			return err
+		}
+		for _, rkey := range rkeys {
+			if _, err := repository_remove(ctx, r, "app.bsky.graph.block", rkey, false); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	rkey, err := atproto_graph(user, id, "app.bsky.graph.block", did)
-	if err != nil {
+	if err != nil || rkey != "" {
 		return err
 	}
-	switch {
-	case on && rkey == "":
-		record := map[string]any{"$type": "app.bsky.graph.block", "subject": did, "createdAt": time.Now().UTC().Format(time.RFC3339Nano)}
-		_, _, err = repository_write(ctx, r, "app.bsky.graph.block", repository_clock.Next().String(), record, false)
-	case !on && rkey != "":
-		_, err = repository_remove(ctx, r, "app.bsky.graph.block", rkey, false)
-	}
+	record := map[string]any{"$type": "app.bsky.graph.block", "subject": did, "createdAt": time.Now().UTC().Format(time.RFC3339Nano)}
+	_, _, err = repository_write(ctx, r, "app.bsky.graph.block", repository_clock.Next().String(), record, false)
 	return err
 }
 

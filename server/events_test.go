@@ -361,7 +361,8 @@ func TestEventNetworkClassesAddresses(t *testing.T) {
 	relay, _ := test_host(t)
 	class := func(address string) (string, bool) {
 		t.Helper()
-		return event_network(multiaddr.StringCast(address))
+		network, _, relayed := event_network(multiaddr.StringCast(address))
+		return network, relayed
 	}
 	same, relayed := class("/ip6/2001:db8:1:2::1/tcp/1443")
 	if same == "" || relayed {
@@ -390,7 +391,56 @@ func TestEventNetworkClassesAddresses(t *testing.T) {
 	}
 }
 
-// Both receive paths give a handler the class of the connection its event
+// The site an event handler reads names the IPv6 /48 an address lies in, so
+// the /64s of one /48 share it while each keeps its own network; it is keyed
+// apart from every network, a relayed connection's is its relay's, and IPv4
+// and an address with no IP have none.
+func TestEventSiteClassesSlash48(t *testing.T) {
+	event_network_test_secret(t)
+	relay, _ := test_host(t)
+	class := func(address string) (string, string, bool) {
+		t.Helper()
+		return event_network(multiaddr.StringCast(address))
+	}
+	network, site, _ := class("/ip6/2001:db8:1:2::1/tcp/1443")
+	if network == "" || site == "" {
+		t.Fatalf("CONTROL: a direct IPv6 connection was classed network %q site %q", network, site)
+	}
+	if len(site) != 32 || strings.Contains(site, "2001") {
+		t.Errorf("the site %q is not an opaque key", site)
+	}
+	other, shared, _ := class("/ip6/2001:db8:1:ffff::9/udp/443/quic-v1")
+	if shared != site {
+		t.Error("THE POINT: two /64s of one /48 were given different sites")
+	}
+	if other == network {
+		t.Error("CONTROL: two /64s of one /48 were given one network")
+	}
+	if _, apart, _ := class("/ip6/2001:db8:2:2::1/tcp/1443"); apart == site {
+		t.Error("THE POINT: two /48s were given one site")
+	}
+	// The /64 2001:db8:1:: and the /48 2001:db8:1:: hold the same bits; the
+	// length each carries keeps their keys apart.
+	if zero, _, _ := class("/ip6/2001:db8:1::1/tcp/1443"); zero == site {
+		t.Error("THE POINT: a /48's site equals the network of its first /64")
+	}
+	if _, four, _ := class("/ip4/192.0.2.1/tcp/1443"); four != "" {
+		t.Errorf("THE POINT: an IPv4 address was given site %q", four)
+	}
+	if _, mapped, _ := class("/ip6/::ffff:192.0.2.1/tcp/1443"); mapped != "" {
+		t.Errorf("an IPv4-mapped address was given site %q", mapped)
+	}
+	_, through, relayed := class("/ip6/2001:db8:7:1::7/tcp/1443/p2p/" + relay + "/p2p-circuit")
+	_, direct, _ := class("/ip6/2001:db8:7:2::9/tcp/9999")
+	if !relayed || through == "" || through != direct {
+		t.Errorf("THE POINT: a relayed connection was given site %q relayed %v, want its relay's /48 %q and relayed", through, relayed, direct)
+	}
+	if _, none, _ := class("/dns6/example.com/tcp/1443"); none != "" {
+		t.Errorf("an address with no IP was given site %q", none)
+	}
+}
+
+// Both receive paths give a handler the classes of the connection its event
 // came on: a message frame through its stream's Receiver, a stream open
 // through the stream's remote address.
 func TestEventNetworkReachesTheHandler(t *testing.T) {
@@ -400,14 +450,21 @@ func TestEventNetworkReachesTheHandler(t *testing.T) {
 	event_network_test_secret(t)
 	heard := make(chan *Event, 2)
 	test_service(t, "networktest", "arrive", func(e *Event) { heard <- e })
-	want, _ := event_network(multiaddr.StringCast("/ip4/192.0.2.9/tcp/1443"))
+	const address = "/ip6/2001:db8:9:1::9/tcp/1443"
+	want, site, _ := event_network(multiaddr.StringCast(address))
+	if want == "" || site == "" {
+		t.Fatalf("CONTROL: the address was classed network %q site %q", want, site)
+	}
 
-	r := &Receiver{peer: "12D3KooWNetwork", replies: make(chan *Frame, 4), claimed: map[string]bool{}, network: want, relayed: true}
+	r := &Receiver{peer: "12D3KooWNetwork", replies: make(chan *Frame, 4), claimed: map[string]bool{}, network: want, site: site, relayed: true}
 	r.dispatch_message(&Frame{Type: frame_type_message, ID: uid(), Service: "networktest", Event: "arrive"})
 	select {
 	case e := <-heard:
 		if event_header(t, e, "network") != want || event_header(t, e, "relayed") != "1" {
 			t.Errorf("THE POINT: a message's handler read network %q relayed %q, want %q and 1", event_header(t, e, "network"), event_header(t, e, "relayed"), want)
+		}
+		if event_header(t, e, "site") != site {
+			t.Errorf("THE POINT: a message's handler read site %q, want %q", event_header(t, e, "site"), site)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the message was not delivered")
@@ -415,7 +472,7 @@ func TestEventNetworkReachesTheHandler(t *testing.T) {
 
 	opened, answering := yamux_pair(t)
 	st := stream_rw(answering, answering)
-	st.remote = "/ip4/192.0.2.9/tcp/1443"
+	st.remote = address
 	go stream_dispatch(st, &Frame{Type: frame_type_open, ID: uid(), Service: "networktest", Event: "arrive"}, nil, "", "12D3KooWNetwork")
 	s := stream_rw(opened, opened)
 	t.Cleanup(s.close)
@@ -427,10 +484,15 @@ func TestEventNetworkReachesTheHandler(t *testing.T) {
 		if event_header(t, e, "network") != want || event_header(t, e, "relayed") != "" {
 			t.Errorf("THE POINT: a stream's handler read network %q relayed %q, want %q and \"\"", event_header(t, e, "network"), event_header(t, e, "relayed"), want)
 		}
+		if event_header(t, e, "site") != site {
+			t.Errorf("THE POINT: a stream's handler read site %q, want %q", event_header(t, e, "site"), site)
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the stream's event was not delivered")
 	}
-	if header := event_header(t, &Event{}, "network"); header != "" {
-		t.Errorf("an event from no connection read network %q", header)
+	for _, name := range []string{"network", "site"} {
+		if header := event_header(t, &Event{}, name); header != "" {
+			t.Errorf("an event from no connection read %s %q", name, header)
+		}
 	}
 }

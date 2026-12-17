@@ -1085,3 +1085,65 @@ func TestPushNamesAtMostSoManyReferences(t *testing.T) {
 		t.Error("THE POINT: a push over the bound moved a reference")
 	}
 }
+
+// push_counted is a push's body counting the bytes read of it.
+type push_counted struct {
+	reader io.Reader
+	read   int
+}
+
+func (c *push_counted) Read(p []byte) (int, error) {
+	n, err := c.reader.Read(p)
+	c.read += n
+	return n, err
+}
+
+// TestPushRefusedAsCommandsAreRead: a push naming more references than a
+// push may is refused once the line past the bound is reached, the rest of
+// its command list left unread, where decoding it whole first held every
+// command in memory, bounded only by the request's size.
+func TestPushRefusedAsCommandsAreRead(t *testing.T) {
+	user, _ := create_git_test_env(t)
+	if err := git_init(user, test_app, "counted"); err != nil {
+		t.Fatalf("git_init: %v", err)
+	}
+	saved := git_push_commands_maximum
+	git_push_commands_maximum = 3
+	t.Cleanup(func() { git_push_commands_maximum = saved })
+	hash := push_object(t, user, "counted", []byte("counted"))
+	send := func(names int) (*httptest.ResponseRecorder, int, int) {
+		t.Helper()
+		request := packp.NewReferenceUpdateRequest()
+		request.Capabilities.Set(capability.ReportStatus)
+		for i := range names {
+			request.Commands = append(request.Commands, &packp.Command{Name: plumbing.NewBranchReferenceName(fmt.Sprintf("r%d", i)), Old: plumbing.ZeroHash, New: hash})
+		}
+		request.Packfile = io.NopCloser(bytes.NewReader(push_pack(t)))
+		var body bytes.Buffer
+		if err := request.Encode(&body); err != nil {
+			t.Fatal(err)
+		}
+		size := body.Len()
+		counted := &push_counted{reader: &body}
+		recorder := httptest.NewRecorder()
+		context, _ := gin.CreateTestContext(recorder)
+		context.Request = httptest.NewRequest("POST", "/", nil)
+		git_receive_pack(context, git_repo_path(user, test_app, "counted"), io.NopCloser(counted), user, user, 1<<20)
+		return recorder, counted.read, size
+	}
+	if recorder, read, size := send(3); recorder.Code != http.StatusOK || read != size {
+		t.Fatalf("CONTROL: a push of three references over a bound of three answered %d, read %d of %d bytes: %s", recorder.Code, read, size, recorder.Body.String())
+	}
+	recorder, read, size := send(1000)
+	if recorder.Code != http.StatusBadRequest || !strings.Contains(recorder.Body.String(), "at most 3 references") {
+		t.Errorf("THE POINT: a push of a thousand references over a bound of three answered %d: %s", recorder.Code, recorder.Body.String())
+	}
+	// Four lines (the bound and a shallow line's room) and the length of
+	// the fifth, each line about a hundred bytes.
+	if read > 1024 {
+		t.Errorf("THE POINT: a push over the bound was read for %d of its %d bytes before it was refused", read, size)
+	}
+	if _, err := push_store(t, user, "counted").Reference(plumbing.NewBranchReferenceName("r3")); err == nil {
+		t.Error("THE POINT: a push over the bound moved a reference")
+	}
+}

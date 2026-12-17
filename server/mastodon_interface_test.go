@@ -442,6 +442,74 @@ func TestMastodonStreamFediverseOff(t *testing.T) {
 	}
 }
 
+// TestMastodonStreamsBounded: one token holds at most
+// mastodon_token_connections_maximum streaming connections and one user
+// mastodon_user_connections_maximum across their tokens; past either a
+// websocket or an event stream is refused with 429 before it is accepted, and
+// a connection that ends gives its place back.
+func TestMastodonStreamsBounded(t *testing.T) {
+	alice, _ := create_mastodon_test_env(t)
+	server := mastodon_stream_server(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	dial := func(token string) (*websocket.Conn, int) {
+		t.Helper()
+		ws, response, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/api/v1/streaming?access_token="+url.QueryEscape(token), nil)
+		if err != nil {
+			if response == nil {
+				t.Fatalf("dialling: %v", err)
+			}
+			return nil, response.StatusCode
+		}
+		t.Cleanup(func() { ws.CloseNow() })
+		return ws, http.StatusSwitchingProtocols
+	}
+	held := func() int {
+		return len(mastodon_streams_of(alice.UID))
+	}
+
+	var first []*websocket.Conn
+	for i := range mastodon_user_connections_maximum / mastodon_token_connections_maximum {
+		token := mastodon_token(t, alice, "read write")
+		for range mastodon_token_connections_maximum {
+			ws, status := dial(token)
+			if status != http.StatusSwitchingProtocols {
+				t.Fatalf("CONTROL: a connection under the bounds was refused: %d", status)
+			}
+			if i == 0 {
+				first = append(first, ws)
+			}
+		}
+		if i == 0 {
+			if _, status := dial(token); status != http.StatusTooManyRequests {
+				t.Errorf("THE POINT: a token's connection past its bound = %d, want 429", status)
+			}
+			events, err := http.Get(server.URL + "/api/v1/streaming/user?access_token=" + url.QueryEscape(token))
+			if err != nil {
+				t.Fatal(err)
+			}
+			events.Body.Close()
+			if events.StatusCode != http.StatusTooManyRequests {
+				t.Errorf("THE POINT: a token's event stream past its bound = %d, want 429", events.StatusCode)
+			}
+		}
+	}
+	if n := held(); n != mastodon_user_connections_maximum {
+		t.Fatalf("CONTROL: %d connections held, want %d", n, mastodon_user_connections_maximum)
+	}
+	another := mastodon_token(t, alice, "read write")
+	if _, status := dial(another); status != http.StatusTooManyRequests {
+		t.Errorf("THE POINT: a user's connection past their bound, on a token holding none = %d, want 429", status)
+	}
+
+	first[0].CloseNow()
+	for deadline := time.Now().Add(5 * time.Second); held() >= mastodon_user_connections_maximum && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+	}
+	if _, status := dial(another); status != http.StatusSwitchingProtocols {
+		t.Errorf("THE POINT: a connection after one ended was refused: %d", status)
+	}
+}
+
 // TestMastodonStreamScopes: notifications reach a stream only where its token
 // reads them, as their route needs; the notifications stream is refused to a
 // token without, and the timelines to one reading notifications alone.

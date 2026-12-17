@@ -4606,6 +4606,67 @@ func TestRoomsThroughAsksTheRoomFirst(t *testing.T) {
 	}
 }
 
+// TestRoomsInvitationFirstSeenShown: of two servers' invitations to a room no
+// one here is in, a sync shows the one first seen, its sender and the state
+// it carries, and a leave built here alone follows it, so a later invitation
+// from a stranger's server, which may name any room, changes neither.
+func TestRoomsInvitationFirstSeenShown(t *testing.T) {
+	_, root := create_clients_test_env(t)
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	stranger := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	// The genuine sender sorts after the stranger's, so the order of first
+	// sight alone puts the genuine invitation first.
+	genuine, mallory, invitee := r.user("zoe"), stranger.user("mallory"), "@root:example.com"
+	room := "!shown:" + string(r.name)
+	invite := func(remote *matrix_remote, sender string, prior string) gomatrixserverlib.PDU {
+		t.Helper()
+		proto := gomatrixserverlib.ProtoEvent{SenderID: sender, RoomID: room, Type: spec.MRoomMember, StateKey: &invitee, PrevEvents: []string{prior}, AuthEvents: []string{prior}, Depth: 5}
+		proto.SetContent(map[string]any{"membership": spec.Invite})
+		event, err := remote.version.NewEventBuilderFromProtoEvent(&proto).Build(time.Now(), remote.name, remote.key, remote.private)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return event
+	}
+	first, later := invite(r, genuine, "$genuine"), invite(stranger, mallory, "$forged")
+	keep := func(event gomatrixserverlib.PDU, sender string, name string, created int64) {
+		t.Helper()
+		state := json_encode([]any{map[string]any{"type": spec.MRoomName, "state_key": "", "sender": sender, "content": map[string]any{"name": name}}})
+		if err := rooms_invite_keep(room, invitee, "10", sender, string(event.JSON()), state); err != nil {
+			t.Fatalf("CONTROL: %s's invitation not kept: %v", sender, err)
+		}
+		networks_database().exec("update invites set created=? where room=? and user=? and sender=?", created, room, invitee, sender)
+	}
+	keep(first, genuine, "Genuine", 100)
+	keep(later, mallory, "Forged", 200)
+
+	user := user_held(root.UID)
+	h := matrix_hosted_of(user, account_hosted_get(user, "m2"))
+	if h == nil {
+		t.Fatal("CONTROL: no Matrix account")
+	}
+	shown := sync_invited(&clients_session{user: user, h: h}, room, sync_position{}, sync_position{}, true)
+	state, _ := shown["invite_state"].(map[string]any)
+	events, _ := state["events"].([]any)
+	if len(events) != 2 {
+		t.Fatalf("CONTROL: the invitation shown = %v", shown)
+	}
+	name, _ := events[0].(map[string]any)
+	content, _ := name["content"].(map[string]any)
+	sent, _ := events[1].(map[string]any)
+	if content["name"] != "Genuine" || sent["sender"] != genuine {
+		t.Errorf("THE POINT: the invitation shown names the room %v, from %v; want the first seen, %q from %s", content["name"], sent["sender"], "Genuine", genuine)
+	}
+
+	leave := rooms_outofband(invitee, room, map[string]any{"membership": spec.Leave})
+	if leave == nil {
+		t.Fatal("CONTROL: no leave built")
+	}
+	if prior := leave.PrevEventIDs(); !slices.Equal(prior, []string{first.EventID()}) || !slices.Contains(leave.AuthEventIDs(), "$genuine") || slices.Contains(leave.AuthEventIDs(), "$forged") {
+		t.Errorf("THE POINT: the leave built here follows %v, authorised by %v; want the first seen invitation %s", prior, leave.AuthEventIDs(), first.EventID())
+	}
+}
+
 // TestRoomsInvitesBounded: a user's invitations to rooms no one here is in
 // are bounded across the rooms, and those from one server within that, and a
 // new one is never refused. A server past its share puts out its own oldest,

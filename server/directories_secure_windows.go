@@ -3197,14 +3197,16 @@ func directories_expel(entry windows.Handle, name string, alien *directories_ali
 // may still be changed by the account that made it: a file read through a
 // handle of its own sharing reading alone, so no process writes to it as it
 // is copied (directories_frozen); a directory made again, with each regular
-// file in it copied so and each directory in it made again, however deep. It
-// returns the copy's path, empty when there is none, as once what is left of
-// directories_frozen_maximum covers not one entry, when nothing is opened;
-// held, a file another process held open for writing, of which there is then
-// no copy; and partial, a directory's copy that lacks something it held: a
-// file another process held open for writing, one that could not be read or
-// copied, what is neither a regular file nor a directory, as a link or a
-// junction is, which is never followed, or what lay past the maximum.
+// file in it copied so and each directory in it made again, to
+// directories_frozen_depth levels below. It returns the copy's path, empty
+// when there is none, as once what is left of directories_frozen_maximum
+// covers not one entry, when nothing is opened; held, a file another process
+// held open for writing, of which there is then no copy; and partial, a
+// directory's copy that lacks something it held: a file another process held
+// open for writing, one that could not be read or copied, what is neither a
+// regular file nor a directory, as a link or a junction is, which is never
+// followed, or what lay past the maximum or deeper than
+// directories_frozen_depth.
 func directories_freeze(handle windows.Handle, place, name string, directory bool, trust *directories_trust) (string, bool, bool) {
 	if directories_frozen_maximum-trust.frozen < directories_frozen_entry {
 		return "", false, false
@@ -3234,18 +3236,30 @@ func directories_freeze(handle windows.Handle, place, name string, directory boo
 	if !made {
 		return "", false, false
 	}
-	return destination, false, directories_frozen_tree(source, directories_join(place, name), duplicate, destination, trust)
+	return destination, false, directories_frozen_tree(source, directories_join(place, name), duplicate, destination, 0, trust)
 }
 
+// directories_frozen_depth bounds how many directories deep below what was
+// moved its copy goes (directories_frozen_tree). Each level the copy is in
+// holds three handles open, its listing, the directory and its copy, and
+// names a longer path, so a tree planted as deep as
+// directories_frozen_maximum's entries reach would hold hundreds of
+// thousands of handles and paths of gigabytes between them; however deep a
+// tree, a copy holds at most so many. What lies deeper is not copied, the
+// copy said to lack it. The server's own trees are a few levels deep.
+const directories_frozen_depth = 64
+
 // directories_frozen_tree copies what source, a directory open at path,
-// holds into duplicate, the directory made for it at destination, as
-// directories_freeze says, and reports whether the copy lacks anything it
-// holds. It reads source a batch at a time (directories_batch), never holding
-// a listing whole, and charges each entry before anything of it is opened
-// (directories_frozen_charge). A stop the server is told of ends it, as does
-// what is left of directories_frozen_maximum covering not one more entry, the
-// copy lacking what was not reached.
-func directories_frozen_tree(source windows.Handle, path string, duplicate windows.Handle, destination string, trust *directories_trust) bool {
+// depth directories below what was moved, holds into duplicate, the
+// directory made for it at destination, as directories_freeze says, and
+// reports whether the copy lacks anything it holds. It reads source a batch
+// at a time (directories_batch), never holding a listing whole, and charges
+// each entry before anything of it is opened (directories_frozen_charge). A
+// stop the server is told of ends it, as does what is left of
+// directories_frozen_maximum covering not one more entry, the copy lacking
+// what was not reached, and a directory past directories_frozen_depth is not
+// opened.
+func directories_frozen_tree(source windows.Handle, path string, duplicate windows.Handle, destination string, depth int, trust *directories_trust) bool {
 	listing, err := directories_again(source, directories_reading|windows.FILE_LIST_DIRECTORY, directories_sharing)
 	if err != nil {
 		return true
@@ -3268,6 +3282,8 @@ func directories_frozen_tree(source windows.Handle, path string, duplicate windo
 			switch {
 			case entry.attributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0:
 				partial = true
+			case entry.attributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 && depth >= directories_frozen_depth:
+				partial = true
 			case entry.attributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0:
 				child, err := directories_relative(source, entry.name, directories_reading, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE)
 				if err != nil {
@@ -3289,7 +3305,7 @@ func directories_frozen_tree(source windows.Handle, path string, duplicate windo
 					partial = true
 					continue
 				}
-				if directories_frozen_tree(child, inner, made, copied, trust) {
+				if directories_frozen_tree(child, inner, made, copied, depth+1, trust) {
 					partial = true
 				}
 				windows.CloseHandle(made)

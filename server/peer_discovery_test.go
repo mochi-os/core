@@ -41,7 +41,7 @@ func setup_peer_discovery_test(t *testing.T) {
 
 	pdb := db_open("db/peers.db")
 	pdb.exec("create table if not exists peers ( id text not null, address text not null, updated integer not null, success integer not null default 0, failure integer not null default 0, primary key ( id, address ) )")
-	pdb.exec("create table if not exists records ( id text not null primary key, record blob not null, sequence integer not null, updated integer not null )")
+	pdb.exec(peer_records_schema)
 
 	peer_registry_isolate(t)
 }
@@ -1157,7 +1157,7 @@ func TestPeerWritesSurviveADatabaseFault(t *testing.T) {
 		"peers_prune":             func() { peers_prune() },
 		"peer_names_save":         func() { peer_names_save(id) },
 		"peer_names_sweep":        func() { peer_names_sweep(now()) },
-		"peer_record_save":        func() { peer_record_save(id, []byte("record"), 1) },
+		"peer_record_save":        func() { peer_record_save(id, []byte("record"), 1, 0) },
 		"peer_records_sweep":      func() { peer_records_sweep(now()) },
 	} {
 		func() {

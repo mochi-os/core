@@ -649,10 +649,12 @@ func sync_summary(room string, user string) map[string]any {
 }
 
 // sync_invited is an invitation's part of a sync where it is new: the
-// invitation and the state it shows of the room, the latest where several
-// servers invited the user.
+// invitation and the state it shows of the room, the one first seen where
+// several servers invited the user, as a join asks their servers in that
+// order (rooms_through), so a later invitation from anyone who knows the
+// room's id never changes how it is shown.
 func sync_invited(s *clients_session, room string, from sync_position, next sync_position, initial bool) map[string]any {
-	if row, _ := networks_database().row("select body, state from invites where room=? and user=? order by created desc limit 1", room, s.h.address); row != nil {
+	if row, _ := networks_database().row("select body, state from invites where room=? and user=? order by created, sender limit 1", room, s.h.address); row != nil {
 		// Its position is the invitation's in the user's own order of them.
 		pending, _ := s.database().row("select position from pending where room=? and user=?", room, s.h.address)
 		if !initial && row_int(pending, "position") <= from.invites {

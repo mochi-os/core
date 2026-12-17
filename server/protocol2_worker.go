@@ -80,9 +80,10 @@ type worker_frame struct {
 	reply  reply_target
 	marked bool
 	task   func()
-	// The address class of the connection the frame arrived on
+	// The address classes of the connection the frame arrived on
 	// (event_network), "" for a self-loop.
 	network string
+	site    string
 	relayed bool
 }
 
@@ -357,6 +358,7 @@ func (w *app_worker) handle(wf *worker_frame) {
 		stream:          frame_segment_stream(f.Data),
 		user:            wf.user,
 		network:         wf.network,
+		site:            wf.site,
 		relayed:         wf.relayed,
 	}
 

@@ -3325,7 +3325,8 @@ func rooms_pin(answered gomatrixserverlib.RoomVersion, proto *gomatrixserverlib.
 // rooms_outofband is a user's leave of a room this server is not in, built
 // here alone for their syncs where no server in the room will take it: after
 // their invitation and authorised as it was, as Synapse builds one, else
-// after nothing. It goes nowhere.
+// after nothing. Of several servers' invitations it follows the one first
+// seen, the one their syncs show (sync_invited). It goes nowhere.
 func rooms_outofband(user string, room string, content map[string]any) gomatrixserverlib.PDU {
 	leaving, err := spec.NewUserID(user, true)
 	if err != nil {
@@ -3337,7 +3338,7 @@ func rooms_outofband(user string, room string, content map[string]any) gomatrixs
 	}
 	version := rooms_version(room)
 	proto := gomatrixserverlib.ProtoEvent{SenderID: user, RoomID: room, Type: spec.MRoomMember, StateKey: &user, PrevEvents: []string{}, AuthEvents: []string{}, Depth: 1}
-	if row, _ := networks_database().row("select version, body from invites where room=? and user=? order by created desc limit 1", room, user); row != nil {
+	if row, _ := networks_database().row("select version, body from invites where room=? and user=? order by created, sender limit 1", room, user); row != nil {
 		if invited, err := gomatrixserverlib.GetRoomVersion(gomatrixserverlib.RoomVersion(row_string(row, "version"))); err == nil {
 			version = invited
 			// The first two versions name events by reference, which an

@@ -569,9 +569,9 @@ func TestSystemUpgrade7KeepsSubscriptions(t *testing.T) {
 	}
 }
 
-// TestBroadcastReceivedExpires is #67: positions and touches nothing has
-// stamped for the log's hard cap go on the hourly pass; those stamped since
-// stay.
+// TestBroadcastReceivedExpires is #67: positions nothing has stamped for the
+// log's hard cap, and touches nothing has stamped for broadcast_touch_kept,
+// go on the hourly pass; those stamped since stay.
 func TestBroadcastReceivedExpires(t *testing.T) {
 	setup_replication_test(t)
 	rel := "users/u-expire/appA/app.db"
@@ -580,7 +580,7 @@ func TestBroadcastReceivedExpires(t *testing.T) {
 	}
 	db := test_system_database(rel)
 	stale := now() - broadcast_log_age_maximum - 60
-	db.exec("insert into received (sender, entity, key, last, seen) values ('peer', 'gone', 'gone', 4, ?), ('peer', 'live', 'live', 4, ?), ('', '', 'gone', 0, ?), ('', '', 'live', 0, ?), ('peer', 'never', 'chat', 2, 0)", stale, now(), stale, now())
+	db.exec("insert into received (sender, entity, key, last, seen) values ('peer', 'gone', 'gone', 4, ?), ('peer', 'live', 'live', 4, ?), ('', '', 'gone', 0, ?), ('', '', 'held', 0, ?), ('', '', 'live', 0, ?), ('peer', 'never', 'chat', 2, 0)", stale, now(), now()-broadcast_touch_kept-60, stale, now())
 	db.close()
 
 	broadcast_pending_gc(false)
@@ -589,7 +589,7 @@ func TestBroadcastReceivedExpires(t *testing.T) {
 	for _, row := range []struct {
 		sender, entity, key string
 		want                bool
-	}{{"peer", "gone", "gone", false}, {"peer", "live", "live", true}, {"", "", "gone", false}, {"", "", "live", true}, {"peer", "never", "chat", false}} {
+	}{{"peer", "gone", "gone", false}, {"peer", "live", "live", true}, {"", "", "gone", false}, {"", "", "held", true}, {"", "", "live", true}, {"peer", "never", "chat", false}} {
 		if got := broadcast_received_anchored(db, row.sender, row.entity, row.key); got != row.want {
 			t.Errorf("THE POINT: position (%q, %q, %q) kept=%v after the hourly pass, want %v", row.sender, row.entity, row.key, got, row.want)
 		}
@@ -732,5 +732,111 @@ func TestBroadcastRefusedFreshStreamAsksNothing(t *testing.T) {
 	}
 	if !inflight("fresh") {
 		t.Error("a fresh stream whose event was held asked no resync")
+	}
+}
+
+// TestBroadcastTouchOutlivesItsStream: a key the app touched once, as it
+// subscribed, keeps its own stream however long after the touch the stream
+// keeps arriving, each kept advance renewing the touch at most once a day
+// and with the stamp its position has, and through a silence past a
+// position's life: the position goes, and the stream comes back kept. A touch
+// neither the app nor its stream has stamped for broadcast_touch_kept goes.
+func TestBroadcastTouchOutlivesItsStream(t *testing.T) {
+	setup_replication_test(t)
+	t.Cleanup(broadcast_acknowledge_reset_for_test)
+	db := test_system_database("db/touch.db")
+	defer db.close()
+	const day = int64(86400)
+	touch := func() int64 {
+		return db.integer64("select coalesce(max(seen), -1) from received where sender='' and entity='' and key='feed'")
+	}
+	kept := func() bool {
+		found, _ := db.exists("select 1 from received where sender='host' and entity='feed' and key='feed' and kept<>0")
+		return found
+	}
+
+	// Subscribed seventy days ago; the stream arrived until forty days ago.
+	broadcast_touch_local(db, "feed")
+	broadcast_advance_local_simple(db, "host", "feed", "feed", 1)
+	db.exec("update received set seen=seen-? where key='feed'", 70*day)
+	broadcast_advance_local_simple(db, "host", "feed", "feed", 2)
+	if stamp := touch(); stamp != broadcast_seen_get(db, "feed") {
+		t.Errorf("THE POINT: a kept advance stamped the touch %d, want its position's stamp %d", stamp, broadcast_seen_get(db, "feed"))
+	}
+	db.exec("update received set seen=seen-3600 where sender='' and key='feed'")
+	stamp := touch()
+	broadcast_advance_local_simple(db, "host", "feed", "feed", 3)
+	if touch() != stamp {
+		t.Errorf("a touch renewed an hour before was written again: %d, was %d", touch(), stamp)
+	}
+	db.exec("update received set seen=seen-? where key='feed'", 40*day)
+
+	broadcast_received_expire(db)
+	if broadcast_received_anchored(db, "host", "feed", "feed") {
+		t.Fatal("CONTROL: a position silent past its life was not expired")
+	}
+	if touch() < 0 {
+		t.Error("THE POINT: the touch of a stream silent forty days went with its position")
+	}
+	broadcast_advance_local_simple(db, "host", "feed", "feed", 9)
+	if !kept() {
+		t.Error("THE POINT: the stream came back after forty days' silence not kept")
+	}
+
+	// Neither the app nor the stream stamping it past broadcast_touch_kept,
+	// the touch goes.
+	db.exec("update received set seen=seen-? where key='feed'", broadcast_touch_kept+day)
+	broadcast_received_expire(db)
+	if stamp := touch(); stamp >= 0 {
+		t.Errorf("a touch stamped longer ago than broadcast_touch_kept was kept: %d", stamp)
+	}
+}
+
+// TestBroadcastReceivedPeerTotal: a peer's bound counts every position it
+// holds, those kept with the rest, reading those not kept from held and
+// counting only those kept, never walking the positions not kept that a peer
+// adds by naming new keys.
+func TestBroadcastReceivedPeerTotal(t *testing.T) {
+	setup_replication_test(t)
+	t.Cleanup(broadcast_acknowledge_reset_for_test)
+	db := test_system_database("db/total.db")
+	defer db.close()
+	broadcast_received_fill(t, db, "host", broadcast_received_streams_maximum-2)
+	broadcast_touch_local(db, "feed")
+	broadcast_advance_local_simple(db, "host", "feed", "feed", 1)
+
+	broadcast_advance_local_simple(db, "host", "sender", "last", 1)
+	if !broadcast_received_anchored(db, "host", "sender", "last") {
+		t.Fatal("CONTROL: a peer one short of its bound was refused a position")
+	}
+	broadcast_advance_local_simple(db, "host", "sender", "past", 1)
+	if broadcast_received_anchored(db, "host", "sender", "past") {
+		t.Error("THE POINT: a peer holding its bound, one of its positions kept, was given another")
+	}
+
+	// What held says the peer holds is what the bound reads.
+	broadcast_advance_local_simple(db, "other", "sender", "first", 1)
+	db.exec("update held set positions=? where sender='other'", broadcast_received_streams_maximum)
+	broadcast_advance_local_simple(db, "other", "sender", "second", 1)
+	if broadcast_received_anchored(db, "other", "sender", "second") {
+		t.Error("THE POINT: a peer's bound was not read from held")
+	}
+
+	rows, err := db.rows("explain query plan "+broadcast_received_peer_total, "host", "host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	searched := 0
+	for _, row := range rows {
+		detail := row_string(row, "detail")
+		if strings.HasPrefix(detail, "SCAN held") || strings.HasPrefix(detail, "SCAN received") || (strings.Contains(detail, " received ") && !strings.Contains(detail, "kept>?")) {
+			t.Errorf("THE POINT: a peer's bound walks its positions not kept: %s", detail)
+		}
+		if strings.HasPrefix(detail, "SEARCH held") || strings.HasPrefix(detail, "SEARCH received") {
+			searched++
+		}
+	}
+	if searched != 2 {
+		t.Errorf("CONTROL: a peer's bound searches held and received %d times, want once each: %v", searched, rows)
 	}
 }

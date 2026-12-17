@@ -62,6 +62,11 @@ func test_signed_record(t *testing.T, key p2p_crypto.PrivKey, id string, address
 	return base64.StdEncoding.EncodeToString(data)
 }
 
+// test_expires is the Expires an announcement sent now carries.
+func test_expires() int64 {
+	return now() + pubsub_expires_ttl
+}
+
 func peer_stored_addresses(id string) []string {
 	peers_lock.Lock()
 	defer peers_lock.Unlock()
@@ -74,7 +79,7 @@ func TestPeerRecordRoundTrip(t *testing.T) {
 	id, key := test_host(t)
 	encoded := test_signed_record(t, key, id, []string{"/ip4/192.0.2.10/tcp/1443", "/ip4/192.0.2.10/udp/1443/quic-v1"}, 100)
 
-	if !peer_record_apply(id, encoded, id) {
+	if !peer_record_apply(id, encoded, id, test_expires()) {
 		t.Fatal("valid record rejected")
 	}
 	addresses := peer_stored_addresses(id)
@@ -102,7 +107,7 @@ func TestPeerRecordRejectsWrongOrigin(t *testing.T) {
 	b, _ := test_host(t)
 	encoded := test_signed_record(t, akey, a, []string{"/ip4/192.0.2.20/tcp/1443"}, 1)
 
-	if peer_record_apply(b, encoded, b) {
+	if peer_record_apply(b, encoded, b, test_expires()) {
 		t.Error("record for A applied under origin B")
 	}
 }
@@ -127,7 +132,7 @@ func TestPeerRecordRejectsForgedKey(t *testing.T) {
 	data, _ := env.Marshal()
 	encoded := base64.StdEncoding.EncodeToString(data)
 
-	if peer_record_apply(victim, encoded, victim) {
+	if peer_record_apply(victim, encoded, victim, test_expires()) {
 		t.Error("record signed by the wrong key was accepted")
 	}
 }
@@ -138,16 +143,16 @@ func TestPeerRecordReplayRejected(t *testing.T) {
 
 	id, key := test_host(t)
 
-	if !peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.30/tcp/1443"}, 100), id) {
+	if !peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.30/tcp/1443"}, 100), id, test_expires()) {
 		t.Fatal("first record rejected")
 	}
-	if peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.31/tcp/1443"}, 100), id) {
+	if peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.31/tcp/1443"}, 100), id, test_expires()+1) {
 		t.Error("same-sequence replay accepted")
 	}
-	if peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.32/tcp/1443"}, 50), id) {
+	if peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.32/tcp/1443"}, 50), id, test_expires()+2) {
 		t.Error("older-sequence rollback accepted")
 	}
-	if !peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.33/tcp/1443"}, 101), id) {
+	if !peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.33/tcp/1443"}, 101), id, test_expires()+3) {
 		t.Error("newer sequence rejected")
 	}
 }
@@ -157,7 +162,7 @@ func TestPeerRecordRejectsGarbage(t *testing.T) {
 
 	id, _ := test_host(t)
 	for _, bad := range []string{"", "not base64 !!!", base64.StdEncoding.EncodeToString([]byte("random bytes not an envelope"))} {
-		if peer_record_apply(id, bad, id) {
+		if peer_record_apply(id, bad, id, test_expires()) {
 			t.Errorf("garbage %q accepted", bad)
 		}
 	}
@@ -200,7 +205,7 @@ func TestPeerRecordsLoad(t *testing.T) {
 	setup_peer_discovery_test(t)
 
 	id, key := test_host(t)
-	if !peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.50/tcp/1443"}, 200), id) {
+	if !peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.50/tcp/1443"}, 200), id, test_expires()) {
 		t.Fatal("record rejected")
 	}
 
@@ -210,7 +215,7 @@ func TestPeerRecordsLoad(t *testing.T) {
 	peer_records_lock.Unlock()
 	peer_records_load()
 
-	if peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.51/tcp/1443"}, 150), id) {
+	if peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.51/tcp/1443"}, 150), id, test_expires()+1) {
 		t.Error("rollback accepted after reload — sequence not persisted")
 	}
 }
@@ -309,7 +314,7 @@ func TestPeerRequestEventRelaysThirdParty(t *testing.T) {
 	subject, subject_key := test_host(t)
 	asker, _ := test_host(t)
 	encoded := test_signed_record(t, subject_key, subject, []string{"/ip4/192.0.2.90/tcp/1443"}, 1)
-	if !peer_record_apply(subject, encoded, subject) {
+	if !peer_record_apply(subject, encoded, subject, test_expires()) {
 		t.Fatal("seed record rejected")
 	}
 
@@ -419,7 +424,7 @@ func TestPeerRecordEventRestoresAnUnheldPeer(t *testing.T) {
 
 	subject, key := test_host(t)
 	record := test_signed_record(t, key, subject, []string{"/ip4/192.0.2.82/tcp/1443"}, 5)
-	if !peer_record_apply(subject, record, subject) {
+	if !peer_record_apply(subject, record, subject, test_expires()) {
 		t.Fatal("seed record rejected")
 	}
 	peers_lock.Lock()
@@ -453,23 +458,24 @@ func TestPeerRecordAnnouncedAgainStaysFresh(t *testing.T) {
 	setup_peer_discovery_test(t)
 	id, key := test_host(t)
 	record := test_signed_record(t, key, id, []string{"/ip4/192.0.2.70/tcp/1443"}, 300)
-	if !peer_record_apply(id, record, id) || !peer_record_relayable(id) {
+	if !peer_record_apply(id, record, id, test_expires()) || !peer_record_relayable(id) {
 		t.Fatal("CONTROL: the first record was not kept")
 	}
 	stale := func() {
 		peer_records_lock.Lock()
 		stored := peer_records[id]
 		stored.Updated = now() - peer_record_relay_maximum_age - 10
+		stored.Saved = stored.Updated
 		peer_records[id] = stored
 		peer_records_lock.Unlock()
 		db_open("db/peers.db").exec("update records set updated=? where id=?", now()-peer_record_relay_maximum_age-10, id)
 	}
 
 	stale()
-	if peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.71/tcp/1443"}, 300), id) || peer_record_relayable(id) {
+	if peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.71/tcp/1443"}, 300), id, test_expires()+1) || peer_record_relayable(id) {
 		t.Error("a different record under the held sequence refreshed it")
 	}
-	if !peer_record_apply(id, record, id) {
+	if !peer_record_apply(id, record, id, test_expires()+2) {
 		t.Error("THE POINT: the subject announcing its record again was refused")
 	}
 	if !peer_record_relayable(id) {
@@ -480,8 +486,72 @@ func TestPeerRecordAnnouncedAgainStaysFresh(t *testing.T) {
 	}
 
 	stale()
-	peer_record_event(&Event{peer: "12D3KooWRelayingNeighbour", origin: "12D3KooWRelayingNeighbour", content: map[string]any{"record": record}})
+	peer_record_event(&Event{peer: "12D3KooWRelayingNeighbour", origin: "12D3KooWRelayingNeighbour", expires: i64toa(test_expires() + 3), content: map[string]any{"record": record}})
 	if peer_record_relayable(id) {
 		t.Error("a third party's relay of the record refreshed it")
+	}
+}
+
+// TestPeerRecordReplayedAnnouncementRefreshesNothing: a refresh needs an
+// announcement signed to expire after the one that last refreshed the record.
+// The message dedup that refuses a replay is held in memory, so after a
+// restart, or once its ceiling has evicted the announcement, a replay within
+// its Expires would keep a dead peer's record relayable for up to three hours.
+func TestPeerRecordReplayedAnnouncementRefreshesNothing(t *testing.T) {
+	setup_peer_discovery_test(t)
+	id, key := test_host(t)
+	record := test_signed_record(t, key, id, []string{"/ip4/192.0.2.72/tcp/1443"}, 400)
+	first := test_expires()
+	if !peer_record_apply(id, record, id, first) {
+		t.Fatal("CONTROL: the first record was not kept")
+	}
+	stale := func() {
+		peer_records_lock.Lock()
+		stored := peer_records[id]
+		stored.Updated = now() - peer_record_relay_maximum_age - 10
+		stored.Saved = stored.Updated
+		peer_records[id] = stored
+		peer_records_lock.Unlock()
+		db_open("db/peers.db").exec("update records set updated=? where id=?", now()-peer_record_relay_maximum_age-10, id)
+	}
+
+	// The subject goes quiet; its last announcement is replayed in memory.
+	stale()
+	if peer_record_apply(id, record, id, first) || peer_record_relayable(id) {
+		t.Error("THE POINT: a replay of the announcement that stored the record refreshed it")
+	}
+	announced := func(expires int64) {
+		peer_record_event(&Event{peer: id, origin: id, expires: i64toa(expires), content: map[string]any{"record": record}})
+	}
+	announced(first)
+	if peer_record_relayable(id) {
+		t.Error("THE POINT: the subject's replayed relay of its own record refreshed it")
+	}
+
+	// A later announcement refreshes it and is written down; a replay of it
+	// after a restart refreshes nothing.
+	second := first + peer_record_relay_maximum_age
+	if !peer_record_apply(id, record, id, second) || !peer_record_relayable(id) {
+		t.Fatal("CONTROL: a later announcement did not refresh the record")
+	}
+	if expires := db_open("db/peers.db").integer64("select expires from records where id=?", id); expires != second {
+		t.Errorf("THE POINT: peers.db holds Expires %d, want %d", expires, second)
+	}
+	stale()
+	peer_records_lock.Lock()
+	peer_records = map[string]SignedRecord{}
+	peer_records_lock.Unlock()
+	peer_records_load()
+	if peer_record_apply(id, record, id, second) || peer_record_relayable(id) {
+		t.Error("THE POINT: after a restart, a replay of the announcement that last refreshed the record refreshed it")
+	}
+	// One refreshed only in memory, inside the interval after that write,
+	// is refused after the restart too.
+	if peer_record_apply(id, record, id, second+peer_record_refresh_interval) || peer_record_relayable(id) {
+		t.Error("THE POINT: after a restart, a replay of an announcement refreshed only in memory refreshed the record")
+	}
+	// The subject's next announcement, an hour on, refreshes it.
+	if !peer_record_apply(id, record, id, second+peer_record_relay_maximum_age) || !peer_record_relayable(id) {
+		t.Error("CONTROL: after a restart, the subject's next announcement did not refresh the record")
 	}
 }

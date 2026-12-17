@@ -909,6 +909,28 @@ func rate_limit_prefix(address string) string {
 	return prefix.String()
 }
 
+// rate_limit_site is the /48 enclosing an IPv6 address, the largest prefix an
+// end site is normally delegated: tunnel brokers and hosting providers hand
+// out a /48, so one holder of it holds 65,536 of rate_limit_prefix's /64s. It
+// carries its length ("2001:db8:1::/48"), so it never reads as a /64 or an
+// IPv4 address. "" for IPv4, IPv4-mapped IPv6, and anything that does not
+// parse as an address.
+func rate_limit_site(address string) string {
+	parsed, err := netip.ParseAddr(address)
+	if err != nil {
+		return ""
+	}
+	parsed = parsed.Unmap()
+	if !parsed.Is6() {
+		return ""
+	}
+	prefix, err := parsed.WithZone("").Prefix(48)
+	if err != nil {
+		return ""
+	}
+	return prefix.String()
+}
+
 // limits_configure reads [web] requests, the number of requests one address
 // may make per minute before the server answers 429. The default suits
 // production; a development instance driven by test suites, which mint tokens

@@ -1580,9 +1580,10 @@ func mastodon_streaming(c *gin.Context, parts []string) {
 	mastodon_stream_add(st)
 	defer mastodon_stream_remove(st)
 	// A token deleted since is told by st.ended; one past its expiry, or
-	// gone however it went, is found on the heartbeat.
+	// gone however it went, is found on the heartbeat, as is the fediverse
+	// switched off, whose engine opens no stream.
 	valid := func() bool {
-		return token_lookup(st.bearer) != nil
+		return network_enabled("fediverse") && token_lookup(st.bearer) != nil
 	}
 	if strings.EqualFold(c.GetHeader("Upgrade"), "websocket") {
 		accept := &websocket.AcceptOptions{InsecureSkipVerify: true}
@@ -1700,39 +1701,51 @@ func mastodon_streaming(c *gin.Context, parts []string) {
 // events for the user's streaming connections, and the notifications app's
 // new notifications become notification events and pushes. Run apart from
 // the announcing app, which is not kept waiting, each under a guard, so a
-// failure in one is logged and the server goes on.
+// failure in one is logged and the server goes on. Nothing is told while the
+// fediverse is switched off.
 func mastodon_heard(user *User, a *App, key string, content any) {
 	message, _ := content.(map[string]any)
 	if message == nil || user == nil || a == nil {
 		return
 	}
 	kind := mastodon_string(message, "type")
+	notification := kind == "new" && key == "notifications" && message["read"] != true && mastodon_integer(message, "read") == 0
+	post := kind == "post/create" || kind == "post/edit" || kind == "post/delete"
+	direct := kind == "" && message["event"] == nil && mastodon_string(message, "id") != "" && message["body"] != nil
+	if !(notification || post || direct) {
+		return
+	}
+	// A post or a message is told only to the user's streams, held in memory,
+	// so the setting is read only where there are some, as every app's
+	// announcements come here.
+	var streams []*mastodon_stream
+	if post || direct {
+		streams = mastodon_streams_of(user.UID)
+		if len(streams) == 0 {
+			return
+		}
+	}
+	if !network_enabled("fediverse") {
+		return
+	}
 	switch {
-	case kind == "new" && key == "notifications" && message["read"] != true && mastodon_integer(message, "read") == 0:
+	case notification:
 		// Kept only for a user some Mastodon app is signed in for.
 		if signed, _ := db_open("db/users.db").exists("select 1 from tokens where user=? and network='fediverse' and kind=?", user.UID, token_signin); !signed {
 			return
 		}
 		id := mastodon_string(message, "id")
 		go guard("Mastodon notification heard", nil, func() { mastodon_heard_notification(user, id) })
-	case kind == "post/create" || kind == "post/edit" || kind == "post/delete":
-		streams := mastodon_streams_of(user.UID)
-		if len(streams) == 0 {
-			return
-		}
-		post := mastodon_string(message, "post")
-		go guard("Mastodon post heard", nil, func() { mastodon_heard_post(streams, kind, post) })
-	case kind == "" && message["event"] == nil && mastodon_string(message, "id") != "" && message["body"] != nil:
+	case post:
+		id := mastodon_string(message, "post")
+		go guard("Mastodon post heard", nil, func() { mastodon_heard_post(streams, kind, id) })
+	case direct:
 		// A new message of a conversation, as chat writes it.
 		av := a.active(user)
 		if av == nil {
 			return
 		}
 		if _, declared := av.Functions["direct/message"]; !declared {
-			return
-		}
-		streams := mastodon_streams_of(user.UID)
-		if len(streams) == 0 {
 			return
 		}
 		id := mastodon_string(message, "id")

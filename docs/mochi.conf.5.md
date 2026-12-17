@@ -239,10 +239,11 @@ announced to NAT-restricted peers. The keys below tune the running service.
 
 ## [xmpp]
 
-The listeners of the XMPP engine, which serves hosted XMPP accounts. They open
-only on a server offering the other networks. A listener whose address or port
-is already taken marks XMPP unavailable on the Status page, and is tried again
-each minute; the server goes on without it.
+The listeners of the XMPP engine, which serves hosted XMPP accounts. They are
+opened within a minute of the XMPP setting being switched on, and closed within
+a minute of it being switched off. A listener whose address or port is already
+taken marks XMPP unavailable on the Status page, and is tried again each
+minute; the server goes on without it.
 
 **address** = *address*
 :   The address the listeners take. Defaults to every address.

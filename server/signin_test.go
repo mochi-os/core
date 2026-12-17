@@ -1057,6 +1057,76 @@ func TestSigninDocuments(t *testing.T) {
 	db_open("db/domains.db").exec("update domains set verified=1 where domain='example.com'")
 }
 
+// TestSigninNetworksSwitchedOff: the sign-in server signs clients in to the
+// networks, so it answers nothing but revocation while every network it signs
+// in to is switched off, and for a network that is it registers no client,
+// fetches no client document, answers no Mastodon app registration, preflight
+// included, and begins no sign-in.
+func TestSigninNetworksSwitchedOff(t *testing.T) {
+	create_signin_test_env(t)
+	t.Cleanup(func() {
+		for _, network := range network_names {
+			setting_set(network, "true")
+		}
+	})
+	register := `{"client_name":"X","redirect_uris":["https://app.example/back"],"scope":"read write"}`
+	if w, _ := signin_call("GET", "/.well-known/oauth-authorization-server", "", nil); w.Code != http.StatusOK {
+		t.Fatalf("CONTROL: the sign-in server's document with every network on = %d", w.Code)
+	}
+	if w, _ := signin_call("POST", "/api/v1/apps", "client_name=x&redirect_uris=https://app.example/back", nil); w.Code == http.StatusNotFound {
+		t.Fatalf("CONTROL: registering a Mastodon app with the fediverse on = %d", w.Code)
+	}
+	if w, answer := signin_call("POST", "/oauth/register", register, nil); w.Code != http.StatusCreated {
+		t.Fatalf("CONTROL: registering a fediverse client with the fediverse on = %d %v", w.Code, answer)
+	}
+
+	setting_set("fediverse", "false")
+	if w, _ := signin_call("POST", "/api/v1/apps", "client_name=x&redirect_uris=https://app.example/back", nil); w.Code != http.StatusNotFound {
+		t.Errorf("THE POINT: with the fediverse switched off, POST /api/v1/apps = %d, want not found", w.Code)
+	}
+	if w, _ := signin_call("GET", "/api/v1/apps/verify_credentials", "", nil); w.Code != http.StatusNotFound {
+		t.Errorf("THE POINT: with the fediverse switched off, GET /api/v1/apps/verify_credentials = %d, want not found", w.Code)
+	}
+	if w, _ := signin_call("OPTIONS", "/api/v1/apps", "", nil); w.Code != http.StatusNotFound {
+		t.Errorf("THE POINT: with the fediverse switched off, a preflight of /api/v1/apps = %d, want not found", w.Code)
+	}
+	if w, answer := signin_call("POST", "/oauth/register", register, nil); w.Code != http.StatusBadRequest || answer["error"] != "invalid_client_metadata" {
+		t.Errorf("THE POINT: with the fediverse switched off, registering a fediverse client = %d %v", w.Code, answer)
+	}
+	if w, _ := signin_call("GET", "/.well-known/oauth-authorization-server", "", nil); w.Code != http.StatusOK {
+		t.Errorf("with only the fediverse switched off, the sign-in server's document = %d", w.Code)
+	}
+	client := &signin_client{ID: "client", Network: "fediverse", Redirects: []string{"https://app.example/back"}, Method: "none"}
+	if _, code, _ := request_build(nil, client, url.Values{}); code != "unauthorized_client" {
+		t.Errorf("THE POINT: a sign-in for a client of the switched-off fediverse was answered %q, want unauthorized_client", code)
+	}
+	setting_set("fediverse", "true")
+	if _, code, _ := request_build(nil, client, url.Values{}); code == "unauthorized_client" {
+		t.Error("CONTROL: a sign-in for a client of the fediverse, on, was refused as unauthorised")
+	}
+
+	setting_set("bluesky", "false")
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("GET", "http://example.com/oauth/authorize", nil)
+	if _, err := client_resolve(c, network_scheme+"app.example/client-metadata.json"); err == nil || !strings.Contains(err.Error(), "switched off") {
+		t.Errorf("THE POINT: with Bluesky switched off, a client named by its document's address was resolved: %v", err)
+	}
+	setting_set("bluesky", "true")
+
+	for _, network := range []string{"fediverse", "bluesky", "matrix"} {
+		setting_set(network, "false")
+	}
+	for _, path := range []string{"/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource", "/oauth/authorize"} {
+		if w, _ := signin_call("GET", path, "", nil); w.Code != http.StatusNotFound {
+			t.Errorf("THE POINT: with every network signed in to here switched off, XMPP on, GET %s = %d, want not found", path, w.Code)
+		}
+	}
+	if w, _ := signin_call("POST", "/oauth/revoke", "token=x&client_id=nobody", nil); w.Code == http.StatusNotFound {
+		t.Error("THE POINT: with every network signed in to here switched off, revocation was not found, so a client cannot sign out")
+	}
+}
+
 // TestPasswords: a minted password opens the account its address names on
 // each network and no other, carries the device's name, keeps the SCRAM forms
 // an XMPP server needs, is listed and revoked as a token of the app that

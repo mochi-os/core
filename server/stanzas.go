@@ -106,8 +106,8 @@ var xmpp_certificate = domains_get_certificate
 // against; nil for the system's. A variable so tests can trust their own.
 var xmpp_roots *x509.CertPool
 
-// xmpp_start opens the listeners, and starts the managers of the server links and of the rooms Mochi's own
-// sessions are in.
+// xmpp_start starts the managers of the listeners, of the server links and
+// of the rooms Mochi's own sessions are in.
 func xmpp_start() {
 	// The room service's host under a wildcard domain is one this server
 	// answers for, so its certificate may be asked for on demand.
@@ -116,7 +116,7 @@ func xmpp_start() {
 	for name, port := range xmpp_ports {
 		xmpp_ports[name] = ini_int("xmpp", name, port)
 	}
-	go xmpp_listen_manager()
+	go xmpp_listen_manager(nil)
 	go xmpp_links_manager()
 	go xmpp_rooms_manager()
 }
@@ -132,50 +132,80 @@ func xmpp_unavailable() string {
 	return ""
 }
 
-// xmpp_listen_retry is how long the listeners not opened wait to be tried
-// again. A variable so tests can try sooner.
+// xmpp_listen_retry is how often the listeners are brought in line with the
+// xmpp setting, and those not opened tried again. A variable so tests can try
+// sooner.
 var xmpp_listen_retry = time.Minute
 
-// xmpp_listen_manager opens each listener, trying those it could not open
-// again each minute until all are open. Each pass is guarded, as are the
-// listeners' goroutines and each stream's: nothing above them would recover a
-// panic, which would end the server; a pass that panics is tried again.
-func xmpp_listen_manager() {
-	open := map[string]bool{}
-	for {
-		all := false
-		guard("XMPP listeners", nil, func() {
-			var closed []string
-			names := make([]string, 0, len(xmpp_ports))
-			for name := range xmpp_ports {
-				names = append(names, name)
-			}
-			sort.Strings(names)
-			for _, name := range names {
-				port := xmpp_ports[name]
-				if open[name] || port <= 0 {
-					continue
-				}
-				listener, err := net.Listen("tcp", net.JoinHostPort(xmpp_listen_address, strconv.Itoa(port)))
-				if err != nil {
-					closed = append(closed, name)
-					info("XMPP %s listener on port %d not opened: %v", name, port, err)
-					continue
-				}
-				open[name] = true
-				info("XMPP %s listener on port %d", name, port)
-				go xmpp_accept(listener, name)
-			}
-			xmpp_closed_lock.Lock()
-			xmpp_closed = closed
-			xmpp_closed_lock.Unlock()
-			all = len(closed) == 0
-		})
-		if all {
-			return
+// xmpp_listen_manager keeps each listener open while XMPP is on and closed
+// while it is off, so a server not offering XMPP holds none of its ports,
+// trying those it could not open again each minute. It runs until stop is
+// closed (never, on a server: nil), closing the listeners it holds. Each pass
+// is guarded, as are the listeners' goroutines and each stream's: nothing
+// above them would recover a panic, which would end the server; a pass that
+// panics is tried again.
+func xmpp_listen_manager(stop <-chan struct{}) {
+	listeners := map[string]net.Listener{}
+	refused := map[string]string{}
+	defer func() {
+		for _, listener := range listeners {
+			listener.Close()
 		}
-		time.Sleep(xmpp_listen_retry)
+	}()
+	for {
+		guard("XMPP listeners", nil, func() { xmpp_listen_pass(listeners, refused) })
+		select {
+		case <-stop:
+			return
+		case <-time.After(xmpp_listen_retry):
+		}
 	}
+}
+
+// xmpp_listen_pass opens the listeners not open while XMPP is on, and closes
+// those open while it is off (xmpp_listen_manager). A port that cannot be
+// opened is logged once, and again only when the reason changes, as one held
+// by another XMPP server stays held.
+func xmpp_listen_pass(listeners map[string]net.Listener, refused map[string]string) {
+	on := network_enabled("xmpp")
+	var closed []string
+	names := make([]string, 0, len(xmpp_ports))
+	for name := range xmpp_ports {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		port := xmpp_ports[name]
+		listener := listeners[name]
+		if !on || port <= 0 {
+			delete(refused, name)
+			if listener != nil {
+				listener.Close()
+				delete(listeners, name)
+				info("XMPP %s listener on port %d closed", name, port)
+			}
+			continue
+		}
+		if listener != nil {
+			continue
+		}
+		listener, err := net.Listen("tcp", net.JoinHostPort(xmpp_listen_address, strconv.Itoa(port)))
+		if err != nil {
+			closed = append(closed, name)
+			if refused[name] != err.Error() {
+				refused[name] = err.Error()
+				info("XMPP %s listener on port %d not opened: %v", name, port, err)
+			}
+			continue
+		}
+		delete(refused, name)
+		listeners[name] = listener
+		info("XMPP %s listener on port %d", name, port)
+		go xmpp_accept(listener, name)
+	}
+	xmpp_closed_lock.Lock()
+	xmpp_closed = closed
+	xmpp_closed_lock.Unlock()
 }
 
 // xmpp_accept takes the connections to a listener, each in its own goroutine.

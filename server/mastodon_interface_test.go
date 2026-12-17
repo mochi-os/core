@@ -411,6 +411,37 @@ func TestMastodonStreamTokenEnded(t *testing.T) {
 	}
 }
 
+// TestMastodonStreamFediverseOff: a stream open when the owner switches the
+// fediverse off ends at the next heartbeat, as one could not be opened then.
+func TestMastodonStreamFediverseOff(t *testing.T) {
+	alice, _ := create_mastodon_test_env(t)
+	server := mastodon_stream_server(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	heartbeat := mastodon_heartbeat
+	mastodon_heartbeat = 100 * time.Millisecond
+	t.Cleanup(func() {
+		mastodon_heartbeat = heartbeat
+		setting_set("fediverse", "true")
+	})
+
+	token := mastodon_token(t, alice, "read write")
+	ws := mastodon_stream_dial(t, ctx, server, token, "")
+	ws.Write(ctx, websocket.MessageText, []byte(`{"type":"subscribe","stream":"user"}`))
+	mastodon_stream_following(t, alice.UID, "user", 1)
+	time.Sleep(4 * mastodon_heartbeat)
+	mastodon_streams_lock.Lock()
+	held := len(mastodon_streams_token[token_hash(token)])
+	mastodon_streams_lock.Unlock()
+	if held != 1 {
+		t.Fatalf("CONTROL: the stream ended at a heartbeat with the fediverse on: %d held", held)
+	}
+	setting_set("fediverse", "false")
+	if !mastodon_stream_ended(ctx, ws) {
+		t.Error("THE POINT: the stream outlived the fediverse being switched off")
+	}
+}
+
 // TestMastodonStreamScopes: notifications reach a stream only where its token
 // reads them, as their route needs; the notifications stream is refused to a
 // token without, and the timelines to one reading notifications alone.

@@ -1646,6 +1646,16 @@ func TestMastodonStreaming(t *testing.T) {
 		}
 	}
 	mastodon_request(t, token, "POST", "/api/v1/statuses", map[string]any{"status": "live"})
+	// With the fediverse switched off, an app's write tells no stream.
+	setting_set("fediverse", "false")
+	mastodon_heard(alice, apps["feeds1"], "fp1", map[string]any{"type": "post/create", "feed": "feed1", "post": "p1"})
+	setting_set("fediverse", "true")
+	quiet, stop := context.WithTimeout(ctx, 500*time.Millisecond)
+	_, early, err := ws.Read(quiet)
+	stop()
+	if err == nil {
+		t.Fatalf("THE POINT: a write with the fediverse off reached the stream: %s", early)
+	}
 	ws, _, err = websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/api/v1/streaming?access_token="+url.QueryEscape(token), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1685,6 +1695,26 @@ func TestMastodonStreaming(t *testing.T) {
 		return []map[string]any{{"id": "n1", "app": "feeds1", "topic": "comment/mine", "object": "feed1", "created": now(), "event": "feeds1:comment/mine:" + fake.comments[0]["id"].(string), "read": int64(0)}}
 	}
 	db_open("db/users.db").exec("update tokens set network='fediverse' where hash=?", token_hash(token))
+	// With the fediverse switched off, a new notification tells no stream.
+	setting_set("fediverse", "false")
+	mastodon_heard(alice, apps["feeds1"], "notifications", map[string]any{"type": "new", "id": "n1", "read": int64(0)})
+	setting_set("fediverse", "true")
+	quiet, stop = context.WithTimeout(ctx, 500*time.Millisecond)
+	_, early, err = ws.Read(quiet)
+	stop()
+	if err == nil {
+		t.Fatalf("THE POINT: a notification with the fediverse off reached the stream: %s", early)
+	}
+	// A read given up closes its connection, so another is opened once it
+	// has gone.
+	wait(t, "the closed stream to go", func() bool { return len(mastodon_streams_of(alice.UID)) == 0 })
+	ws, _, err = websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/api/v1/streaming?access_token="+url.QueryEscape(token), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.CloseNow()
+	ws.Write(ctx, websocket.MessageText, []byte(`{"type":"subscribe","stream":"user"}`))
+	mastodon_stream_following(t, alice.UID, "user", 1)
 	mastodon_heard(alice, apps["feeds1"], "notifications", map[string]any{"type": "new", "id": "n1", "read": int64(0)})
 	_, message, err = ws.Read(ctx)
 	if err != nil {

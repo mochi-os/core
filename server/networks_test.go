@@ -45,9 +45,8 @@ func networks_states(t *testing.T, thread *sl.Thread) map[string]map[string]any 
 
 // TestServerNetworksStates: an enabled network is working while the server
 // has a domain, unavailable as "domain" without one, and disabled when its
-// setting or the development switch is off; Bluesky carries the week's
-// certificate count against the authority's allowance; the call needs
-// server/read.
+// setting is off; Bluesky carries the week's certificate count against the
+// authority's allowance; the call needs server/read.
 func TestServerNetworksStates(t *testing.T) {
 	alice, root := create_handles_test_env(t)
 	app := create_external_app("app1")

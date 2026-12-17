@@ -139,23 +139,33 @@ func signin_engine() *engine {
 	}
 }
 
+// signin_networks are the networks whose clients sign in here; XMPP's sign
+// in by password (mochi.account.password).
+var signin_networks = []string{"fediverse", "bluesky", "matrix"}
+
 // signin_route dispatches one request.
 func signin_route(c *gin.Context) bool {
-	// Off a verified domain nothing is answered, a preflight neither.
-	if signin_issuer(c) == "" {
+	path, method := c.Request.URL.Path, c.Request.Method
+	// Off a verified domain nothing is answered, a preflight neither, and
+	// nothing while every network signed in to here is switched off, as no
+	// client could sign in to anything, but for revocation, so a client can
+	// still sign out. Registering a Mastodon app is Mastodon's, and is not
+	// found while the fediverse is switched off, as the rest of its API is not.
+	if signin_issuer(c) == "" ||
+		(path != "/oauth/revoke" && !slices.ContainsFunc(signin_networks, network_enabled)) ||
+		(strings.HasPrefix(path, "/api/v1/apps") && !network_enabled("fediverse")) {
 		respond_error(c, http.StatusNotFound, "not_found", "errors.not_found", nil)
 		return true
 	}
 	c.Header("Access-Control-Allow-Origin", "*")
 	c.Header("Access-Control-Expose-Headers", "DPoP-Nonce, WWW-Authenticate")
-	if c.Request.Method == "OPTIONS" {
+	if method == "OPTIONS" {
 		c.Header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 		c.Header("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, DPoP")
 		c.Header("Access-Control-Max-Age", "86400")
 		c.AbortWithStatus(http.StatusNoContent)
 		return true
 	}
-	path, method := c.Request.URL.Path, c.Request.Method
 	switch {
 	case path == "/.well-known/oauth-authorization-server" && method == "GET":
 		signin_metadata(c)
@@ -774,6 +784,10 @@ func signin_register(c *gin.Context) {
 	} else if body.Scope != "" && !strings.Contains(body.Scope, "matrix") {
 		network = "fediverse"
 	}
+	if !network_enabled(network) {
+		signin_fail(c, http.StatusBadRequest, "invalid_client_metadata", "the client's network is switched off on this server")
+		return
+	}
 	cl := client_store(name, body.URI, body.Redirects, body.Scope, network, secret, signin_issuer(c))
 	answer := map[string]any{
 		"client_id":                  cl.ID,
@@ -939,6 +953,11 @@ func client_resolve(c *gin.Context, id string) (*signin_client, error) {
 	if strings.HasPrefix(id, network_scheme) {
 		if len(id) > client_id_maximum {
 			return nil, fmt.Errorf("the client id is too long")
+		}
+		// A client named by its document's address is Bluesky's, fetched
+		// for nothing while Bluesky is switched off.
+		if !network_enabled("bluesky") {
+			return nil, fmt.Errorf("the client's network is switched off on this server")
 		}
 		return client_fetch(c, id)
 	}
@@ -1355,6 +1374,12 @@ func request_read(kind string, id string) *signin_request {
 // client asks only for scopes it may (signin_scope_allowed). A request that
 // fails answers the OAuth error code and what is wrong.
 func request_build(c *gin.Context, cl *signin_client, values url.Values) (*signin_request, string, string) {
+	// A client of a network the owner has switched off begins no sign-in.
+	// One already begun, and a refresh, are left to finish, as the network's
+	// engine answers nothing to the token they mint while it is off.
+	if !network_enabled(cl.Network) {
+		return nil, "unauthorized_client", "the client's network is switched off on this server"
+	}
 	redirect := values.Get("redirect_uri")
 	if redirect == "" && len(cl.Redirects) == 1 {
 		redirect = cl.Redirects[0]

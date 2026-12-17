@@ -1007,7 +1007,9 @@ func (c *xmpp_raw_client) expect(t *testing.T, what string, parts ...string) str
 }
 
 // TestXMPPListeners: a listener whose port is taken makes XMPP unavailable on
-// the Status page, with the reason, and is tried again until it opens.
+// the Status page, with the reason, logged once however often it is tried,
+// and is tried again until it opens; switching XMPP off closes the listener,
+// and on again opens it.
 func TestXMPPListeners(t *testing.T) {
 	create_xmpp_server_env(t)
 	taken, _ := net.Listen("tcp", "127.0.0.1:0")
@@ -1017,18 +1019,57 @@ func TestXMPPListeners(t *testing.T) {
 	xmpp_listen_address = "127.0.0.1"
 	xmpp_ports = map[string]int{"client": 0, "direct": 0, "server": int(atoi(port, 0))}
 	xmpp_listen_retry = 20 * time.Millisecond
-	// The manager is done once the port opens, and only then are the
-	// settings it reads put back.
+	log_repeat_mutex.Lock()
+	log_repeat_state = map[string]*log_repeat_record{}
+	log_repeat_mutex.Unlock()
+	captured := log_captured(t)
+	// The manager ends before the settings it reads are put back.
+	stop, done := make(chan struct{}), make(chan struct{})
 	t.Cleanup(func() {
+		close(stop)
+		<-done
 		xmpp_listen_address, xmpp_ports, xmpp_listen_retry = saved_address, saved_ports, saved_retry
+		setting_set("xmpp", "true")
 	})
-	go xmpp_listen_manager()
+	go func() {
+		xmpp_listen_manager(stop)
+		close(done)
+	}()
 	wait(t, "the listener to fail", func() bool { return xmpp_unavailable() == "port" })
 	if state, reason := network_state("xmpp"); state != "unavailable" || reason != "port" {
 		t.Errorf("state = %s %s", state, reason)
 	}
+	time.Sleep(10 * xmpp_listen_retry)
+	refusals := 0
+	for _, line := range captured.copied() {
+		if strings.Contains(line, "listener on port "+port+" not opened") {
+			refusals++
+		}
+	}
+	if refusals != 1 {
+		t.Errorf("THE POINT: a port held through ten tries was logged %d times, want once", refusals)
+	}
 	taken.Close()
 	wait(t, "THE POINT: the listener tried again until it opens", func() bool { return xmpp_unavailable() == "" })
+	connects := func() bool {
+		conn, err := net.DialTimeout("tcp", "127.0.0.1:"+port, time.Second)
+		if err != nil {
+			return false
+		}
+		conn.Close()
+		return true
+	}
+	if !connects() {
+		t.Fatal("CONTROL: the open listener takes no connection")
+	}
+
+	setting_set("xmpp", "false")
+	wait(t, "THE POINT: switching XMPP off closes the listener", func() bool { return !connects() })
+	if reason := xmpp_unavailable(); reason != "" {
+		t.Errorf("XMPP switched off is unavailable for %q", reason)
+	}
+	setting_set("xmpp", "true")
+	wait(t, "THE POINT: switching XMPP on again opens the listener", connects)
 }
 
 // xmpp_stream_over reads a stream written as text, as a connection's.

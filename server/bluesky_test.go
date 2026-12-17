@@ -807,10 +807,9 @@ func TestBlueskyOAuth(t *testing.T) {
 }
 
 // TestBlueskyClientDocument: the client document and the keys are served over
-// HTTPS on each domain the server serves while the development switch is on,
-// naming that domain and the redirect the ceremony uses there; over plain
-// HTTP, on a host the server does not serve, or with the switch off they are
-// not found.
+// HTTPS on each domain the server serves, naming that domain and the redirect
+// the ceremony uses there; over plain HTTP or on a host the server does not
+// serve they are not found.
 func TestBlueskyClientDocument(t *testing.T) {
 	create_linked_test_env(t)
 	e := bluesky_client_engine()

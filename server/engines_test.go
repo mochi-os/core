@@ -114,7 +114,7 @@ func TestEngineRoute(t *testing.T) {
 }
 
 // TestEngineSetting: an engine behind a network setting answers only while the
-// development switch is on and the owner has not switched the network off.
+// owner has not switched the network off.
 func TestEngineSetting(t *testing.T) {
 	create_domains_test_env(t)
 	engines_test_reset(t)

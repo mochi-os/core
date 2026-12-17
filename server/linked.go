@@ -696,11 +696,11 @@ const network_login_lifetime = 600
 const network_login_grace = 3600
 
 // network_login_offered reports whether a network's accounts may sign users
-// in here: while the server offers networks and sign-in through other
-// providers; for Mastodon on a host with a callback (oauth_redirect; with no
-// request, anywhere), and for Bluesky only where its client document is
-// published for the request (bluesky_offered; with no request, on some
-// domain), since its consent is by OAuth as a link's is.
+// in here: while sign-in through other providers is allowed; for Mastodon on
+// a host with a callback (oauth_redirect; with no request, anywhere), and for
+// Bluesky only where its client document is published for the request
+// (bluesky_offered; with no request, on some domain), since its consent is by
+// OAuth as a link's is.
 func network_login_offered(name string, c *gin.Context) bool {
 	if !oauth_enabled(name) || !auth_method_allowed("oauth") {
 		return false

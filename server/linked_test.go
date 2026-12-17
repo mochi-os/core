@@ -79,31 +79,47 @@ func TestNetworkLoginNoticeSettles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	held := make(chan net.Conn, 1)
+	reached := make(chan struct{}, 1)
+	let := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(let) }) }
 	go func() {
-		if connection, err := listener.Accept(); err == nil {
-			held <- connection
+		connection, err := listener.Accept()
+		if err != nil {
+			return
 		}
+		reached <- struct{}{}
+		<-let
+		connection.Close()
 	}()
 	host, port, enabled := email_host, email_port, email_tls
 	email_host, email_port, email_tls = "127.0.0.1", listener.Addr().(*net.TCPAddr).Port, false
 	t.Cleanup(func() {
+		release()
 		email_host, email_port, email_tls = host, port, enabled
 		listener.Close()
 	})
 	released := make(chan struct{})
-	if !t.Run("environment", func(t *testing.T) {
+	var settled chan struct{}
+	passed := t.Run("environment", func(t *testing.T) {
 		alice := network_login_env(t)
+		// Registered after the environment's, so it runs before the
+		// environment waits for the notice: a test that fails lets the held
+		// send go, or that wait would never end.
+		t.Cleanup(func() {
+			if t.Failed() {
+				release()
+			}
+		})
 		owner := *alice
 		owner.Username = "alice@mochi-notice.net"
 		network_login_notice(&owner, &network_login_pending{Kind: "bluesky", Subject: "did:plc:settles", Profile: linked_profile{ID: "did:plc:settles", Address: "settles.example", Name: "Settles"}})
-		var connection net.Conn
 		select {
-		case connection = <-held:
+		case <-reached:
 		case <-time.After(10 * time.Second):
 			t.Fatal("CONTROL: the notice never reached the mail server")
 		}
-		settled := make(chan struct{})
+		settled = make(chan struct{})
 		go func() {
 			network_login_notices.Wait()
 			close(settled)
@@ -118,15 +134,24 @@ func TestNetworkLoginNoticeSettles(t *testing.T) {
 		go func() {
 			time.Sleep(300 * time.Millisecond)
 			close(released)
-			connection.Close()
+			release()
 		}()
-	}) {
-		return
+	})
+	if passed {
+		select {
+		case <-released:
+		default:
+			t.Error("THE POINT: the linked test environment's cleanup ended while a join notice was still being sent")
+		}
 	}
-	select {
-	case <-released:
-	default:
-		t.Error("THE POINT: the linked test environment's cleanup ended while a join notice was still being sent")
+	// The goroutine waiting on the count ends before the test does, so a
+	// later test's notice never meets a wait still returning.
+	if settled != nil {
+		select {
+		case <-settled:
+		case <-time.After(30 * time.Second):
+			t.Error("the wait for join notices did not end once the notice's send had failed")
+		}
 	}
 }
 
@@ -323,11 +348,10 @@ func answer(w http.ResponseWriter, status int, value any) {
 }
 
 // TestLinkedProviders: the network providers are offered with how an existing
-// account is linked while the development switch is on, and not at all with it
-// off; Bluesky links by OAuth asked over HTTPS by a domain the server serves,
-// which publishes the client document, and by app password otherwise; and a
-// hosted account is listed under the network, a linked one under its social
-// or chat capability.
+// account is linked; Bluesky links by OAuth asked over HTTPS by a domain the
+// server serves, which publishes the client document, and by app password
+// otherwise; and a hosted account is listed under the network, a linked one
+// under its social or chat capability.
 func TestLinkedProviders(t *testing.T) {
 	alice := create_linked_test_env(t)
 	thread := linked_thread(alice)
@@ -845,8 +869,8 @@ func TestLinkedFailureMessage(t *testing.T) {
 }
 
 // TestLinkedGuards: the linked functions refuse a hosted account, a missing
-// permission, a bad method or path, a chat message with no room, and
-// everything with the development switch off; follow stays hosted-only.
+// permission, a bad method or path, and a chat message with no room; follow
+// stays hosted-only.
 func TestLinkedGuards(t *testing.T) {
 	alice := create_linked_test_env(t)
 	thread := linked_thread(alice)

@@ -16,6 +16,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 
 	sl "go.starlark.net/starlark"
@@ -204,13 +205,26 @@ func TestEscapingHappensAfterFormatting(t *testing.T) {
 // one test, and restores the real writer afterwards. init() installs
 // log_writer; swapping it back is what keeps the rest of the binary's output
 // intact.
-type log_capture struct{ lines []string }
+type log_capture struct {
+	lock  sync.Mutex
+	lines []string
+}
 
 func (c *log_capture) Write(b []byte) (int, error) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
 	for _, line := range strings.Split(strings.TrimRight(string(b), "\n"), "\n") {
 		c.lines = append(c.lines, line)
 	}
 	return len(b), nil
+}
+
+// copied answers the lines written so far, for a test reading them while
+// other goroutines may still log.
+func (c *log_capture) copied() []string {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	return append([]string(nil), c.lines...)
 }
 
 func log_captured(t *testing.T) *log_capture {

@@ -134,9 +134,8 @@ func engine_route(c *gin.Context) bool {
 	if e == nil {
 		return false
 	}
-	// A network the owner has switched off, or one still behind the development
-	// switch, answers nothing: its paths are not found, as they were before the
-	// engine existed.
+	// A network the owner has switched off answers nothing: its paths are not
+	// found, as they were before the engine existed.
 	if e.setting != "" && !network_enabled(e.setting) {
 		respond_error(c, http.StatusNotFound, "not_found", "errors.not_found", nil)
 		return true

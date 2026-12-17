@@ -13,8 +13,10 @@
 // (mochi.webmention.endpoint). A mention there is accepted at once and
 // checked afterwards: core fetches the source, confirms it links to the
 // target, reads the parts of its h-entry a reply needs, and hands the result
-// to the app's webmention/receive function as the entity's owner. A source
-// that is gone, or no longer links, arrives as a deletion.
+// to the app's webmention/receive function as the entity's owner, with the
+// address the source ended at (final) where it redirected, since the page read
+// is that one. A source that is gone, or no longer links, arrives as a
+// deletion.
 //
 // Sending, an app names a page of its own and the pages it links to
 // (mochi.webmention.send); core finds each one's endpoint and tells it. Both
@@ -321,6 +323,9 @@ func webmention_check(row map[string]any) (bool, int64) {
 		} else {
 			for k, v := range webmention_entry(document, base, source, target) {
 				mention[k] = v
+			}
+			if final != source {
+				mention["final"] = final
 			}
 		}
 	}

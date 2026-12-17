@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -406,11 +407,41 @@ func domains_host_allowed(ctx context.Context, host string, take bool) error {
 	// domain's weekly allowance at the certificate authority. A wildcard is
 	// served from a hand-supplied certificate in domains.conf, which
 	// domains_get_certificate consults before reaching this policy.
-	if strings.HasPrefix(d.Domain, "*.") && !certificate_answered(host) {
-		return fmt.Errorf("no certificate on demand under wildcard domain: %s", host)
+	if strings.HasPrefix(d.Domain, "*.") {
+		if !certificate_answered(host) {
+			return fmt.Errorf("no certificate on demand under wildcard domain: %s", host)
+		}
+		// A name answered there is asked for by anyone creating a handle or
+		// naming a host, so such names stop short of the domain's weekly
+		// allowance. One already holding a certificate is served it.
+		if certificates_registered(host) >= certificates_demand && !domains_certificate_held(ctx, host) {
+			if domains_demand_refused.CompareAndSwap(false, true) {
+				warn("Certificates for names under %s are refused this week: %d of the authority's %d were issued, and the rest are kept for the names registered by hand", d.Domain, certificates_demand, certificates_limit)
+				time.AfterFunc(time.Hour, func() { domains_demand_refused.Store(false) })
+			}
+			return fmt.Errorf("the week's certificates on demand are spent under wildcard domain: %s", host)
+		}
 	}
 
 	return nil
+}
+
+// domains_demand_refused is set for an hour after a refusal of a name asked
+// for on demand is told, so the owner hears of it once an hour.
+var domains_demand_refused atomic.Bool
+
+// domains_certificate_held reports whether the certificate cache holds a
+// certificate for host, which is served without asking for another.
+func domains_certificate_held(ctx context.Context, host string) bool {
+	if domains_acme_manager == nil || domains_acme_manager.Cache == nil {
+		return false
+	}
+	for _, name := range []string{host, host + "+rsa"} {
+		if _, err := domains_acme_manager.Cache.Get(ctx, name); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // === Automatic HTTPS ===

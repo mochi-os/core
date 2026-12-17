@@ -189,6 +189,21 @@ func TestWebmentionReceive(t *testing.T) {
 		t.Errorf("THE POINT: an author's own address was taken for the entry's: %v", got)
 	}
 
+	// A source that redirects is read where it ends, and the app is told
+	// that address (final), so it judges what the page claims on the page
+	// read; one that did not redirect is told none, as an app that predates
+	// the field takes it.
+	if _, given := calls.last("webmention/receive")["final"]; given {
+		t.Error("THE POINT (final): a mention whose source did not redirect was told a final address")
+	}
+	blog.set("/jump", webmention_page{status: http.StatusFound, headers: map[string]string{"Location": "{base}/landed"}})
+	blog.set("/landed", webmention_page{body: `<div class="h-entry"><span class="p-author"><a class="u-url" href="/erin">Erin</a></span><p>See <a href="` + target + `">this</a></p></div>`})
+	webmention_mention(blog.server.URL+"/jump", target)
+	webmention_work()
+	if got := calls.last("webmention/receive"); got["source"] != blog.server.URL+"/jump" || got["final"] != blog.server.URL+"/landed" || got["author"].(map[string]any)["name"] != "Erin" {
+		t.Errorf("THE POINT (final): a source that redirected = %v", got)
+	}
+
 	before := calls.count("webmention/receive")
 	blog.set("/down", webmention_page{status: http.StatusServiceUnavailable})
 	webmention_mention(blog.server.URL+"/down", target)

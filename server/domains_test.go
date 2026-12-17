@@ -8,6 +8,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/http/httptest"
 	"net/url"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	sl "go.starlark.net/starlark"
+	"golang.org/x/crypto/acme/autocert"
 )
 
 // route_list returns all routes for a domain (test helper)
@@ -340,6 +342,68 @@ func TestDomainHostPolicyWildcard(t *testing.T) {
 	}
 	if err := domains_host_policy(context.Background(), "blog.example.com"); err == nil {
 		t.Error("an unanswered name under a wildcard is still refused")
+	}
+}
+
+// TestDomainHostPolicyDemand: names asked for on demand under a wildcard row
+// stop at certificates_demand of their registered domain's certificates in
+// the week, told once, while a name already holding a certificate, one
+// registered by hand and one under another registered domain are still
+// served.
+func TestDomainHostPolicyDemand(t *testing.T) {
+	create_handles_test_env(t)
+	ctx := context.Background()
+	route_normalise_domain(t, "*.here.com")
+	route_normalise_domain(t, "shop.here.com")
+	route_normalise_domain(t, "*.there.org")
+	saved := certificate_answerers
+	manager := domains_acme_manager
+	t.Cleanup(func() {
+		certificate_answerers = saved
+		domains_acme_manager = manager
+		domains_demand_refused.Store(false)
+	})
+	domains_demand_refused.Store(false)
+	certificate_answer(func(host string) bool {
+		return strings.HasPrefix(host, "new.") || strings.HasPrefix(host, "held.")
+	})
+	cache := autocert.DirCache(t.TempDir())
+	domains_acme_manager = &autocert.Manager{Cache: cache}
+	if err := cache.Put(ctx, "held.here.com", []byte("pem")); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < certificates_demand; i++ {
+		certificates_record(fmt.Sprintf("h%d.here.com", i))
+	}
+	if err := domains_host_policy(ctx, "new.here.com"); err != nil {
+		t.Fatalf("CONTROL: an answered name with %d of the registered domain's certificates issued was refused: %v", certificates_demand-1, err)
+	}
+
+	certificates_record("last.here.com")
+	certificates_record("other.there.org")
+	captured := log_captured(t)
+	for range 2 {
+		if err := domains_host_policy(ctx, "new.here.com"); err == nil {
+			t.Errorf("THE POINT: an answered name with %d of the registered domain's certificates issued was given one", certificates_demand)
+		}
+	}
+	told := 0
+	for _, line := range captured.copied() {
+		if strings.Contains(line, "are refused this week") {
+			told++
+		}
+	}
+	if told != 1 {
+		t.Errorf("THE POINT (once): the refusal was told %d times, want once", told)
+	}
+	if err := domains_host_policy(ctx, "held.here.com"); err != nil {
+		t.Errorf("THE POINT (held): a name already holding a certificate was refused: %v", err)
+	}
+	if err := domains_host_policy(ctx, "shop.here.com"); err != nil {
+		t.Errorf("a name registered by hand under the same registered domain was refused: %v", err)
+	}
+	if err := domains_host_policy(ctx, "new.there.org"); err != nil {
+		t.Errorf("THE POINT (registered domain): a name under another registered domain was refused: %v", err)
 	}
 }
 

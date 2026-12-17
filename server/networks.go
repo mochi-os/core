@@ -29,6 +29,7 @@ import (
 	"github.com/gin-gonic/gin"
 	sl "go.starlark.net/starlark"
 	sls "go.starlark.net/starlarkstruct"
+	"golang.org/x/net/publicsuffix"
 	"mellium.im/xmpp/jid"
 )
 
@@ -349,6 +350,31 @@ func certificates_record(host string) {
 func certificates_recent() int {
 	row, _ := networks_database().row("select count(*) as issued from certificates where issued>?", time.Now().Add(-certificates_window).Unix())
 	return int(row_int(row, "issued"))
+}
+
+// certificates_demand is how much of a registered domain's weekly allowance
+// names asked for on demand under a wildcard row (handles, room hosts, a
+// routed app's names) may spend, leaving the rest for the names registered by
+// hand and for automatic HTTPS: anyone may create handles or name hosts under
+// the wildcard, each a new certificate.
+const certificates_demand = 40
+
+// certificates_registered counts the certificates issued in the last week for
+// names under the registered domain host is under, as the authority counts
+// them.
+func certificates_registered(host string) int {
+	site, err := publicsuffix.EffectiveTLDPlusOne(host)
+	if err != nil {
+		return 0
+	}
+	rows, _ := networks_database().rows("select host from certificates where issued>?", time.Now().Add(-certificates_window).Unix())
+	count := 0
+	for _, row := range rows {
+		if under, err := publicsuffix.EffectiveTLDPlusOne(row_string(row, "host")); err == nil && under == site {
+			count++
+		}
+	}
+	return count
 }
 
 // mochi.account.networks() -> list: The networks a user may host accounts on,

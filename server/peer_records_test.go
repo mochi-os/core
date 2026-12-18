@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	p2p_crypto "github.com/libp2p/go-libp2p/core/crypto"
 	p2p_peer "github.com/libp2p/go-libp2p/core/peer"
@@ -65,6 +66,12 @@ func test_signed_record(t *testing.T, key p2p_crypto.PrivKey, id string, address
 // test_expires is the Expires an announcement sent now carries.
 func test_expires() int64 {
 	return now() + pubsub_expires_ttl
+}
+
+// test_sequence is the sequence libp2p gives a record signed ago seconds
+// before now: the signing time in nanoseconds (TimestampSeq).
+func test_sequence(ago int64) uint64 {
+	return uint64(now()-ago) * uint64(time.Second)
 }
 
 func peer_stored_addresses(id string) []string {
@@ -553,5 +560,110 @@ func TestPeerRecordReplayedAnnouncementRefreshesNothing(t *testing.T) {
 	// The subject's next announcement, an hour on, refreshes it.
 	if !peer_record_apply(id, record, id, second+peer_record_relay_maximum_age) || !peer_record_relayable(id) {
 		t.Error("CONTROL: after a restart, the subject's next announcement did not refresh the record")
+	}
+}
+
+// peer_record_updated is the time the record held for id counts as fresh
+// from, in memory and in peers.db.
+func peer_record_updated(id string) (int64, int64) {
+	peer_records_lock.Lock()
+	held := peer_records[id].Updated
+	peer_records_lock.Unlock()
+	return held, db_open("db/peers.db").integer64("select updated from records where id=?", id)
+}
+
+// TestPeerRecordFreshFromItsSignature: a record this host did not hold (never
+// held, swept or displaced) counted as fresh from the moment it was learned.
+// Signed records never expire, so anyone could relay a dead peer's last
+// record, or replay its last announcement within Expires, and make the record
+// relayable for another hour after each sweep or displacement. A record is as
+// fresh as its subject's own signature shows: when it signed the record, or
+// sent the announcement carrying it.
+func TestPeerRecordFreshFromItsSignature(t *testing.T) {
+	setup_peer_discovery_test(t)
+	relay := func(record string) {
+		peer_record_event(&Event{origin: "12D3KooWSomeCarrier", content: map[string]any{"record": record}})
+	}
+	// An announcement sent ninety minutes ago, still within its Expires.
+	replayed := now() + pubsub_expires_ttl - 5400
+
+	// A third party relays a record its subject signed two hours ago.
+	dead, key := test_host(t)
+	relay(test_signed_record(t, key, dead, []string{"/ip4/192.0.2.100/tcp/1443"}, test_sequence(7200)))
+	if peer_record_envelope(dead) == nil {
+		t.Fatal("CONTROL: the relayed record was not kept")
+	}
+	if peer_record_relayable(dead) {
+		t.Error("THE POINT (relayed): a record signed two hours ago is relayable once a third party relays it")
+	}
+	if _, saved := peer_record_updated(dead); saved > now()-7200+60 {
+		t.Errorf("THE POINT (saved): peers.db counts the relayed record fresh from %d, not from its signing, so a restart finds it fresh", saved)
+	}
+	// The sweep takes a record signed past the expiry, and a relay of it
+	// after the sweep brings it back no fresher.
+	ancient, key := test_host(t)
+	ancient_record := test_signed_record(t, key, ancient, []string{"/ip4/192.0.2.101/tcp/1443"}, test_sequence(peer_expiry+3600))
+	for range 2 {
+		relay(ancient_record)
+		if peer_record_envelope(ancient) == nil {
+			t.Fatal("CONTROL: the relayed record was not kept")
+		}
+		peer_records_sweep(now() - peer_expiry)
+		if peer_record_envelope(ancient) != nil {
+			t.Error("THE POINT (swept): a record signed past the expiry survived the sweep once relayed")
+		}
+	}
+
+	// One its subject signed just now relays.
+	live, key := test_host(t)
+	relay(test_signed_record(t, key, live, []string{"/ip4/192.0.2.102/tcp/1443"}, test_sequence(0)))
+	if !peer_record_relayable(live) {
+		t.Error("CONTROL: a record signed just now is not relayable once relayed")
+	}
+
+	// The subject's own announcement replayed: a record signed twenty days ago,
+	// as libp2p keeps one while the addresses hold, sent ninety minutes ago.
+	quiet, key := test_host(t)
+	stable := test_signed_record(t, key, quiet, []string{"/ip4/192.0.2.103/tcp/1443"}, test_sequence(20*86400))
+	if !peer_record_apply(quiet, stable, quiet, replayed) || peer_record_envelope(quiet) == nil {
+		t.Fatal("CONTROL: the announced record was not kept")
+	}
+	if peer_record_relayable(quiet) {
+		t.Error("THE POINT (replayed): the subject's announcement replayed ninety minutes on made its record relayable")
+	}
+	// Its announcement sent now refreshes it, though the record is old.
+	if !peer_record_apply(quiet, stable, quiet, test_expires()) || !peer_record_relayable(quiet) {
+		t.Error("CONTROL: the subject announcing its unchanged record now did not make it relayable")
+	}
+
+	// A record held from a third party's relay, which carries no Expires,
+	// refreshed by a replay of the subject's announcement.
+	held, key := test_host(t)
+	old := test_signed_record(t, key, held, []string{"/ip4/192.0.2.104/tcp/1443"}, test_sequence(20*86400))
+	relay(old)
+	if peer_record_envelope(held) == nil || peer_record_relayable(held) {
+		t.Fatal("CONTROL: the relayed record was not kept, or is relayable")
+	}
+	if !peer_record_apply(held, old, held, replayed) {
+		t.Fatal("CONTROL: the subject's announcement did not refresh a record held with no Expires")
+	}
+	if peer_record_relayable(held) {
+		t.Error("THE POINT (refreshed): the subject's announcement replayed ninety minutes on refreshed its record to now")
+	}
+
+	// A record signed by a clock running further ahead than pubsub allows
+	// counts as signed at no known time; one a little ahead counts as now.
+	ahead, key := test_host(t)
+	relay(test_signed_record(t, key, ahead, []string{"/ip4/192.0.2.105/tcp/1443"}, test_sequence(-(pubsub_expires_maximum - pubsub_expires_ttl + 3600))))
+	if peer_record_envelope(ahead) == nil {
+		t.Fatal("CONTROL: the relayed record was not kept")
+	}
+	if peer_record_relayable(ahead) {
+		t.Error("THE POINT (ahead): a record signed three hours ahead of this host's clock is relayable")
+	}
+	fast, key := test_host(t)
+	relay(test_signed_record(t, key, fast, []string{"/ip4/192.0.2.106/tcp/1443"}, test_sequence(-600)))
+	if updated, _ := peer_record_updated(fast); updated > now() || !peer_record_relayable(fast) {
+		t.Errorf("CONTROL: a record signed ten minutes ahead counts from %d, want now and relayable", updated)
 	}
 }

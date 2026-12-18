@@ -29,7 +29,9 @@ import (
 type SignedRecord struct {
 	Envelope []byte
 	Sequence uint64
-	Updated  int64
+	// Updated is when the subject last stood behind the record by its own
+	// signature (peer_record_issued), never when this host learned it.
+	Updated int64
 	// Expires is the signed Expires of the subject's own announcement that
 	// last stored or refreshed the record, 0 when none has: an announcement
 	// refreshes the record only with a later one (peer_record_refresh), so a
@@ -161,11 +163,35 @@ func peer_record_verify(encoded string) (id string, addresses []string, sequence
 	return id, addresses, rec.Seq, data, true
 }
 
+// peer_record_issued is when a record's subject is known, by its own
+// signature, to have stood behind the record: the later of when it signed the
+// record (libp2p's sequence is the signing time in nanoseconds, TimestampSeq)
+// and, for its own announcement (expires above 0), when it sent that (the
+// announcement's signed Expires less pubsub_expires_ttl), never later than
+// now. A record is as fresh as this, not as the moment this host learned it:
+// signed records never expire, so counting from that moment let anyone relay
+// a dead peer's last record, or replay its last announcement within Expires,
+// and make the record relayable for another hour after each sweep or
+// displacement. A signing time further ahead than the clock skew pubsub_fresh
+// allows counts for nothing, or a record signed by a clock running far ahead
+// would count as fresh for as long.
+func peer_record_issued(sequence uint64, expires int64) int64 {
+	issued := int64(0)
+	if signed := sequence / uint64(time.Second); signed <= uint64(now()+pubsub_expires_maximum-pubsub_expires_ttl) {
+		issued = int64(signed)
+	}
+	if expires > 0 {
+		issued = max(issued, expires-pubsub_expires_ttl)
+	}
+	return min(issued, now())
+}
+
 // peer_record_store keeps a verified record only when its sequence is strictly
 // newer than the stored one, and reports whether it was - the replay guard.
 // expires is the signed Expires of the subject's own announcement carrying it,
 // 0 when a third party relayed it; the later of it and the one held is kept,
-// so the subject's announcements are refreshed only past both.
+// so the subject's announcements are refreshed only past both. The record is
+// as fresh as its subject's signature shows (peer_record_issued).
 func peer_record_store(id string, sequence uint64, data []byte, expires int64) bool {
 	peer_records_lock.Lock()
 	stored, found := peer_records[id]
@@ -173,10 +199,11 @@ func peer_record_store(id string, sequence uint64, data []byte, expires int64) b
 		peer_records_lock.Unlock()
 		return false
 	}
+	issued := peer_record_issued(sequence, expires)
 	expires = max(expires, stored.Expires)
-	peer_records[id] = SignedRecord{Envelope: data, Sequence: sequence, Updated: now(), Expires: expires, Saved: now()}
+	peer_records[id] = SignedRecord{Envelope: data, Sequence: sequence, Updated: issued, Expires: expires, Saved: now()}
 	peer_records_lock.Unlock()
-	peer_record_save(id, data, sequence, expires)
+	peer_record_save(id, data, sequence, issued, expires)
 	return true
 }
 
@@ -219,16 +246,20 @@ func peer_record_apply(origin, encoded, source string, expires int64) bool {
 	return true
 }
 
-// peer_record_refresh marks the record held for id as announced again now,
-// where data is that very record, so it stays relayable (peer_record_relayable)
-// and the sweep keeps it, and reports whether it was. Only for the subject's
-// own announcement (peer_record_apply): a third party's relay of a record
+// peer_record_refresh marks the record held for id as announced again, where
+// data is that very record, so it stays relayable (peer_record_relayable) and
+// the sweep keeps it, and reports whether it was. Only for the subject's own
+// announcement (peer_record_apply): a third party's relay of a record
 // refreshes nothing, or a replayed relay would keep a dead peer's record fresh.
 // Only an announcement signed to expire after the one that last refreshed it
 // refreshes it, so a replay of that one refreshes nothing: the message dedup
 // that would otherwise refuse the replay lives in memory, and a restart or its
 // ceiling forgets it while the replay's Expires still stands, which kept a
-// dead peer's record relayable for up to three hours, not one.
+// dead peer's record relayable for up to three hours, not one. The record is
+// fresh from when the announcement was sent (peer_record_issued), not from
+// when it arrived, so a replay of an older one, past a record held with no
+// Expires (a third party's relay, or a row from before Expires was kept),
+// refreshes it only to that older time.
 func peer_record_refresh(id string, sequence uint64, data []byte, expires int64) bool {
 	peer_records_lock.Lock()
 	stored, found := peer_records[id]
@@ -236,7 +267,7 @@ func peer_record_refresh(id string, sequence uint64, data []byte, expires int64)
 		peer_records_lock.Unlock()
 		return false
 	}
-	stored.Updated = now()
+	stored.Updated = max(stored.Updated, peer_record_issued(sequence, expires))
 	stored.Expires = expires
 	write := stored.Saved < now()-peer_record_refresh_interval
 	if write {
@@ -245,7 +276,7 @@ func peer_record_refresh(id string, sequence uint64, data []byte, expires int64)
 	peer_records[id] = stored
 	peer_records_lock.Unlock()
 	if write {
-		peer_record_save(id, data, sequence, expires)
+		peer_record_save(id, data, sequence, stored.Updated, expires)
 	}
 	return true
 }
@@ -281,9 +312,9 @@ func peer_record_relay(id string) {
 }
 
 // peer_record_relayable reports whether we hold a record for id fresh
-// enough to relay on its behalf — never our own id, and only a record
-// refreshed within the freshness floor so we don't reintroduce a peer
-// at a stale address.
+// enough to relay on its behalf — never our own id, and only a record its
+// subject signed or announced within the freshness floor (peer_record_issued)
+// so we don't reintroduce a peer at a stale address.
 func peer_record_relayable(id string) bool {
 	if id == "" || id == net_id {
 		return false
@@ -314,11 +345,12 @@ func peer_record_seen(id string) {
 }
 
 // peer_record_save persists a peer's latest record, replacing any
-// earlier one, with the Expires of the subject's announcement that last
-// stored or refreshed it. Upsert so a refresh keeps the row's identity.
-func peer_record_save(id string, data []byte, sequence uint64, expires int64) {
+// earlier one, with when its subject last stood behind it (the record's
+// Updated) and the Expires of the subject's announcement that last stored or
+// refreshed it. Upsert so a refresh keeps the row's identity.
+func peer_record_save(id string, data []byte, sequence uint64, updated int64, expires int64) {
 	db := db_open("db/peers.db")
-	db.exec_bg("peer record save", "insert into records ( id, record, sequence, updated, expires ) values ( ?, ?, ?, ?, ? ) on conflict ( id ) do update set record=excluded.record, sequence=excluded.sequence, updated=excluded.updated, expires=excluded.expires", id, data, int64(sequence), now(), expires)
+	db.exec_bg("peer record save", "insert into records ( id, record, sequence, updated, expires ) values ( ?, ?, ?, ?, ? ) on conflict ( id ) do update set record=excluded.record, sequence=excluded.sequence, updated=excluded.updated, expires=excluded.expires", id, data, int64(sequence), updated, expires)
 }
 
 // peer_records_load fills the in-memory record cache from peers.db at

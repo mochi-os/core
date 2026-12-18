@@ -519,7 +519,7 @@ func (e *Event) route() error {
 			// release, and asking for it let a sender fill the resync maps with
 			// streams it invents.
 			if stored || !start {
-				go broadcast_request_resync(e.user, a, e.to, e.from, bkey, e.peer, after, start)
+				broadcast_request_resync(e.user, a, e.to, e.from, bkey, e.peer, after, start)
 			}
 			if !stored {
 				// Buffer full: NACK with pending-full so the sender keeps the row and
@@ -551,7 +551,7 @@ func (e *Event) route() error {
 		// until the next live event trips the gap detector.
 		if last := broadcast_received_get(bdb, e.peer, e.from, bkey); last >= bseq {
 			if pending, _ := bdb.exists("select 1 from pending where peer=? and source=? and key=? and sequence > ? limit 1", e.peer, e.from, bkey, last); pending {
-				go broadcast_request_resync(e.user, a, e.to, e.from, bkey, e.peer, last, false)
+				broadcast_request_resync(e.user, a, e.to, e.from, bkey, e.peer, last, false)
 			}
 		}
 	}

@@ -34,9 +34,10 @@ type mastodon_fake struct {
 	challenge     string
 	keys          []string
 	polls         int
-	exchanges     int    // the token requests it has had
-	revokes       int    // the tokens it was asked to revoke, with its registration
-	address       string // the account address verify_credentials answers, when not its own
+	exchanges     int      // the token requests it has had
+	revokes       int      // the tokens it was asked to revoke, with its registration
+	revoked       []string // each token revoked with a registration it holds, as "client token"
+	address       string   // the account address verify_credentials answers, when not its own
 }
 
 // mastodon_fake_registration is a registration a mastodon_fake holds: the
@@ -83,8 +84,11 @@ func create_mastodon_fake(t *testing.T) *mastodon_fake {
 		r.ParseForm()
 		f.lock.Lock()
 		defer f.lock.Unlock()
-		if registration, found := f.clients[r.Form.Get("client_id")]; found && r.Form.Get("token") == "mtok" && r.Form.Get("client_secret") == registration.secret {
-			f.revokes++
+		if registration, found := f.clients[r.Form.Get("client_id")]; found && r.Form.Get("client_secret") == registration.secret {
+			if r.Form.Get("token") == "mtok" {
+				f.revokes++
+			}
+			f.revoked = append(f.revoked, r.Form.Get("client_id")+" "+r.Form.Get("token"))
 		}
 		answer(w, 200, map[string]any{})
 	})
@@ -629,6 +633,71 @@ func TestMastodonUnlinkRevokes(t *testing.T) {
 	mastodon_clients_trim(networks, host)
 	if n := networks.integer("select count(*) from clients where host=? and id=?", host, client); n != 0 {
 		t.Error("THE POINT (released): the stale registration is kept after the account citing it was unlinked")
+	}
+}
+
+// TestMastodonRelinkRevokesTheReplacedToken: linking an account again replaced
+// its token in the account's data and left the old one standing on the
+// server, with nothing kept to end it. The token a link replaces is revoked
+// with the registration that issued it; one the server issued again unchanged
+// is not.
+func TestMastodonRelinkRevokesTheReplacedToken(t *testing.T) {
+	alice := create_linked_test_env(t)
+	fake := create_mastodon_fake(t)
+	thread := linked_thread(alice)
+	fn := sl.NewBuiltin("test", nil)
+	host := fake_host(fake.server)
+	session := login_create(alice.UID, "", "", "")
+	link := func() string {
+		t.Helper()
+		begun := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("mastodon")}, linked_kwargs("server", host, "target", "/settings/networks")))
+		q := oauth_hop(t, "mastodon", begun["url"].(string), session).Query()
+		fake.lock.Lock()
+		fake.challenge = q.Get("code_challenge")
+		fake.lock.Unlock()
+		_, location := link_return("mastodon", "state="+q.Get("state")+"&code=code-1", session)
+		return strings.TrimPrefix(location, "/settings/networks?linked=")
+	}
+	revoked := func() string {
+		fake.lock.Lock()
+		defer fake.lock.Unlock()
+		return strings.Join(fake.revoked, ", ")
+	}
+
+	id := link()
+	fake.lock.Lock()
+	client := fake.client
+	fake.lock.Unlock()
+	if l := linked_get(alice, id); l == nil || l.get("token") != "mtok" || l.get("client") != client {
+		t.Fatalf("CONTROL: the first link stored %+v", l)
+	}
+
+	// The server issues the same token again: there is nothing to end.
+	if again := link(); again != id {
+		t.Fatalf("CONTROL: linking again made account %q, want %q", again, id)
+	}
+	if r := revoked(); r != "" {
+		t.Errorf("THE POINT (unchanged): linking again with the token unchanged revoked %q", r)
+	}
+
+	// Linked again by another registration, with a new token.
+	networks := db_open("db/networks.db")
+	other := "http://other.example/_/auth/oauth/mastodon/callback"
+	networks.exec("insert into clients (host, network, redirect, id, secret, created, used) values (?, 'mastodon', ?, 'cid-other', 'sec-other', ?, ?)", host, other, now(), now())
+	fake.lock.Lock()
+	fake.clients["cid-other"] = mastodon_fake_registration{secret: "sec-other", redirect: other}
+	fake.lock.Unlock()
+	address := fake.server.URL + "/@alice"
+	profile := &linked_profile{ID: address, Address: "@alice@" + host, Name: "Alice", URL: address, Server: host}
+	row := linked_store(alice, "mastodon", profile, map[string]any{"token": "mtok-2", "client": "cid-other", "scopes": []string{"read", "write"}, "refreshed": now()})
+	if row_string(row, "id") != id {
+		t.Fatalf("CONTROL: the new token was stored in account %q, want %q", row_string(row, "id"), id)
+	}
+	if r := revoked(); r != client+" mtok" {
+		t.Errorf("THE POINT (replaced): revoked %q, want the replaced token ended once with the registration that issued it, %q", r, client)
+	}
+	if n := networks.integer("select count(*) from linked where user=? and account=? and client='cid-other'", alice.UID, id); n != 1 {
+		t.Error("CONTROL: the account does not cite the registration that issued its new token")
 	}
 }
 

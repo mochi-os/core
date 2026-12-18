@@ -97,7 +97,8 @@ func TestAnUnknownPeerSuppresses(t *testing.T) {
 	setup_peer_discovery_test(t)
 
 	subject, key := test_host(t)
-	record := test_signed_record(t, key, subject, []string{"/ip4/192.0.2.94/tcp/1443"}, 3)
+	// Signed now, as libp2p numbers a record, so it is fresh to relay.
+	record := test_signed_record(t, key, subject, []string{"/ip4/192.0.2.94/tcp/1443"}, test_sequence(0))
 	record_forget(subject)
 
 	peer_record_event(&Event{origin: "12D3KooWSomeCarrier", content: map[string]any{"record": record}})

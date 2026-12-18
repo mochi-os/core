@@ -292,7 +292,11 @@ var linked_stores sync.Map
 // linked_store keeps a newly linked account: the row of the same kind and
 // identifier is updated when the account was linked before, so a second link
 // renews the credential and keeps the id apps hold, else a row is made. The
-// chat manager is started for a chat account. Returns the row, decoded.
+// Mastodon token a second link replaces is ended on its server with the
+// registration that issued it, as an unlink ends one (mastodon_unlink), once
+// the session using it has stopped, so the session does not take the
+// revocation for the server signing it out. The chat manager is started for a
+// chat account. Returns the row, decoded.
 func linked_store(user *User, kind string, profile *linked_profile, data map[string]any) map[string]any {
 	db := db_user(user, "user")
 	defer db.close()
@@ -305,15 +309,17 @@ func linked_store(user *User, kind string, profile *linked_profile, data map[str
 	delete(data, "error")
 	// Found or made with the user's other links held off, so that two links
 	// of one account at once make one row.
-	id := func() string {
+	id, previous := func() (string, map[string]any) {
 		value, _ := linked_stores.LoadOrStore(user.UID, &sync.Mutex{})
 		lock := value.(*sync.Mutex)
 		lock.Lock()
 		defer lock.Unlock()
 		id := ""
+		var previous map[string]any
 		for _, row := range accounts_network(user, kind) {
 			if !account_hosted_flag(row) && account_data(row)["id"] == profile.ID {
 				id, _ = row["id"].(string)
+				previous = account_data(row)
 			}
 		}
 		if id == "" {
@@ -322,9 +328,20 @@ func linked_store(user *User, kind string, profile *linked_profile, data map[str
 		} else {
 			db.account_set(id, map[string]any{"identifier": profile.Address, "data": json_encode(data), "verified": now(), "enabled": 1})
 		}
-		return id
+		return id, previous
 	}()
 	if kind == "mastodon" {
+		// Revoked before the new registration is recorded, while the linked
+		// table still cites the old one and the trim keeps its secret.
+		token, _ := previous["token"].(string)
+		if replacement, _ := data["token"].(string); token != "" && token != replacement {
+			linked_stop(user.UID, id)
+			server, _ := previous["server"].(string)
+			client, _ := previous["client"].(string)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			mastodon_revoke(ctx, user, server, client, token)
+			cancel()
+		}
 		mastodon_issued(user, id, data)
 	}
 	row, _ := db.row("select id, type, label, identifier, data, created, verified, enabled, \"default\", device from accounts where id=?", id)

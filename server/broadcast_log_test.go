@@ -247,11 +247,13 @@ func TestBroadcastResyncThrottle(t *testing.T) {
 
 // broadcast_acknowledge_reset_for_test clears the pending-ack map so a leaked
 // 250 ms coalesce timer flushes into an empty map and returns before the
-// user_by_uid -> db_open call that reads data_dir, racing a later test's reset.
+// user_by_uid -> db_open call that reads data_dir, racing a later test's reset,
+// and waits for a flush whose timer fired before, which has its entry already.
 func broadcast_acknowledge_reset_for_test() {
 	broadcast_acknowledge_lock.Lock()
 	broadcast_acknowledge_pending_map = map[string]*broadcast_acknowledge_pending{}
 	broadcast_acknowledge_lock.Unlock()
+	broadcast_acknowledge_flushing.Wait()
 }
 
 // TestBroadcastAcknowledgeCoalesce - a burst for one (user, key, peer) bumps

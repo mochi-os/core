@@ -1157,7 +1157,7 @@ func TestPeerWritesSurviveADatabaseFault(t *testing.T) {
 		"peers_prune":             func() { peers_prune() },
 		"peer_names_save":         func() { peer_names_save(id) },
 		"peer_names_sweep":        func() { peer_names_sweep(now()) },
-		"peer_record_save":        func() { peer_record_save(id, []byte("record"), 1, 0) },
+		"peer_record_save":        func() { peer_record_save(id, []byte("record"), 1, now(), 0) },
 		"peer_records_sweep":      func() { peer_records_sweep(now()) },
 	} {
 		func() {

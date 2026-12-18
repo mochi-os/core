@@ -164,6 +164,102 @@ func TestBroadcastAcknowledgesTheDrainedWatermark(t *testing.T) {
 	}
 }
 
+// TestBroadcastGapAsksTheThrottleAsItIsSeen: a gap's resync request asked the
+// throttle on the goroutine the gap started, whenever that ran. Run after the
+// drain's advance had cleared the flag a test armed to hold it off, it went
+// out after its jitter, up to five seconds on, opening the user's databases
+// in whichever test came next as they were closed and removed: "upgrade to
+// version 5 failed: sql: database is closed" and a directory left not empty.
+// The throttle is asked before the gap's route returns, so a gap it holds off
+// starts nothing.
+func TestBroadcastGapAsksTheThrottleAsItIsSeen(t *testing.T) {
+	user, applied := broadcast_entity_receiver(t, "gapfeeds")
+	broadcast_entity_deliver(t, user, "gapfeeds", "origin", "feed-5", "feed-5", 1)
+	broadcast_resync_throttle(user.UID, "gapfeeds", "origin", "feed-5", "feed-5")
+
+	// Held, so a route that asks the throttle cannot return until it is let go.
+	broadcast_resync_lock.Lock()
+	held := true
+	defer func() {
+		if held {
+			broadcast_resync_lock.Unlock()
+		}
+	}()
+	routed := make(chan struct{})
+	var failure error
+	go func() {
+		defer close(routed)
+		e := &Event{id: event_id(), from: "feed-5", to: "receiver", user: user, service: "gapfeeds", event: "message", peer: "origin",
+			content: map[string]any{broadcast_content_key: "feed-5", broadcast_content_sequence: int64(3)}}
+		failure = e.route()
+	}()
+	select {
+	case <-routed:
+		t.Error("THE POINT: the gap's route returned without asking the throttle, leaving it to a goroutine that asks whenever it runs")
+	case <-time.After(200 * time.Millisecond):
+	}
+	broadcast_resync_lock.Unlock()
+	held = false
+	select {
+	case <-routed:
+		if failure != nil {
+			t.Fatalf("route of the gap: %v", failure)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the gap's route did not return once the throttle could answer")
+	}
+	if got := strings.Join(*applied, " "); got != "feed-5#1" {
+		t.Errorf("CONTROL: applied %q, want the event past the gap held", got)
+	}
+}
+
+// TestBroadcastAcknowledgeResetWaitsForAFlush: a flush whose timer fired as its
+// test ran past the coalesce window took its entry before the test's reset
+// cleared the map, and went on opening the user's databases while they were
+// closed and removed. The reset waits for a flush that has taken its entry.
+func TestBroadcastAcknowledgeResetWaitsForAFlush(t *testing.T) {
+	user, _ := broadcast_entity_receiver(t, "flushfeeds")
+	tag := broadcast_stream_tag(user.UID, "flushfeeds", "origin", "feed-6", "feed-6") + "|receiver"
+
+	// Held, so the flush, once its entry is taken, stops short of its databases.
+	apps_lock.Lock()
+	held := true
+	defer func() {
+		if held {
+			apps_lock.Unlock()
+		}
+	}()
+	broadcast_acknowledge_enqueue(user.UID, "flushfeeds", "receiver", "feed-6", "feed-6", "origin", 1)
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		broadcast_acknowledge_lock.Lock()
+		_, waiting := broadcast_acknowledge_pending_map[tag]
+		broadcast_acknowledge_lock.Unlock()
+		if !waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("CONTROL: the flush's timer did not take its entry")
+		}
+	}
+	reset := make(chan struct{})
+	go func() {
+		broadcast_acknowledge_reset_for_test()
+		close(reset)
+	}()
+	select {
+	case <-reset:
+		t.Error("THE POINT: the reset returned while a flush that had taken its entry was still running")
+	case <-time.After(200 * time.Millisecond):
+	}
+	apps_lock.Unlock()
+	held = false
+	select {
+	case <-reset:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the reset did not return once the flush could end")
+	}
+}
+
 // TestBroadcastReceivedInboundTakesTheSharedPosition: a receiver that held one
 // position for a key before streams were told apart by their sender carries it
 // to the key's own entity. Another sender of the key, seen for the first time,

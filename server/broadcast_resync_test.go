@@ -282,7 +282,7 @@ func TestResyncRequestAsksItsStart(t *testing.T) {
 		t.Fatal("CONTROL: no user or app")
 	}
 
-	broadcast_request_resync(user, a, from, stream_test_recipient, "ask-key", stream_test_peer, 7, true)
+	broadcast_resync_send(user, a, from, stream_test_recipient, "ask-key", stream_test_peer, 7, true)
 	row, _ := db_open("db/queue.db").row("select content from queue where event='broadcast/resync' and from_entity=?", from)
 	if row == nil {
 		t.Fatal("THE POINT: no resync request was queued")

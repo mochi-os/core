@@ -1974,6 +1974,11 @@ func broadcast_resync_point(db *DB, peer, entity, key string, last, sequence int
 // sequence before the first event it holds. Called from the gap-detection
 // wrapper in events.go. peer is the originating libp2p host, matching e.peer
 // on the inbound event.
+//
+// The throttle is asked here, as the gap is seen, and only a request it lets
+// through goes on, to broadcast_resync_send on a goroutine of its own: asked on
+// that goroutine, it would answer for whenever the goroutine ran, which may be
+// after a drain's advance has cleared the flag that holds the request off.
 func broadcast_request_resync(user *User, a *App, from, to, key, peer string, last int64, start bool) {
 	if user == nil || a == nil {
 		return
@@ -1981,10 +1986,15 @@ func broadcast_request_resync(user *User, a *App, from, to, key, peer string, la
 	if !broadcast_resync_throttle(user.UID, a.id, peer, to, key) {
 		return
 	}
+	go broadcast_resync_send(user, a, from, to, key, peer, last, start)
+}
+
+// broadcast_resync_send sends a resync request the throttle let through
+// (broadcast_request_resync), after its jitter.
+func broadcast_resync_send(user *User, a *App, from, to, key, peer string, last int64, start bool) {
 	// Jitter the send to spread simultaneous gap detections across
-	// subscribers - see broadcast_resync_jitter_maximum's comment. The
-	// caller is already in a goroutine (events.go fires this with a
-	// `go` statement), so the sleep doesn't block the apply path.
+	// subscribers - see broadcast_resync_jitter_maximum's comment. This runs
+	// on a goroutine of its own, so the sleep doesn't block the apply path.
 	time.Sleep(broadcast_resync_jitter())
 	if !broadcast_resync_ask(user.UID, a.id, peer, to, key, last, start) {
 		return
@@ -2055,6 +2065,13 @@ type broadcast_acknowledge_pending struct {
 var (
 	broadcast_acknowledge_lock        sync.Mutex
 	broadcast_acknowledge_pending_map = map[string]*broadcast_acknowledge_pending{}
+
+	// broadcast_acknowledge_flushing counts the flushes that have taken their
+	// entry and not yet ended, so that what removes the databases a flush
+	// reads and writes (a test's cleanup) can wait for them. Added to under
+	// the lock as the entry is taken, so clearing the entries under the lock
+	// and then waiting leaves no flush running.
+	broadcast_acknowledge_flushing sync.WaitGroup
 )
 
 // broadcast_acknowledge_enqueue accumulates the latest applied seq for one
@@ -2099,7 +2116,9 @@ func broadcast_acknowledge_flush(tag string) {
 		return
 	}
 	delete(broadcast_acknowledge_pending_map, tag)
+	broadcast_acknowledge_flushing.Add(1)
 	broadcast_acknowledge_lock.Unlock()
+	defer broadcast_acknowledge_flushing.Done()
 
 	user := user_by_uid(pending.user)
 	a := app_by_id(pending.app)

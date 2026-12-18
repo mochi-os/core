@@ -25,6 +25,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -210,7 +211,14 @@ func bluesky_linked(user *User, identity *bluesky_identity) *linked {
 	}}
 }
 
-// bluesky_session signs in with the app password.
+// bluesky_refused is a sign-in the server did not accept: the app password
+// wrong or revoked, or a session for another account.
+var bluesky_refused = errors.New("the server did not accept the sign-in")
+
+// bluesky_session signs in with the app password. The sign-in goes as a copy
+// holding no session, so it goes without the account's token, is never
+// renewed itself, and leaves the account's token as it was when it fails. A
+// refusal answers bluesky_refused; any other failure may pass.
 func bluesky_session(ctx context.Context, l *linked) error {
 	var session struct {
 		Access  string `json:"accessJwt"`
@@ -218,16 +226,19 @@ func bluesky_session(ctx context.Context, l *linked) error {
 		DID     string `json:"did"`
 		Handle  string `json:"handle"`
 	}
-	l.set("token", "")
-	status, body, err := bluesky_xrpc(ctx, l, "POST", "com.atproto.server.createSession", nil, map[string]any{"identifier": l.get("did"), "password": l.get("password")}, "", &session)
+	plain := &linked{user: l.user, id: l.id, kind: l.kind, data: map[string]any{"pds": l.get("pds")}}
+	status, body, err := bluesky_xrpc(ctx, plain, "POST", "com.atproto.server.createSession", nil, map[string]any{"identifier": l.get("did"), "password": l.get("password")}, "", &session)
 	if err != nil {
 		return err
 	}
 	if status == 400 || status == 401 {
-		return fmt.Errorf("the server did not accept the sign-in: %v", linked_failure(status, body))
+		return fmt.Errorf("%w: %v", bluesky_refused, linked_failure(status, body))
 	}
-	if status < 200 || status > 299 || session.Access == "" || session.DID != l.get("did") {
+	if status < 200 || status > 299 || session.Access == "" {
 		return fmt.Errorf("the sign-in failed: %v", linked_failure(status, body))
+	}
+	if session.DID != l.get("did") {
+		return fmt.Errorf("%w: the session is for another account", bluesky_refused)
 	}
 	l.set("token", session.Access)
 	l.set("refresh", session.Refresh)
@@ -241,7 +252,10 @@ func bluesky_session(ctx context.Context, l *linked) error {
 	return nil
 }
 
-// bluesky_refresh_session renews an app-password session, or signs in again.
+// bluesky_refresh_session renews an app-password session, or signs in again
+// when the server refuses the refresh. The account is signed out only by a
+// refusal: a failure that may pass, of the refresh or the sign-in, is the
+// request's own, and the next request renews again.
 func bluesky_refresh_session(ctx context.Context, l *linked) error {
 	var session struct {
 		Access  string `json:"accessJwt"`
@@ -249,26 +263,34 @@ func bluesky_refresh_session(ctx context.Context, l *linked) error {
 	}
 	if refresh := l.get("refresh"); refresh != "" {
 		request, err := http.NewRequestWithContext(ctx, "POST", l.get("pds")+"/xrpc/com.atproto.server.refreshSession", nil)
-		if err == nil {
-			request.Header.Set("Authorization", "Bearer "+refresh)
-			request.Header.Set("Accept", "application/json")
-			if response, err := network_send(ctx, l.user, "", l.get("server")+"|"+l.id, request, 0); err == nil {
-				body, _ := read_limited(response.Body, linked_body_maximum)
-				response.Body.Close()
-				if response.StatusCode == 200 && json.Unmarshal(body, &session) == nil && session.Access != "" {
-					l.set("token", session.Access)
-					l.set("refresh", session.Refresh)
-					l.save()
-					return nil
-				}
-			}
+		if err != nil {
+			return err
+		}
+		request.Header.Set("Authorization", "Bearer "+refresh)
+		request.Header.Set("Accept", "application/json")
+		response, err := network_send(ctx, l.user, "", l.get("server")+"|"+l.id, request, 0)
+		if err != nil {
+			return err
+		}
+		body, _ := read_limited(response.Body, linked_body_maximum)
+		response.Body.Close()
+		if response.StatusCode == 200 && json.Unmarshal(body, &session) == nil && session.Access != "" {
+			l.set("token", session.Access)
+			l.set("refresh", session.Refresh)
+			l.save()
+			return nil
+		}
+		if response.StatusCode != 400 && response.StatusCode != 401 {
+			return fmt.Errorf("the session refresh failed: %v", linked_failure(response.StatusCode, body))
 		}
 	}
 	if l.get("password") == "" {
 		return linked_signed_out
 	}
-	if err := bluesky_session(ctx, l); err != nil {
+	if err := bluesky_session(ctx, l); errors.Is(err, bluesky_refused) {
 		return linked_signed_out
+	} else if err != nil {
+		return err
 	}
 	l.save()
 	return nil

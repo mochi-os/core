@@ -36,7 +36,9 @@ type bluesky_fake struct {
 	thumbprint string            // the key of the session that signed in
 	pushes     int
 	expired    bool
-	refused    bool // a refresh is refused, so the app password is used again
+	refused    bool           // a refresh is refused, so the app password is used again
+	failing    map[string]int // what fails for a while ("refresh", "signin"), by the status it answers, or 0 to drop the connection
+	signins    int            // the password sign-ins asked for
 	revokes    int
 	records    []map[string]any
 	put        map[string]any       // the record the last putRecord wrote
@@ -44,6 +46,18 @@ type bluesky_fake struct {
 	keys       []string             // the key of each OAuth session signed in
 	revoked    []string             // the token of each revocation, its type's hint where one was given, and the key its proof was signed with
 	deleted    []string             // the credential each session was deleted with
+}
+
+// bluesky_fake_fail answers as a server failing for a while: with the status
+// given, or by dropping the connection for 0.
+func bluesky_fake_fail(w http.ResponseWriter, status int) {
+	if status != 0 {
+		answer(w, status, map[string]any{"error": "UpstreamFailure"})
+		return
+	}
+	if connection, _, err := w.(http.Hijacker).Hijack(); err == nil {
+		connection.Close()
+	}
 }
 
 // A bluesky_fake_session is the tokens a bluesky_fake signs a session in with.
@@ -242,6 +256,14 @@ func create_bluesky_fake(t *testing.T) *bluesky_fake {
 		return false
 	}
 	mux.HandleFunc("POST /xrpc/com.atproto.server.createSession", func(w http.ResponseWriter, r *http.Request) {
+		f.lock.Lock()
+		f.signins++
+		status, failing := f.failing["signin"]
+		f.lock.Unlock()
+		if failing {
+			bluesky_fake_fail(w, status)
+			return
+		}
 		body := json_body(r)
 		if body["identifier"] != f.did || body["password"] != "app-pass" {
 			answer(w, 401, map[string]any{"error": "AuthenticationRequired", "message": "Invalid identifier or password"})
@@ -265,7 +287,12 @@ func create_bluesky_fake(t *testing.T) *bluesky_fake {
 	mux.HandleFunc("POST /xrpc/com.atproto.server.refreshSession", func(w http.ResponseWriter, r *http.Request) {
 		f.lock.Lock()
 		refused := f.refused
+		status, failing := f.failing["refresh"]
 		f.lock.Unlock()
+		if failing {
+			bluesky_fake_fail(w, status)
+			return
+		}
 		if r.Header.Get("Authorization") != "Bearer r1" || refused {
 			answer(w, 400, map[string]any{"error": "ExpiredToken"})
 			return
@@ -1099,6 +1126,102 @@ func TestBlueskyStaleCopyMarksNothing(t *testing.T) {
 	}
 	if l := linked_get(alice, "relinked"); l == nil || l.get("error") == "" {
 		t.Error("CONTROL: the account's own session refused left it unmarked")
+	}
+}
+
+// TestBlueskySignInFailureKeepsTheAccount: an app-password account is signed
+// out only by a refusal. A refresh or a sign-in that fails for a reason that
+// may pass fails the request alone: the account is not marked, its session is
+// kept, no password sign-in follows a refresh that failed, and the next
+// request once the server answers again renews it.
+func TestBlueskySignInFailureKeepsTheAccount(t *testing.T) {
+	alice, fake := bluesky_test_setup(t)
+	thread := linked_thread_plain(alice)
+	fn := sl.NewBuiltin("test", nil)
+	account := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("bluesky")}, linked_kwargs("handle", fake.handle, "password", "app-pass")))
+	id := account["id"].(string)
+	test := func() bool {
+		return decoded(t)(api_account_test(thread, fn, sl.Tuple{sl.String(id)}, nil))["success"] == true
+	}
+	signins := func() int {
+		fake.lock.Lock()
+		defer fake.lock.Unlock()
+		return fake.signins
+	}
+	kept := func(when string) {
+		t.Helper()
+		l := linked_get(alice, id)
+		if l.get("error") != "" {
+			t.Errorf("THE POINT: %s marked the account signed out: %q", when, l.get("error"))
+		}
+		if l.get("token") != "a1" || l.get("refresh") != "r1" {
+			t.Errorf("THE POINT: %s left the session %q / %q, want a1 / r1 kept", when, l.get("token"), l.get("refresh"))
+		}
+	}
+
+	// The session expires and the refresh fails, its connection dropped or
+	// answered with a server error: nothing more is asked, and nothing
+	// changes.
+	for _, status := range []int{0, 502} {
+		fake.lock.Lock()
+		fake.expired = true
+		fake.failing = map[string]int{"refresh": status}
+		fake.lock.Unlock()
+		before := signins()
+		went := test()
+		if signins() != before {
+			t.Fatalf("THE POINT: a refresh that failed (%d) was followed by %d password sign-ins", status, signins()-before)
+		}
+		if went {
+			t.Fatalf("CONTROL: the request went through with its session expired and the refresh failing (%d)", status)
+		}
+		kept(fmt.Sprintf("a refresh that failed (%d)", status))
+	}
+
+	// The refresh is refused and the sign-in with the password fails.
+	fake.lock.Lock()
+	fake.refused = true
+	fake.failing = map[string]int{"signin": 503}
+	fake.lock.Unlock()
+	before := signins()
+	if test() {
+		t.Fatal("CONTROL: the request went through with the sign-in failing")
+	}
+	if signins() != before+1 {
+		t.Fatalf("CONTROL: %d sign-ins after a refused refresh, want 1", signins()-before)
+	}
+	kept("a sign-in that failed")
+	// The copy the renewal failed on keeps its session too, for its next
+	// request or any later save of it.
+	held := linked_get(alice, id)
+	if err := bluesky_renew(context.Background(), held); err == nil || err == linked_signed_out {
+		t.Fatalf("CONTROL: the renewal with the sign-in failing answered %v", err)
+	}
+	if held.get("token") != "a1" {
+		t.Errorf("THE POINT: the failed sign-in left the copy's token %q, want a1", held.get("token"))
+	}
+
+	// The server answers again: the next request signs in and goes through.
+	fake.lock.Lock()
+	fake.failing = nil
+	fake.issue = bluesky_fake_session{access: "a3", refresh: "r3"}
+	fake.lock.Unlock()
+	if !test() {
+		t.Fatal("THE POINT: the account did not renew once the server answered again")
+	}
+	if l := linked_get(alice, id); l.get("error") != "" || l.get("token") != "a3" || l.get("refresh") != "r3" {
+		t.Errorf("THE POINT: the renewal once the server answered again left %v", l.data)
+	}
+
+	// A sign-in the server refuses still signs the account out.
+	if err := db_user(alice, "user").account_data_set(id, map[string]any{"token": "a0", "password": "wrong"}); err != nil {
+		t.Fatal(err)
+	}
+	if test() {
+		t.Fatal("CONTROL: the request went through with its session and the password refused")
+	}
+	if l := linked_get(alice, id); l.get("error") == "" {
+		t.Error("THE POINT: a refused sign-in left the account unmarked")
 	}
 }
 

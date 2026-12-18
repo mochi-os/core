@@ -272,8 +272,7 @@ func network_state(name string) (string, string) {
 // busiest host has used in each, and each host's standing with the relay
 // (relays, and relay where there is one host); for Matrix each domain's signing key; for
 // XMPP each domain's room service, as {host, state, reason}, unavailable
-// ("dns") where its name does not lead to this server; and "development",
-// always true, for the settings app and Android client of the release before.
+// ("dns") where its name does not lead to this server.
 func api_server_networks(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "server/read"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -320,12 +319,7 @@ func api_server_networks(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 		}
 		networks[n] = state
 	}
-	return sl_encode(map[string]any{
-		// Always true: the settings app and the Android client of the release
-		// before hide their network sections without it.
-		"development": true,
-		"networks":    networks,
-	}), nil
+	return sl_encode(map[string]any{"networks": networks}), nil
 }
 
 // === Certificates ===

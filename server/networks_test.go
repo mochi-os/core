@@ -84,17 +84,6 @@ func TestServerNetworksStates(t *testing.T) {
 	if states["fediverse"]["state"] != "unavailable" || states["fediverse"]["reason"] != "domain" {
 		t.Errorf("THE POINT: with no domain rows = %v, want unavailable/domain", states["fediverse"])
 	}
-	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('example.com', 1, 1, 1)")
-
-	// The settings app and the Android client of the release before hide their
-	// network sections without "development", so it is always sent.
-	value, err := api_server_networks(thread, fn, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if answer, _ := sl_decode(value).(map[string]any); answer["development"] != true {
-		t.Errorf("THE POINT: development = %v, want true", answer["development"])
-	}
 }
 
 // TestCertificateCacheRecordsNewNames: the certificate cache counts a

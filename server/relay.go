@@ -37,8 +37,8 @@ import (
 
 // peer_relay_maximum_age — a peer counts as a relay candidate only if
 // it announced relay within this window. A relay refreshes the flag on
-// every hourly publish; one that stops being public stops announcing
-// and ages out.
+// every routine publish, twice in the window (peers_publish_interval); one
+// that stops being public stops announcing and ages out.
 const peer_relay_maximum_age = 3600
 
 // relay_reservations_default is the relay's MaxReservations when [relay]
@@ -248,7 +248,7 @@ func relay_load_tier(load int) int {
 var relay_announced_tier atomic.Int32
 
 // relay_load_changed requests a republish when our advertised load tier moves,
-// so peers learn it without waiting for the hourly publish. Cheap on every
+// so peers learn it without waiting for the routine publish. Cheap on every
 // reservation change: only tier boundaries republish.
 func relay_load_changed() {
 	tier := int32(relay_load_tier(relay_load_percent()))

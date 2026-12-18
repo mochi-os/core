@@ -519,7 +519,7 @@ func api_setting_set(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 
 	setting_set(name, value)
 	// Announce hostname changes immediately rather than waiting for the
-	// hourly publish.
+	// routine publish.
 	if name == "hostname" || name == "hostname_publish" {
 		peers_publish_request()
 	}

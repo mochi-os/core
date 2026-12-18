@@ -274,6 +274,29 @@ func bluesky_refresh_session(ctx context.Context, l *linked) error {
 	return nil
 }
 
+// bluesky_session_delete ends an app-password session on its hosting server,
+// best effort (com.atproto.server.deleteSession), which takes the session's
+// refresh token as its credential and no longer renews with it. The app
+// password stays the user's to remove on the server.
+func bluesky_session_delete(ctx context.Context, l *linked) {
+	refresh := l.get("refresh")
+	if refresh == "" {
+		return
+	}
+	request, err := http.NewRequestWithContext(ctx, "POST", l.get("pds")+"/xrpc/com.atproto.server.deleteSession", nil)
+	if err != nil {
+		return
+	}
+	request.Header.Set("Authorization", "Bearer "+refresh)
+	request.Header.Set("Accept", "application/json")
+	response, err := network_send(ctx, l.user, "", l.get("server")+"|"+l.id, request, 0)
+	if err != nil {
+		return
+	}
+	read_limited(response.Body, linked_body_maximum)
+	response.Body.Close()
+}
+
 // === OAuth ===
 
 // bluesky_client_base is where the client document a request's ceremony names
@@ -841,10 +864,16 @@ func bluesky_renew_oauth(ctx context.Context, l *linked) error {
 	return nil
 }
 
-// bluesky_forget revokes an OAuth session when the account is unlinked, best
-// effort.
+// bluesky_forget ends the account's session on its server when the account is
+// unlinked, or linked again with another (linked_supersede), best effort: an
+// OAuth session is revoked at its authorization server, where that names a
+// way to, and an app-password session is deleted on its hosting server.
 func bluesky_forget(ctx context.Context, l *linked) {
-	if l.data["oauth"] != true || l.get("token") == "" || bluesky_client_of(l) == "" {
+	if l.data["oauth"] != true {
+		bluesky_session_delete(ctx, l)
+		return
+	}
+	if l.get("token") == "" || bluesky_client_of(l) == "" {
 		return
 	}
 	server, err := bluesky_authorization(ctx, l.user, l.get("pds"))

@@ -557,8 +557,8 @@ func TestPeerRecordReplayedAnnouncementRefreshesNothing(t *testing.T) {
 	if peer_record_apply(id, record, id, second+peer_record_refresh_interval) || peer_record_relayable(id) {
 		t.Error("THE POINT: after a restart, a replay of an announcement refreshed only in memory refreshed the record")
 	}
-	// The subject's next announcement, an hour on, refreshes it.
-	if !peer_record_apply(id, record, id, second+peer_record_relay_maximum_age) || !peer_record_relayable(id) {
+	// The subject's next routine announcement, an interval on, refreshes it.
+	if !peer_record_apply(id, record, id, second+int64(peers_publish_interval/time.Second)) || !peer_record_relayable(id) {
 		t.Error("CONTROL: after a restart, the subject's next announcement did not refresh the record")
 	}
 }
@@ -665,5 +665,46 @@ func TestPeerRecordFreshFromItsSignature(t *testing.T) {
 	relay(test_signed_record(t, key, fast, []string{"/ip4/192.0.2.106/tcp/1443"}, test_sequence(-600)))
 	if updated, _ := peer_record_updated(fast); updated > now() || !peer_record_relayable(fast) {
 		t.Errorf("CONTROL: a record signed ten minutes ahead counts from %d, want now and relayable", updated)
+	}
+}
+
+// TestPeerRecordRelayableOnASlowClock: a record is as fresh as its subject's
+// own clock says it signed or announced it, so a subject whose clock runs
+// slow is relayable for that much less of the relay age after each
+// announcement. Announcing once in the whole age, a subject twenty minutes
+// slow went unrelayable for the last twenty minutes before each announcement,
+// and one a whole age slow was never relayable. A subject announces twice in
+// the age (peers_publish_interval), so one up to half the age slow is still
+// relayable as its next announcement falls due. The age itself stands: an
+// announcement its subject's clock puts further back than that counts for
+// nothing.
+func TestPeerRecordRelayableOnASlowClock(t *testing.T) {
+	setup_peer_discovery_test(t)
+	interval := int64(peers_publish_interval / time.Second)
+	// due is how long ago a subject last announced when its next
+	// announcement falls due a second from now.
+	due := interval - 1
+	// announce applies the announcement a subject sent due ago by a clock
+	// running slow seconds behind, of a record it signed as it sent it.
+	announce := func(address string, slow int64) string {
+		t.Helper()
+		subject, key := test_host(t)
+		record := test_signed_record(t, key, subject, []string{address}, test_sequence(due+slow))
+		if !peer_record_apply(subject, record, subject, now()-due-slow+pubsub_expires_ttl) || peer_record_envelope(subject) == nil {
+			t.Fatal("CONTROL: the announced record was not kept")
+		}
+		return subject
+	}
+
+	if !peer_record_relayable(announce("/ip4/192.0.2.110/tcp/1443", 20*60)) {
+		t.Errorf("THE POINT: a subject whose clock runs twenty minutes slow is not relayable %d seconds after it announced, with its next announcement not yet due", due)
+	}
+	if !peer_record_relayable(announce("/ip4/192.0.2.111/tcp/1443", 0)) {
+		t.Error("CONTROL: a subject whose clock is right is not relayable as its next announcement falls due")
+	}
+	// Past the room the interval leaves in the age, the record is as old as
+	// its subject's signature says.
+	if room := peer_record_relay_maximum_age - interval; peer_record_relayable(announce("/ip4/192.0.2.112/tcp/1443", room+60)) {
+		t.Errorf("CONTROL: a subject whose clock runs %d seconds slow, past the %d the interval leaves, is relayable as its next announcement falls due", room+60, room)
 	}
 }

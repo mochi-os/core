@@ -292,11 +292,9 @@ var linked_stores sync.Map
 // linked_store keeps a newly linked account: the row of the same kind and
 // identifier is updated when the account was linked before, so a second link
 // renews the credential and keeps the id apps hold, else a row is made. The
-// Mastodon token a second link replaces is ended on its server with the
-// registration that issued it, as an unlink ends one (mastodon_unlink), once
-// the session using it has stopped, so the session does not take the
-// revocation for the server signing it out. The chat manager is started for a
-// chat account. Returns the row, decoded.
+// credential a second link replaces is ended on its server as an unlink ends
+// one (linked_supersede). The chat manager is started for a chat account.
+// Returns the row, decoded.
 func linked_store(user *User, kind string, profile *linked_profile, data map[string]any) map[string]any {
 	db := db_user(user, "user")
 	defer db.close()
@@ -330,18 +328,11 @@ func linked_store(user *User, kind string, profile *linked_profile, data map[str
 		}
 		return id, previous
 	}()
+	// A Mastodon token is revoked before the new registration is recorded,
+	// while the linked table still cites the old one and the trim keeps its
+	// secret.
+	linked_supersede(user, id, kind, previous, data)
 	if kind == "mastodon" {
-		// Revoked before the new registration is recorded, while the linked
-		// table still cites the old one and the trim keeps its secret.
-		token, _ := previous["token"].(string)
-		if replacement, _ := data["token"].(string); token != "" && token != replacement {
-			linked_stop(user.UID, id)
-			server, _ := previous["server"].(string)
-			client, _ := previous["client"].(string)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			mastodon_revoke(ctx, user, server, client, token)
-			cancel()
-		}
 		mastodon_issued(user, id, data)
 	}
 	row, _ := db.row("select id, type, label, identifier, data, created, verified, enabled, \"default\", device from accounts where id=?", id)
@@ -350,6 +341,60 @@ func linked_store(user *User, kind string, profile *linked_profile, data map[str
 		linked_start(l)
 	}
 	return row
+}
+
+// linked_supersede ends on its server the credential a second link of an
+// account replaced, with what an unlink ends one with (linked_forget), best
+// effort and within ten seconds: a Mastodon token is revoked with the
+// registration that issued it, and a Bluesky session is revoked or deleted.
+// previous is the account's data before the link, nil for an account first
+// linked, and data what the link brought: where that is the session the
+// account already had, nothing is ended (linked_continued). The session using
+// the credential is stopped first, so that it does not take the ending for
+// the server signing the account out. The credential is ended under no
+// account id, so one renewed on its way to being ended is written to no row
+// (save).
+//
+// A Matrix device is left signed in: the account's encryption device goes on
+// acting as the device first linked (encryption_open), so logging it out
+// would take away the keys the account still encrypts with.
+func linked_supersede(user *User, id string, kind string, previous map[string]any, data map[string]any) {
+	var end func(context.Context, *linked)
+	switch kind {
+	case "mastodon":
+		end = func(ctx context.Context, l *linked) {
+			mastodon_revoke(ctx, l.user, l.get("server"), l.get("client"), l.get("token"))
+		}
+	case "bluesky":
+		end = bluesky_forget
+	}
+	if end == nil || previous == nil || linked_continued(kind, previous, data) {
+		return
+	}
+	linked_stop(user.UID, id)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	end(ctx, &linked{user: user, kind: kind, data: previous})
+}
+
+// linked_continued reports whether what a second link of an account brought
+// is the session the account already had, which ending would end the new
+// credential too: the same token, or the same Bluesky session with its tokens
+// renewed, which keeps its refresh token until that is next used, and under
+// OAuth its key for as long as it lasts.
+func linked_continued(kind string, previous map[string]any, data map[string]any) bool {
+	same := func(key string) bool {
+		held, _ := previous[key].(string)
+		brought, _ := data[key].(string)
+		return held != "" && held == brought
+	}
+	if same("token") {
+		return true
+	}
+	if kind == "bluesky" {
+		return same("refresh") || (previous["oauth"] == true && data["oauth"] == true && same("key"))
+	}
+	return false
 }
 
 // linked_signin makes a Mastodon or Bluesky account the user has signed in to
@@ -1300,16 +1345,35 @@ func (l *linked) request(ctx context.Context, method string, address string, hea
 		// with a token has one to renew.
 		if !renewed && l.get("token") != "" && l.expired(response.StatusCode, data) {
 			renewed = true
+			token, refresh := l.get("token"), l.get("refresh")
 			if err := l.renew(ctx); err == nil {
 				continue
 			} else if errors.Is(err, linked_signed_out) {
-				l.set("error", err.Error())
-				l.save()
+				// The account is marked only while it still holds the
+				// credential refused: one linked again since, or renewed by
+				// another copy, holds one this copy never tried, and what
+				// the failed renewal left of this copy's is not written over
+				// it.
+				if l.current(token, refresh) {
+					l.set("error", err.Error())
+					l.save()
+				}
 				return response.StatusCode, data, response.Header, err
 			}
 		}
 		return response.StatusCode, data, response.Header, nil
 	}
+}
+
+// current reports whether the account's row still holds the credential given,
+// the one this copy of the account acted with. A copy with no account id, as
+// a credential being ended has (linked_supersede), is no row's.
+func (l *linked) current(token string, refresh string) bool {
+	if l.id == "" {
+		return false
+	}
+	held := linked_get(l.user, l.id)
+	return held != nil && held.get("token") == token && held.get("refresh") == refresh
 }
 
 // json sends a request whose body, when not nil, is JSON, and decodes a 2xx

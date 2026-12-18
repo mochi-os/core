@@ -9,6 +9,7 @@ package main
 import (
 	"sync"
 	"testing"
+	"time"
 )
 
 // setup_broadcast_log_test gives a temp dir + DB scoped to the test.
@@ -349,8 +350,15 @@ func TestBroadcastAcknowledgeFlush(t *testing.T) {
 }
 
 // TestBroadcastResyncJitter — values stay within [0, maximum), spread
-// across the interval across many calls (not a stuck constant).
+// across the interval across many calls (not a stuck constant). Under the
+// maximum a server has: the tests' own is zero (TestMain), which is no delay.
 func TestBroadcastResyncJitter(t *testing.T) {
+	if jitter := broadcast_resync_jitter(); jitter != 0 {
+		t.Errorf("jitter with no maximum must be none, got %v", jitter)
+	}
+	saved := broadcast_resync_jitter_maximum
+	broadcast_resync_jitter_maximum = 5 * time.Second
+	t.Cleanup(func() { broadcast_resync_jitter_maximum = saved })
 	const samples = 1000
 	seen := make(map[int64]int)
 	for i := 0; i < samples; i++ {

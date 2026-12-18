@@ -65,9 +65,12 @@ func setup_replication_test(t *testing.T) {
 	// globals it reads still hold the values it started under, and so do the
 	// error reports its queue made (queue_error_report), which go on
 	// goroutines of their own and read the dispatch a later test stands in for.
+	// A resync request a gap started (broadcast_request_resync) reads this
+	// server's id as it is queued.
 	t.Cleanup(func() {
 		workers_drain_test(500 * time.Millisecond)
 		queue_errors_wait()
+		broadcast_resync_sending.Wait()
 		net_id = previous_id
 	})
 
@@ -145,6 +148,10 @@ func test_bare_directory(t testing.TB) string {
 	directory := data_dir
 	t.Cleanup(func() {
 		presence_settle()
+		// A gap delivered in the test asks for a resync on a goroutine of its
+		// own (broadcast_request_resync), which reads the test's databases
+		// and queues its request in them.
+		broadcast_resync_sending.Wait()
 		// Error reports the test's queue made read its databases.
 		queue_errors_wait()
 		// A directory row stored in the test wakes the rows queued for its

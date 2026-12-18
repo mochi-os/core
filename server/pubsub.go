@@ -65,8 +65,8 @@ const (
 
 	// pubsub_expires_ttl is how long a flooded announcement stays valid. Must
 	// exceed the longest queue-broadcast retry interval (retry_delays' 3600s) and
-	// the hourly peers_publish cadence; asserted by
-	// TestPubsubExpiresTTLExceedsMaxRetry.
+	// the peers_publish cadence (peers_publish_interval); the first is asserted
+	// by TestPubsubExpiresTTLExceedsMaxRetry.
 	pubsub_expires_ttl = 2 * 3600 // 2 hours
 
 	// pubsub_expires_maximum bounds how far in the future an Expires may sit

@@ -70,13 +70,19 @@ output, so the effective configuration is safe to copy into bug reports.
     entry moved, where it went and who made it; the next start goes ahead,
     and names any move a start stopped before naming. Delete what was
     moved with the directory made for it, **cmd /c rmdir /s /q**
-    "*place*", or copy back what you put there yourself from an elevated
-    command prompt, which makes the Administrators group its owner, then
-    delete *name*~removed-*random*. Of a directory, make it again from an
-    elevated command prompt and copy back into it only the files you
-    recognise, never the directory itself: it would take the permissions
-    of where it is copied to, and could carry a junction another account
-    put in it. A data or cache directory another account made is moved
+    "*place*", or first put back what you put there yourself, from an
+    elevated command prompt, which makes the Administrators group its
+    owner, then delete *name*~removed-*random*. Never copy back what was
+    moved: the account that made it can still change it after you have
+    checked it. Where the server made a copy of it there, its name with
+    *-checked* after it, which no other account can change, check that
+    copy and copy it back; where it made none, write the file anew with
+    what it should hold. Of a directory, make it again from an elevated
+    command prompt and copy into it only the files you recognise from
+    the server's copy, never that directory itself, which would take the
+    permissions of where it is copied to, and write anew any you
+    recognise that the copy lacks. A data or cache directory another
+    account made is moved
     there the same way, but only when it holds nothing, or nothing but
     names only Mochi writes there (*.keep*, and in the data directory
     *p2p*, *pictrs*, *audit.log*), or is at its default path; so is one
@@ -85,12 +91,14 @@ output, so the effective configuration is safe to copy into bug reports.
     control, at its default path alone. Any other may be another account's
     own directory named by mistake, and is refused as it is: set the
     setting to a directory of its own. The next start makes a new one; to
-    keep what a moved one held, start Mochi, stop it, then copy back into
-    the new directory only the files you recognise. A directory on the
-    way to it that another account made is refused: rename it aside, make
-    it again from an elevated command prompt, move back into it the
-    directories the server keeps there, and copy back only files you
-    recognise. Below the directory itself, the server judges permissions
+    keep what a moved one held, start Mochi, stop it, then copy into the
+    new directory only the files you recognise from the server's copy of
+    it, or write them anew where it made none. A directory on the way to
+    it that another account made is refused: rename it aside, make it
+    again from an elevated command prompt, move back into it the
+    directories the server keeps there, and write into it anew only the
+    files you recognise, never copying them from the one renamed aside.
+    Below the directory itself, the server judges permissions
     during a first lock and during a re-lock, which a change to the
     directory's own permissions brings about, never at an ordinary start.
     An entry the server's accounts own is never moved for its permissions.

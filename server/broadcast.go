@@ -1937,19 +1937,30 @@ func broadcast_resync_clear(user, app, peer, entity, key string) {
 
 // broadcast_resync_jitter_maximum bounds the random delay before a resync
 // request leaves the subscriber, spreading a restart's simultaneous gap
-// detections so the owner does not take every request in one second.
-const broadcast_resync_jitter_maximum = 5 * time.Second
+// detections so the owner does not take every request in one second. A
+// variable so tests can send at once: at zero there is no delay.
+var broadcast_resync_jitter_maximum = 5 * time.Second
+
+// broadcast_resync_sending counts the resync requests on their way out
+// (broadcast_request_resync), each on a goroutine of its own, so that what
+// removes the databases a send reads and queues in (a test's cleanup) can wait
+// for them.
+var broadcast_resync_sending sync.WaitGroup
 
 // broadcast_resync_jitter returns a uniform random delay in
 // [0, broadcast_resync_jitter_maximum). Uses crypto/rand because it's
 // the rand source the rest of the package already imports; the jitter
 // only needs randomness, not unpredictability.
 func broadcast_resync_jitter() time.Duration {
+	maximum := broadcast_resync_jitter_maximum
+	if maximum <= 0 {
+		return 0
+	}
 	var buffer [2]byte
 	if _, err := rand.Read(buffer[:]); err != nil {
 		return 0
 	}
-	return time.Duration(int(buffer[0])<<8|int(buffer[1])) * time.Millisecond % broadcast_resync_jitter_maximum
+	return time.Duration(int(buffer[0])<<8|int(buffer[1])) * time.Millisecond % maximum
 }
 
 // broadcast_resync_point is what a gap in the stream from entity on peer under
@@ -1978,7 +1989,8 @@ func broadcast_resync_point(db *DB, peer, entity, key string, last, sequence int
 // The throttle is asked here, as the gap is seen, and only a request it lets
 // through goes on, to broadcast_resync_send on a goroutine of its own: asked on
 // that goroutine, it would answer for whenever the goroutine ran, which may be
-// after a drain's advance has cleared the flag that holds the request off.
+// after a drain's advance has cleared the flag that holds the request off. The
+// send is counted until it ends (broadcast_resync_sending).
 func broadcast_request_resync(user *User, a *App, from, to, key, peer string, last int64, start bool) {
 	if user == nil || a == nil {
 		return
@@ -1986,7 +1998,9 @@ func broadcast_request_resync(user *User, a *App, from, to, key, peer string, la
 	if !broadcast_resync_throttle(user.UID, a.id, peer, to, key) {
 		return
 	}
-	go broadcast_resync_send(user, a, from, to, key, peer, last, start)
+	broadcast_resync_sending.Go(func() {
+		broadcast_resync_send(user, a, from, to, key, peer, last, start)
+	})
 }
 
 // broadcast_resync_send sends a resync request the throttle let through

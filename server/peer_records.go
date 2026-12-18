@@ -65,9 +65,10 @@ var (
 
 const (
 	// peer_record_relay_maximum_age — only relay a record fresh enough
-	// that its addresses are likely still good. A live peer refreshes
-	// its record hourly, so an hour bounds relay to currently-active
-	// peers.
+	// that its addresses are likely still good. A live peer announces its
+	// record twice in this long (peers_publish_interval), so it bounds relay
+	// to currently-active peers, and one whose clock runs up to half of it
+	// slow stays relayable.
 	peer_record_relay_maximum_age = 3600
 
 	// peer_record_refresh_interval is how long after peers.db's row for a
@@ -224,7 +225,7 @@ func peer_record_newer(id string, sequence uint64) bool {
 // under the same ceiling as its peer. The record held, announced again by its
 // subject, is refreshed (peer_record_refresh) and its addresses applied:
 // libp2p signs a new record only when the addresses change, so a server whose
-// addresses hold announces the same one every hour. expires is the
+// addresses hold announces the same one every time. expires is the
 // announcement's signed Expires. Reports whether the record was valid and
 // newer, or the one held refreshed.
 func peer_record_apply(origin, encoded, source string, expires int64) bool {
@@ -359,8 +360,9 @@ func peer_record_save(id string, data []byte, sequence uint64, updated int64, ex
 // in the peer_record_refresh_interval after it were refreshed in memory only,
 // each signed up to that much (and its delivery time) later, so the Expires an
 // announcement must pass is taken as twice that past the row's. A replay of
-// one of them then refreshes nothing, and the subject's next hourly
-// announcement still passes before the record goes stale.
+// one of them then refreshes nothing, and the subject's next routine
+// announcement, peers_publish_interval after its last, still passes before
+// the record goes stale.
 func peer_records_load() {
 	var rows []peer_record_row
 	db := db_open("db/peers.db")
@@ -376,8 +378,8 @@ func peer_records_load() {
 }
 
 // peer_records_sweep drops records for peers gone quiet, with the same
-// expiry as the address prune. A live peer republishes hourly, keeping
-// its record fresh.
+// expiry as the address prune. A live peer republishes every
+// peers_publish_interval, keeping its record fresh.
 func peer_records_sweep(expiry int64) {
 	db := db_open("db/peers.db")
 	db.exec_bg("peer records sweep", "delete from records where updated<?", expiry)

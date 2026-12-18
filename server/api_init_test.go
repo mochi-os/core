@@ -24,11 +24,15 @@ import (
 // are to a server once its data directory is secured. The git the tests run
 // reads no global or system configuration: a developer's own settings (one
 // that refuses bare repositories unless named with --git-dir, a hook, a
-// default branch) would otherwise decide whether a test passes.
+// default branch) would otherwise decide whether a test passes. A gap's resync
+// request goes out at once, with no jitter: the cleanup every test's data
+// directory has waits for it (test_bare_directory), and would otherwise wait
+// up to five seconds for each.
 func TestMain(m *testing.M) {
 	os.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	os.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	data_secured.Store(true)
+	broadcast_resync_jitter_maximum = 0
 	api_init()
 	events_init()
 	directory_init()

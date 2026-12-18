@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -257,6 +258,93 @@ func TestBroadcastAcknowledgeResetWaitsForAFlush(t *testing.T) {
 	case <-reset:
 	case <-time.After(10 * time.Second):
 		t.Fatal("the reset did not return once the flush could end")
+	}
+}
+
+// TestBroadcastGapSendEndsWithItsTest: a gap delivered with no resync held in
+// flight sent its request on a goroutine nothing waited for, after a jitter of
+// up to five seconds, by when the test that delivered it had ended: the send
+// read and queued in the databases of whichever test came next, or in a
+// directory being removed. A gap's send is counted until it ends
+// (broadcast_resync_sending), the tests' sends wait no jitter (TestMain), and
+// the cleanup every test's data directory has waits for the sends counted
+// (test_bare_directory).
+func TestBroadcastGapSendEndsWithItsTest(t *testing.T) {
+	if broadcast_resync_jitter_maximum != 0 {
+		t.Errorf("THE POINT (at once): a gap's send waits a jitter of up to %v in the tests, which each test's cleanup would wait out", broadcast_resync_jitter_maximum)
+	}
+
+	// A send counted, as a gap's is, that ends a while after the test's body.
+	var ended atomic.Bool
+	t.Run("directory", func(t *testing.T) {
+		test_bare_directory(t)
+		broadcast_resync_sending.Go(func() {
+			time.Sleep(300 * time.Millisecond)
+			ended.Store(true)
+		})
+	})
+	if !ended.Load() {
+		t.Error("THE POINT (waited): a test's data directory went while a resync send was still on its way out")
+	}
+
+	user, _ := broadcast_entity_receiver(t, "sendfeeds")
+	db := db_app_system(user, app_by_id("sendfeeds"))
+	defer db.close()
+	// The throttle is held, so the gap's route stops as it asks it, past its
+	// last use of the apps. With the apps then held too, the send the route
+	// starts once the throttle answers stops short of its databases.
+	broadcast_resync_lock.Lock()
+	throttled, locked := true, false
+	defer func() {
+		if throttled {
+			broadcast_resync_lock.Unlock()
+		}
+		if locked {
+			apps_lock.Unlock()
+		}
+	}()
+	routed := make(chan error, 1)
+	go func() {
+		e := &Event{id: event_id(), from: "feed-7", to: "receiver", user: user, service: "sendfeeds", event: "message", peer: "origin",
+			content: map[string]any{broadcast_content_key: "feed-7", broadcast_content_sequence: int64(2)}}
+		routed <- e.route()
+	}()
+	for deadline := time.Now().Add(10 * time.Second); db.integer("select count(*) from pending where peer='origin' and source='feed-7' and key='feed-7'") == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("CONTROL: the event past the gap was not held")
+		}
+	}
+	apps_lock.Lock()
+	locked = true
+	broadcast_resync_lock.Unlock()
+	throttled = false
+	select {
+	case err := <-routed:
+		if err != nil {
+			t.Fatalf("route of the gap: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("CONTROL: the gap's route did not return once the throttle could answer")
+	}
+	settled := make(chan struct{})
+	go func() {
+		broadcast_resync_sending.Wait()
+		close(settled)
+	}()
+	select {
+	case <-settled:
+		t.Error("THE POINT (counted): nothing counts a gap's resync send while it is on its way out")
+	case <-time.After(200 * time.Millisecond):
+	}
+	apps_lock.Unlock()
+	locked = false
+	select {
+	case <-settled:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the send did not end once it could reach its databases")
+	}
+	if n := db_open("db/queue.db").integer("select count(*) from queue where event='broadcast/resync' and to_entity='feed-7'"); n != 1 {
+		t.Errorf("CONTROL: %d resync requests queued by the time the send ended, want 1", n)
 	}
 }
 

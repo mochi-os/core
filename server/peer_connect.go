@@ -458,6 +458,17 @@ func peer_reconnect_abandon(id string) {
 // interval instead of one per request.
 const peers_publish_minimum_interval = 30 * time.Second
 
+// peers_publish_interval is how far apart the publish loop's announcements
+// are when nothing asks for one: half of peer_record_relay_maximum_age. A
+// record is as fresh as its subject's own clock says its last announcement
+// was (peer_record_issued), so a subject whose clock runs slow is relayable
+// for that much less of the age after each announcement, and announcing once
+// in the whole age would leave even a correct clock no room. At half, a clock
+// up to half the age slow, less the time an announcement takes to arrive, is
+// always relayable. A relay's flag, kept peer_relay_maximum_age from each
+// announcement, has the same room.
+const peers_publish_interval = peer_record_relay_maximum_age / 2 * time.Second
+
 // peers_publish_addresses_maximum caps how many addresses one publish carries
 // and how many a receiver applies, bounding what a hostile publisher can push
 // into receivers' peers.db.
@@ -492,10 +503,12 @@ func peers_publish() {
 		}
 		m.publish(false)
 
+		// The throttle's sleep below is part of the wait for a routine
+		// publish, so those are peers_publish_interval apart.
 		select {
 		case <-peer_publish_chan:
 			debug("Peer publish requested")
-		case <-time.After(time.Hour):
+		case <-time.After(peers_publish_interval - peers_publish_minimum_interval):
 			debug("Peer routine publish")
 		}
 		time.Sleep(peers_publish_minimum_interval)

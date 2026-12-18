@@ -724,6 +724,30 @@ func (db *DB) account_set(id string, updates map[string]any) {
 // other's change, which data read earlier and written back whole would not.
 // A row with no data takes the keys alone.
 func (db *DB) account_data_set(id string, changes map[string]any) error {
+	expression, values := account_data_expression(changes)
+	if expression == "" {
+		return nil
+	}
+	return db.exec_e("update accounts set data="+expression+" where id=?", append(values, id)...)
+}
+
+// account_data_swap is account_data_set only where the account's data still
+// holds the value given at a key, a missing key holding the empty string: the
+// check and the write are one statement. It answers whether it wrote, not
+// where the key holds another value by now or the row is gone.
+func (db *DB) account_data_swap(id string, key string, held string, changes map[string]any) (bool, error) {
+	expression, values := account_data_expression(changes)
+	if expression == "" {
+		return false, nil
+	}
+	row, err := db.row("update accounts set data="+expression+" where id=? and coalesce(json_extract(coalesce(nullif(data, ''), '{}'), ?), '')=? returning id", append(values, id, "$."+key, held)...)
+	return row != nil, err
+}
+
+// account_data_expression is the expression an account's data takes with
+// keys set, and those given nil removed, with its values; empty for no
+// changes.
+func account_data_expression(changes map[string]any) (string, []any) {
 	var removed, set []any
 	for _, key := range slices.Sorted(maps.Keys(changes)) {
 		if value := changes[key]; value == nil {
@@ -733,7 +757,7 @@ func (db *DB) account_data_set(id string, changes map[string]any) error {
 		}
 	}
 	if len(removed) == 0 && len(set) == 0 {
-		return nil
+		return "", nil
 	}
 	expression := "coalesce(nullif(data, ''), '{}')"
 	if len(removed) > 0 {
@@ -742,7 +766,7 @@ func (db *DB) account_data_set(id string, changes map[string]any) error {
 	if len(set) > 0 {
 		expression = "json_set(" + expression + strings.Repeat(", ?, json(?)", len(set)/2) + ")"
 	}
-	return db.exec_e("update accounts set data="+expression+" where id=?", append(append(removed, set...), id)...)
+	return expression, append(removed, set...)
 }
 
 // provider_placeholder returns a field's placeholder in the caller's language.
@@ -2021,6 +2045,7 @@ func api_account_remove(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 		ctx, cancel := context.WithTimeout(thread_context(t), 10*time.Second)
 		defer cancel()
 		linked_forget(ctx, l)
+		defer linked_removed(user.UID, l.id)
 		linked_signin_end(l)
 	}
 	// A hosted account's followers are told it is gone, and its id answers

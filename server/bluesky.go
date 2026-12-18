@@ -277,24 +277,34 @@ func bluesky_refresh_session(ctx context.Context, l *linked) error {
 // bluesky_session_delete ends an app-password session on its hosting server,
 // best effort (com.atproto.server.deleteSession), which takes the session's
 // refresh token as its credential and no longer renews with it. The app
-// password stays the user's to remove on the server.
+// password stays the user's to remove on the server. A session not deleted is
+// noted for the operator.
 func bluesky_session_delete(ctx context.Context, l *linked) {
 	refresh := l.get("refresh")
 	if refresh == "" {
 		return
 	}
-	request, err := http.NewRequestWithContext(ctx, "POST", l.get("pds")+"/xrpc/com.atproto.server.deleteSession", nil)
+	err := func() error {
+		request, err := http.NewRequestWithContext(ctx, "POST", l.get("pds")+"/xrpc/com.atproto.server.deleteSession", nil)
+		if err != nil {
+			return err
+		}
+		request.Header.Set("Authorization", "Bearer "+refresh)
+		request.Header.Set("Accept", "application/json")
+		response, err := network_send(ctx, l.user, "", l.get("server")+"|"+l.id, request, 0)
+		if err != nil {
+			return err
+		}
+		body, _ := read_limited(response.Body, linked_body_maximum)
+		response.Body.Close()
+		if response.StatusCode < 200 || response.StatusCode > 299 {
+			return linked_failure(response.StatusCode, body)
+		}
+		return nil
+	}()
 	if err != nil {
-		return
+		info("Bluesky session for user %s on %s not deleted: %v", l.user.UID, l.get("pds"), err)
 	}
-	request.Header.Set("Authorization", "Bearer "+refresh)
-	request.Header.Set("Accept", "application/json")
-	response, err := network_send(ctx, l.user, "", l.get("server")+"|"+l.id, request, 0)
-	if err != nil {
-		return
-	}
-	read_limited(response.Body, linked_body_maximum)
-	response.Body.Close()
 }
 
 // === OAuth ===
@@ -867,24 +877,53 @@ func bluesky_renew_oauth(ctx context.Context, l *linked) error {
 // bluesky_forget ends the account's session on its server when the account is
 // unlinked, or linked again with another (linked_supersede), best effort: an
 // OAuth session is revoked at its authorization server, where that names a
-// way to, and an app-password session is deleted on its hosting server.
+// way to, and an app-password session is deleted on its hosting server. An
+// OAuth session's refresh token is revoked first, then its access token:
+// every server revokes a refresh token it is given (RFC 7009 2.1), which ends
+// the session's renewal, while one given only the access token may leave the
+// refresh token standing. A session not ended is noted for the operator.
 func bluesky_forget(ctx context.Context, l *linked) {
 	if l.data["oauth"] != true {
 		bluesky_session_delete(ctx, l)
 		return
 	}
-	if l.get("token") == "" || bluesky_client_of(l) == "" {
+	if l.get("token") == "" {
+		return
+	}
+	failed := func(err error) {
+		info("Bluesky session for user %s on %s not revoked: %v", l.user.UID, l.get("pds"), err)
+	}
+	if bluesky_client_of(l) == "" {
+		failed(fmt.Errorf("no client id is held to revoke it as"))
 		return
 	}
 	server, err := bluesky_authorization(ctx, l.user, l.get("pds"))
-	if err != nil || server.Revoke == "" {
+	if err != nil {
+		failed(err)
+		return
+	}
+	if server.Revoke == "" {
+		failed(fmt.Errorf("its authorization server names no revocation endpoint"))
 		return
 	}
 	key, err := bluesky_session_key(l.get("key"))
 	if err != nil {
+		failed(err)
 		return
 	}
-	bluesky_post_signed(ctx, l.user, l.get("server")+"|"+l.id, server, server.Revoke, bluesky_client_of(l), key, url.Values{"token": {l.get("token")}}, nil)
+	revoke := func(values url.Values) {
+		status, body, err := bluesky_post_signed(ctx, l.user, l.get("server")+"|"+l.id, server, server.Revoke, bluesky_client_of(l), key, values, nil)
+		if err == nil && (status < 200 || status > 299) {
+			err = linked_failure(status, body)
+		}
+		if err != nil {
+			failed(err)
+		}
+	}
+	if refresh := l.get("refresh"); refresh != "" {
+		revoke(url.Values{"token": {refresh}, "token_type_hint": {"refresh_token"}})
+	}
+	revoke(url.Values{"token": {l.get("token")}})
 }
 
 // === Requests ===

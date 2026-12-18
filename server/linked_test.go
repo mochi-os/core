@@ -42,9 +42,10 @@ func create_linked_test_env(t *testing.T) *User {
 	// A Mastodon or Bluesky account that signs its user in proves a step-up.
 	sessions.exec("create table if not exists reauthentication (id text primary key, user text not null, session text not null default '', methods text not null default '', expires integer not null)")
 
-	saved_scheme, saved_sessions, saved_servers, saved_nonces, saved_inbound := network_scheme, linked_sessions, bluesky_servers, bluesky_nonces, linked_inbound
+	saved_scheme, saved_sessions, saved_removing, saved_servers, saved_nonces, saved_inbound := network_scheme, linked_sessions, linked_removing, bluesky_servers, bluesky_nonces, linked_inbound
 	network_scheme = "http://"
 	linked_sessions = map[string]*linked_session{}
+	linked_removing = map[string]bool{}
 	bluesky_servers = map[string]*bluesky_server{}
 	bluesky_nonces = map[string]bluesky_nonce_entry{}
 	t.Cleanup(func() {
@@ -60,7 +61,7 @@ func create_linked_test_env(t *testing.T) *User {
 		network_login_notices.Wait()
 		encryption_reset()
 		linked_lock.Lock()
-		linked_sessions = saved_sessions
+		linked_sessions, linked_removing = saved_sessions, saved_removing
 		linked_lock.Unlock()
 		network_scheme, bluesky_servers, bluesky_nonces, linked_inbound = saved_scheme, saved_servers, saved_nonces, saved_inbound
 	})
@@ -158,6 +159,8 @@ func TestNetworkLoginNoticeSettles(t *testing.T) {
 // linked_test_end ends the linked sessions running and waits for them, so
 // nothing they read is put back while they still run.
 func linked_test_end() {
+	// A replaced credential still being ended reads the user's databases.
+	linked_endings.Wait()
 	linked_lock.Lock()
 	var running []*linked_session
 	for _, s := range linked_sessions {
@@ -429,6 +432,8 @@ type lemmy_fake struct {
 	refusal int           // the status the image store answers instead of the file
 	stall   time.Duration // how long the image store waits before answering
 	outage  int           // the status every route answers with a proxy's error page, as a server behind a down gateway does
+	logouts []string      // the token each logout was made with
+	hold    chan struct{} // while set, a logout waits for it to close
 }
 
 // outage_page is a gateway's own error page, as Bluesky's index answered
@@ -465,6 +470,20 @@ func create_lemmy_fake(t *testing.T) *lemmy_fake {
 			return
 		}
 		answer(w, 400, map[string]any{"error": "incorrect_login"})
+	})
+	// Lemmy 0.19 invalidates the token the logout is made with, from the
+	// Authorization header or else the cookie, and answers success.
+	mux.HandleFunc("POST /api/v3/user/logout", func(w http.ResponseWriter, r *http.Request) {
+		f.lock.Lock()
+		hold := f.hold
+		f.lock.Unlock()
+		if hold != nil {
+			<-hold
+		}
+		f.lock.Lock()
+		f.logouts = append(f.logouts, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		f.lock.Unlock()
+		answer(w, 200, map[string]any{"success": true})
 	})
 	mux.HandleFunc("GET /api/v3/site", func(w http.ResponseWriter, r *http.Request) {
 		if !authorized(r) {
@@ -806,6 +825,174 @@ func TestLinkedLemmy(t *testing.T) {
 	}
 	if value, err := api_account_timeline(thread, fn, sl.Tuple{sl.String(id)}, nil); err != nil || value != sl.None {
 		t.Errorf("timeline after revocation = %v, %v; want None", value, err)
+	}
+}
+
+// TestLemmySignInEnded: a Lemmy account's token was left signed in on its
+// server when the account was unlinked or linked again. It is logged out
+// there, the one a second link replaces and an unlinked account's alike; a
+// link that brings the token the account already has logs out nothing.
+func TestLemmySignInEnded(t *testing.T) {
+	alice := create_linked_test_env(t)
+	fake := create_lemmy_fake(t)
+	thread := linked_thread(alice)
+	fn := sl.NewBuiltin("test", nil)
+	host := fake_host(fake.server)
+	logouts := func() string {
+		fake.lock.Lock()
+		defer fake.lock.Unlock()
+		return strings.Join(fake.logouts, ", ")
+	}
+
+	account := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("lemmy")}, linked_kwargs("server", host, "username", "alice", "password", "secret")))
+	id, _ := account["id"].(string)
+	l := linked_get(alice, id)
+	if l == nil || l.get("token") != "tok1" {
+		t.Fatalf("CONTROL: the link stored %+v", l)
+	}
+
+	// The server answers a second sign-in with the token it already gave.
+	if again := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("lemmy")}, linked_kwargs("server", host, "username", "alice", "password", "secret"))); again["id"] != id {
+		t.Fatalf("CONTROL: linking again made account %v, want %s", again["id"], id)
+	}
+	linked_endings.Wait()
+	if out := logouts(); out != "" {
+		t.Errorf("THE POINT (same token): logged out %q, want nothing: the link brought the token the account already had", out)
+	}
+
+	// Linked again with another token.
+	profile := &linked_profile{ID: l.get("id"), Address: l.identifier, Name: l.label, URL: l.get("url"), Avatar: l.get("avatar"), Server: l.get("server")}
+	if row := linked_store(alice, "lemmy", profile, map[string]any{"token": "tok2", "person": "7"}); row_string(row, "id") != id {
+		t.Fatalf("CONTROL: the new token was stored in account %q, want %q", row_string(row, "id"), id)
+	}
+	linked_endings.Wait()
+	if out := logouts(); out != "tok1" {
+		t.Errorf("THE POINT (replaced): logged out %q, want the replaced token once", out)
+	}
+
+	if value, err := api_account_remove(thread, fn, sl.Tuple{sl.String(id)}, nil); err != nil || value != sl.True {
+		t.Fatalf("remove = %v, %v", value, err)
+	}
+	if out := logouts(); out != "tok1, tok2" {
+		t.Errorf("THE POINT (unlinked): logged out %q, want the unlinked account's token too", out)
+	}
+}
+
+// TestLinkedSupersedeWaitsOnNothing: a second link of an account waited up
+// to ten seconds on the old credential's server, ending the credential the
+// link replaced, before the sign-in went on. The link is stored and answered
+// at once, and the old credential is ended meanwhile, the one the account
+// held and never the new.
+func TestLinkedSupersedeWaitsOnNothing(t *testing.T) {
+	alice := create_linked_test_env(t)
+	fake := create_lemmy_fake(t)
+	thread := linked_thread(alice)
+	fn := sl.NewBuiltin("test", nil)
+	host := fake_host(fake.server)
+	account := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("lemmy")}, linked_kwargs("server", host, "username", "alice", "password", "secret")))
+	id, _ := account["id"].(string)
+	l := linked_get(alice, id)
+	if l == nil || l.get("token") != "tok1" {
+		t.Fatalf("CONTROL: the link stored %+v", l)
+	}
+
+	// The old server holds every logout until the test lets it go.
+	hold := make(chan struct{})
+	var release sync.Once
+	let := func() { release.Do(func() { close(hold) }) }
+	fake.lock.Lock()
+	fake.hold = hold
+	fake.lock.Unlock()
+	t.Cleanup(let)
+
+	profile := &linked_profile{ID: l.get("id"), Address: l.identifier, Name: l.label, URL: l.get("url"), Avatar: l.get("avatar"), Server: l.get("server")}
+	stored := make(chan map[string]any, 1)
+	go func() {
+		stored <- linked_store(alice, "lemmy", profile, map[string]any{"token": "tok2", "person": "7"})
+	}()
+	select {
+	case row := <-stored:
+		if row_string(row, "id") != id || account_data(row)["token"] != "tok2" {
+			t.Errorf("CONTROL: the link stored %v", row)
+		}
+	case <-time.After(3 * time.Second):
+		t.Error("THE POINT (waits on nothing): the link waited on the old credential's server")
+		let()
+		<-stored
+	}
+
+	let()
+	linked_endings.Wait()
+	fake.lock.Lock()
+	logouts := strings.Join(fake.logouts, ", ")
+	fake.lock.Unlock()
+	if logouts != "tok1" {
+		t.Errorf("THE POINT (ended): logged out %q, want the replaced token once, and never the new", logouts)
+	}
+	if held := linked_get(alice, id); held == nil || held.get("token") != "tok2" {
+		t.Errorf("CONTROL: the account holds %+v after the ending, want the new token", held)
+	}
+}
+
+// TestLinkedEndingFailureNoted: a replaced or unlinked credential its server
+// would not end was left standing with nothing said. Each failure is noted
+// for the operator, naming the network and what went wrong, never the
+// credential or the registration's secret.
+func TestLinkedEndingFailureNoted(t *testing.T) {
+	alice := create_linked_test_env(t)
+	log_tables_reset(t)
+	// Every server refuses, but for the Bluesky hosting server's naming of
+	// its authorization server, itself.
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.well-known/oauth-protected-resource" {
+			answer(w, 200, map[string]any{"resource": server.URL, "authorization_servers": []string{server.URL}})
+			return
+		}
+		answer(w, 400, map[string]any{"error": "refused-by-test"})
+	}))
+	t.Cleanup(server.Close)
+	host := fake_host(server)
+	db_open("db/networks.db").exec("insert into clients (host, network, redirect, id, secret, created, used) values (?, 'mastodon', 'http://test.example/_/auth/oauth/mastodon/callback', 'cid-noted', 'sec-noted', ?, ?)", host, now(), now())
+	_, private, err := key_generate(key_p256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The authorization server names a revocation endpoint that refuses.
+	bluesky_lock.Lock()
+	bluesky_servers[server.URL] = &bluesky_server{Issuer: server.URL, Token: server.URL + "/token", Revoke: server.URL + "/revoke", expires: time.Now().Add(time.Hour)}
+	bluesky_lock.Unlock()
+	captured := log_captured(t)
+
+	mastodon_revoke(context.Background(), alice, host, "cid-noted", "secret-mastodon-token")
+	bluesky_forget(context.Background(), &linked{user: alice, kind: "bluesky", data: map[string]any{"pds": server.URL, "server": host, "refresh": "secret-bluesky-refresh"}})
+	bluesky_forget(context.Background(), &linked{user: alice, kind: "bluesky", data: map[string]any{"oauth": true, "pds": server.URL, "server": host, "token": "secret-oauth-access", "refresh": "secret-oauth-refresh", "key": private, "client": "https://example.com/oauth/client-metadata.json"}})
+	lemmy_logout(context.Background(), &linked{user: alice, kind: "lemmy", data: map[string]any{"server": host, "token": "secret-lemmy-token"}})
+
+	lines := captured.copied()
+	for _, want := range []string{"Mastodon token for user " + alice.UID + " on " + host + " not revoked", "Bluesky session for user " + alice.UID + " on " + server.URL + " not deleted", "Bluesky session for user " + alice.UID + " on " + server.URL + " not revoked", "Lemmy sign-in for user " + alice.UID + " on " + host + " not ended"} {
+		found := 0
+		for _, line := range lines {
+			if strings.Contains(line, want) && strings.Contains(line, "400") {
+				found++
+			}
+		}
+		// The OAuth session's refresh token and its access token are each
+		// refused, and each noted.
+		expected := 1
+		if strings.HasSuffix(want, "not revoked") && strings.HasPrefix(want, "Bluesky") {
+			expected = 2
+		}
+		if found != expected {
+			t.Errorf("THE POINT (noted): %d lines %q naming the refusal, want %d, in %q", found, want, expected, lines)
+		}
+	}
+	for _, line := range lines {
+		for _, secret := range []string{"secret-", "sec-noted"} {
+			if strings.Contains(line, secret) {
+				t.Errorf("THE POINT (no secret): a line names a credential or the registration's secret: %q", line)
+			}
+		}
 	}
 }
 
@@ -1455,5 +1642,815 @@ func TestLinkedCreateShared(t *testing.T) {
 	}
 	if fmt.Sprint(first) != fmt.Sprint(second) || first == nil {
 		t.Errorf("both answers are the one post: %v and %v", first, second)
+	}
+}
+
+// === Matrix renewal ===
+
+// A matrix_issuer is a Matrix home server issuing tokens as Synapse does: a
+// refresh answers a new access and refresh token, and the refresh token spent
+// stays good until the access token it issued is used, after which it is
+// forbidden. A refresh can instead be answered by forced, or held until its
+// stall closes.
+type matrix_issuer struct {
+	t        *testing.T
+	server   *httptest.Server
+	lock     sync.Mutex
+	accepted map[string]bool   // access tokens a request may go with
+	used     map[string]bool   // access tokens a request went with
+	issued   map[string]string // each refresh token held: the access token it issued, if any
+	count    int               // refreshes asked for
+	syncs    int               // syncs asked for
+	logouts  int               // sign-ins ended
+	serial   int               // tokens issued
+	forced   func(w http.ResponseWriter)
+	stall    map[string]chan struct{} // refresh tokens whose refresh waits
+	stalled  chan string              // told of each refresh held
+}
+
+func create_matrix_issuer(t *testing.T) *matrix_issuer {
+	t.Helper()
+	f := &matrix_issuer{t: t, accepted: map[string]bool{}, used: map[string]bool{}, issued: map[string]string{}, stall: map[string]chan struct{}{}, stalled: make(chan string, 16)}
+	authorized := func(w http.ResponseWriter, r *http.Request) bool {
+		token, found := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		f.lock.Lock()
+		defer f.lock.Unlock()
+		if !found {
+			answer(w, 401, map[string]any{"errcode": "M_MISSING_TOKEN", "error": "Missing access token"})
+			return false
+		}
+		if !f.accepted[token] {
+			answer(w, 401, map[string]any{"errcode": "M_UNKNOWN_TOKEN", "error": "Access token has expired", "soft_logout": true})
+			return false
+		}
+		f.used[token] = true
+		return true
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /.well-known/matrix/client", func(w http.ResponseWriter, r *http.Request) {
+		answer(w, 200, map[string]any{"m.homeserver": map[string]any{"base_url": f.server.URL + "/"}})
+	})
+	mux.HandleFunc("GET /_matrix/client/v3/login", func(w http.ResponseWriter, r *http.Request) {
+		answer(w, 200, map[string]any{"flows": []any{map[string]any{"type": "m.login.password"}}})
+	})
+	// A sign-in is a new device with tokens of its own.
+	mux.HandleFunc("POST /_matrix/client/v3/login", func(w http.ResponseWriter, r *http.Request) {
+		if json_body(r)["password"] != "secret" {
+			answer(w, 403, map[string]any{"errcode": "M_FORBIDDEN", "error": "Invalid password"})
+			return
+		}
+		f.lock.Lock()
+		f.accepted["linked"] = true
+		f.issued["relinked"] = ""
+		f.lock.Unlock()
+		answer(w, 200, map[string]any{"user_id": "@alice:" + fake_host(f.server), "access_token": "linked", "device_id": "DEV2", "refresh_token": "relinked", "expires_in_ms": 3600000})
+	})
+	mux.HandleFunc("GET /_matrix/client/v3/profile/", func(w http.ResponseWriter, r *http.Request) {
+		answer(w, 200, map[string]any{"displayname": "Alice"})
+	})
+	mux.HandleFunc("GET /_matrix/client/v3/sync", func(w http.ResponseWriter, r *http.Request) {
+		f.lock.Lock()
+		f.syncs++
+		f.lock.Unlock()
+		if !authorized(w, r) {
+			return
+		}
+		if r.URL.Query().Get("since") != "" {
+			time.Sleep(100 * time.Millisecond)
+		}
+		answer(w, 200, map[string]any{"next_batch": "s1", "rooms": map[string]any{}})
+	})
+	mux.HandleFunc("GET /_matrix/client/v3/account/whoami", func(w http.ResponseWriter, r *http.Request) {
+		if !authorized(w, r) {
+			return
+		}
+		answer(w, 200, map[string]any{"user_id": "@alice:" + fake_host(f.server)})
+	})
+	// A logout ends the access token it goes with.
+	mux.HandleFunc("POST /_matrix/client/v3/logout", func(w http.ResponseWriter, r *http.Request) {
+		if !authorized(w, r) {
+			return
+		}
+		token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		f.lock.Lock()
+		delete(f.accepted, token)
+		f.logouts++
+		f.lock.Unlock()
+		answer(w, 200, map[string]any{})
+	})
+	mux.HandleFunc("POST /_matrix/client/v3/refresh", func(w http.ResponseWriter, r *http.Request) {
+		spent, _ := json_body(r)["refresh_token"].(string)
+		f.lock.Lock()
+		f.count++
+		if r.Header.Get("Authorization") != "" {
+			f.t.Errorf("THE POINT: a refresh went with the access token")
+		}
+		stall := f.stall[spent]
+		f.lock.Unlock()
+		if stall != nil {
+			f.stalled <- spent
+			<-stall
+		}
+		f.lock.Lock()
+		defer f.lock.Unlock()
+		if f.forced != nil {
+			f.forced(w)
+			return
+		}
+		issued, held := f.issued[spent]
+		switch {
+		case !held:
+			answer(w, 401, map[string]any{"errcode": "M_UNKNOWN_TOKEN", "error": "Unknown refresh token"})
+		case issued != "" && f.used[issued]:
+			answer(w, 403, map[string]any{"errcode": "M_FORBIDDEN", "error": "Refresh token isn't valid anymore"})
+		default:
+			f.serial++
+			token, refresh := fmt.Sprintf("t%d", f.serial), fmt.Sprintf("r%d", f.serial)
+			f.issued[spent] = token
+			f.issued[refresh] = ""
+			f.accepted[token] = true
+			answer(w, 200, map[string]any{"access_token": token, "refresh_token": refresh, "expires_in_ms": 3600000})
+		}
+	})
+	f.server = httptest.NewServer(mux)
+	t.Cleanup(f.server.Close)
+	// A refresh still held would keep the server from closing.
+	t.Cleanup(func() {
+		f.lock.Lock()
+		var held []string
+		for token := range f.stall {
+			held = append(held, token)
+		}
+		f.lock.Unlock()
+		for _, token := range held {
+			f.release(token)
+		}
+	})
+	return f
+}
+
+// hold makes the refresh of a refresh token wait until it is released.
+func (f *matrix_issuer) hold(refresh string) {
+	f.lock.Lock()
+	f.stall[refresh] = make(chan struct{})
+	f.lock.Unlock()
+}
+
+// release lets a held refresh go on.
+func (f *matrix_issuer) release(refresh string) {
+	f.lock.Lock()
+	defer f.lock.Unlock()
+	if stall := f.stall[refresh]; stall != nil {
+		close(stall)
+	}
+	delete(f.stall, refresh)
+}
+
+// held waits for a refresh of the refresh token to be held.
+func (f *matrix_issuer) held(t *testing.T, refresh string) {
+	t.Helper()
+	select {
+	case spent := <-f.stalled:
+		if spent != refresh {
+			t.Fatalf("held the refresh of %s, not %s", spent, refresh)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("waited in vain for the refresh of %s", refresh)
+	}
+}
+
+// refreshes is how many refreshes the server was asked for.
+func (f *matrix_issuer) refreshes() int {
+	f.lock.Lock()
+	defer f.lock.Unlock()
+	return f.count
+}
+
+// synced is how many syncs the server was asked for.
+func (f *matrix_issuer) synced() int {
+	f.lock.Lock()
+	defer f.lock.Unlock()
+	return f.syncs
+}
+
+// accept has the server accept an access token.
+func (f *matrix_issuer) accept(token string) {
+	f.lock.Lock()
+	f.accepted[token] = true
+	f.lock.Unlock()
+}
+
+// refuse has the server no longer accept an access token.
+func (f *matrix_issuer) refuse(token string) {
+	f.lock.Lock()
+	delete(f.accepted, token)
+	f.lock.Unlock()
+}
+
+// ended is how many sign-ins were ended by a logout.
+func (f *matrix_issuer) ended() int {
+	f.lock.Lock()
+	defer f.lock.Unlock()
+	return f.logouts
+}
+
+// force answers every refresh with the function given, or as the server
+// would where nil.
+func (f *matrix_issuer) force(forced func(w http.ResponseWriter)) {
+	f.lock.Lock()
+	f.forced = forced
+	f.lock.Unlock()
+}
+
+// matrix_issued adds a linked Matrix account on the issuer to a user, with
+// the tokens given: an access token the server no longer accepts, or none,
+// and a refresh token it holds, or none. Further data is merged in.
+func matrix_issued(t *testing.T, user *User, f *matrix_issuer, id string, token string, refresh string, more map[string]any) {
+	t.Helper()
+	host := fake_host(f.server)
+	data := map[string]any{"id": "@alice:" + host, "server": host, "base": f.server.URL, "device": "DEV1"}
+	if token != "" {
+		data["token"] = token
+	}
+	if refresh != "" {
+		data["refresh"] = refresh
+		f.lock.Lock()
+		f.issued[refresh] = ""
+		f.lock.Unlock()
+	}
+	for key, value := range more {
+		data[key] = value
+	}
+	db_user(user, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values (?, 'matrix', 'Alice', ?, ?, 1, 1, 1)", id, "@alice:"+host, json_encode(data))
+}
+
+// matrix_ask asks the account's server who the copy signs in as, through
+// the copy's own requests and renewals.
+func matrix_ask(ctx context.Context, l *linked) (int, error) {
+	status, _, err := l.json(ctx, "GET", matrix_api(l, "client/v3/account/whoami", nil), nil, nil)
+	return status, err
+}
+
+// matrix_account reads a linked account's data as its row holds it.
+func matrix_account(t *testing.T, user *User, id string) map[string]any {
+	t.Helper()
+	l := linked_get(user, id)
+	if l == nil {
+		t.Fatalf("account %s is gone", id)
+	}
+	return l.data
+}
+
+// matrix_running reports whether an account has a session.
+func matrix_running(user *User, id string) bool {
+	linked_lock.Lock()
+	defer linked_lock.Unlock()
+	_, running := linked_sessions[linked_session_key(user.UID, id)]
+	return running
+}
+
+// TestLinkedMatrixRenewalPasses: a refresh that fails for a reason that may
+// pass - the server unavailable, a rate limit, the connection cut, a proxy's
+// own page - neither signs the account out nor loses its tokens: the session
+// tries again, and renews once the server answers.
+func TestLinkedMatrixRenewalPasses(t *testing.T) {
+	failures := map[string]func(w http.ResponseWriter){
+		"unavailable": func(w http.ResponseWriter) {
+			answer(w, 503, map[string]any{"errcode": "M_UNKNOWN", "error": "Try again later"})
+		},
+		"limited": func(w http.ResponseWriter) {
+			answer(w, 429, map[string]any{"errcode": "M_LIMIT_EXCEEDED", "error": "Too many requests", "retry_after_ms": 10})
+		},
+		"cut": func(w http.ResponseWriter) {
+			connection, _, err := http.NewResponseController(w).Hijack()
+			if err == nil {
+				connection.Close()
+			}
+		},
+		"proxy": func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(401)
+			w.Write([]byte("<html><body>401 Authorization Required</body></html>"))
+		},
+	}
+	for name, failure := range failures {
+		t.Run(name, func(t *testing.T) {
+			alice := create_linked_test_env(t)
+			f := create_matrix_issuer(t)
+			linked_test_set(t, &matrix_sync_timeout, 200*time.Millisecond)
+			linked_test_set(t, &linked_retry, 50*time.Millisecond)
+			matrix_issued(t, alice, f, "m1", "t0", "r0", nil)
+			f.force(failure)
+			linked_resume()
+			// The account's encryption device renews as it opens, so its
+			// session's syncs say how often the session ran.
+			wait(t, "the session to try again", func() bool { return f.synced() >= 2 })
+			data := matrix_account(t, alice, "m1")
+			if data["error"] != nil {
+				t.Errorf("THE POINT: a failure that may pass signed the account out: %v", data)
+			}
+			if data["token"] != "t0" || data["refresh"] != "r0" {
+				t.Errorf("THE POINT: a failed refresh lost the account's tokens: %v", data)
+			}
+			if !matrix_running(alice, "m1") {
+				t.Error("THE POINT: a failure that may pass ended the session")
+			}
+			present := decoded(t)(api_account_get(linked_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("m1")}, nil))
+			if failure, _ := present["failure"].(map[string]any); failure == nil || failure["reason"] == "signed_out" {
+				t.Errorf("failure = %v, want the outage", present["failure"])
+			}
+
+			f.force(nil)
+			wait(t, "the session to renew and connect", func() bool { connected, _ := linked_connected(alice.UID, "m1"); return connected })
+			if data := matrix_account(t, alice, "m1"); data["token"] == "t0" || data["refresh"] == "r0" || data["error"] != nil {
+				t.Errorf("after the server answered: %v", data)
+			}
+		})
+	}
+}
+
+// TestLinkedMatrixRenewalCleared: an account marked signed out whose sign-in
+// still works loses the mark at the first request the server accepts: after a
+// restart, by its session renewing the token lost with its refresh token, or
+// syncing with the token it kept; and by the account's test, which starts the
+// session the mark ended.
+func TestLinkedMatrixRenewalCleared(t *testing.T) {
+	signed := map[string]any{"error": linked_signed_out.Error()}
+	t.Run("token lost", func(t *testing.T) {
+		alice := create_linked_test_env(t)
+		f := create_matrix_issuer(t)
+		linked_test_set(t, &matrix_sync_timeout, 200*time.Millisecond)
+		matrix_issued(t, alice, f, "m1", "", "r0", signed)
+		linked_resume()
+		wait(t, "the session to renew and connect", func() bool { connected, _ := linked_connected(alice.UID, "m1"); return connected })
+		data := matrix_account(t, alice, "m1")
+		if data["token"] != "t1" || data["refresh"] != "r1" {
+			t.Errorf("THE POINT: the kept refresh token was not used: %v", data)
+		}
+		wait(t, "the mark to go", func() bool { return matrix_account(t, alice, "m1")["error"] == nil })
+	})
+	t.Run("token kept", func(t *testing.T) {
+		alice := create_linked_test_env(t)
+		f := create_matrix_issuer(t)
+		linked_test_set(t, &matrix_sync_timeout, 200*time.Millisecond)
+		f.accept("t0")
+		matrix_issued(t, alice, f, "m1", "t0", "r0", signed)
+		linked_resume()
+		wait(t, "the session to connect", func() bool { connected, _ := linked_connected(alice.UID, "m1"); return connected })
+		wait(t, "THE POINT: the mark to go", func() bool { return matrix_account(t, alice, "m1")["error"] == nil })
+		if f.refreshes() != 0 {
+			t.Errorf("%d refreshes of a good token", f.refreshes())
+		}
+	})
+	t.Run("tested", func(t *testing.T) {
+		alice := create_linked_test_env(t)
+		f := create_matrix_issuer(t)
+		linked_test_set(t, &matrix_sync_timeout, 200*time.Millisecond)
+		f.accept("t0")
+		matrix_issued(t, alice, f, "m1", "t0", "r0", signed)
+		if matrix_running(alice, "m1") {
+			t.Fatal("CONTROL: the account has no session")
+		}
+		tested := decoded(t)(api_account_test(linked_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("m1")}, nil))
+		if tested["success"] != true {
+			t.Fatalf("test = %v", tested)
+		}
+		if data := matrix_account(t, alice, "m1"); data["error"] != nil {
+			t.Errorf("THE POINT: the test left the mark: %v", data)
+		}
+		wait(t, "the session to start again", func() bool { connected, _ := linked_connected(alice.UID, "m1"); return connected })
+	})
+	// The sign-in's token refused but its refresh token good: the renewal
+	// ends the mark, and starts the session too, whichever copy renews.
+	t.Run("tested, renewing", func(t *testing.T) {
+		alice := create_linked_test_env(t)
+		f := create_matrix_issuer(t)
+		linked_test_set(t, &matrix_sync_timeout, 200*time.Millisecond)
+		matrix_issued(t, alice, f, "m1", "t0", "r0", signed)
+		tested := decoded(t)(api_account_test(linked_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("m1")}, nil))
+		if tested["success"] != true {
+			t.Fatalf("test = %v", tested)
+		}
+		if data := matrix_account(t, alice, "m1"); data["error"] != nil || data["token"] != "t1" {
+			t.Errorf("the test's renewal left the account %v", data)
+		}
+		wait(t, "THE POINT: the session the mark ended to start again", func() bool { connected, _ := linked_connected(alice.UID, "m1"); return connected })
+	})
+	t.Run("renewed by a request", func(t *testing.T) {
+		alice := create_linked_test_env(t)
+		f := create_matrix_issuer(t)
+		linked_test_set(t, &matrix_sync_timeout, 200*time.Millisecond)
+		matrix_issued(t, alice, f, "m1", "t0", "r0", signed)
+		if status, err := matrix_ask(context.Background(), linked_get(alice, "m1")); err != nil || status != 200 {
+			t.Fatalf("request = %d, %v", status, err)
+		}
+		if data := matrix_account(t, alice, "m1"); data["error"] != nil {
+			t.Errorf("the request's renewal left the mark: %v", data)
+		}
+		wait(t, "THE POINT: the session the mark ended to start again", func() bool { connected, _ := linked_connected(alice.UID, "m1"); return connected })
+	})
+}
+
+// TestLinkedMatrixRefusedNoRefresh: on a server that gives no refresh
+// tokens, every sign-in holds the same empty one, so a refusal is kept only
+// where the row still holds the refused access token: a copy of the old
+// sign-in marks nothing once the account is linked again.
+func TestLinkedMatrixRefusedNoRefresh(t *testing.T) {
+	alice := create_linked_test_env(t)
+	f := create_matrix_issuer(t)
+	matrix_issued(t, alice, f, "m1", "old", "", nil)
+	stale := linked_get(alice, "m1")
+	if err := db_user_brief(alice, "user").account_data_set("m1", map[string]any{"token": "new", "device": "DEV2"}); err != nil {
+		t.Fatal(err)
+	}
+	if linked_refused(stale, linked_signed_out) {
+		t.Error("THE POINT: the old sign-in's refusal was kept")
+	}
+	if data := matrix_account(t, alice, "m1"); data["error"] != nil {
+		t.Errorf("THE POINT: the account linked again is marked signed out: %v", data)
+	}
+	if !linked_refused(linked_get(alice, "m1"), linked_signed_out) {
+		t.Error("CONTROL: a refusal of the sign-in the row holds is not kept")
+	}
+	if data := matrix_account(t, alice, "m1"); data["error"] != linked_signed_out.Error() {
+		t.Errorf("CONTROL: %v", data)
+	}
+}
+
+// TestLinkedMatrixRequestRefusedNoRefresh: on a server that issues no
+// refresh tokens, a request refused with the access token the row holds
+// marks the account signed out, keyed on that token.
+func TestLinkedMatrixRequestRefusedNoRefresh(t *testing.T) {
+	alice := create_linked_test_env(t)
+	f := create_matrix_issuer(t)
+	matrix_issued(t, alice, f, "m1", "t0", "", nil)
+	status, err := matrix_ask(t.Context(), linked_get(alice, "m1"))
+	if status != 401 && err == nil {
+		t.Fatalf("CONTROL: the request was not refused: %d", status)
+	}
+	if f.refreshes() != 0 {
+		t.Errorf("CONTROL: an account with no refresh token renewed %d times", f.refreshes())
+	}
+	if data := matrix_account(t, alice, "m1"); data["error"] != linked_signed_out.Error() || data["token"] != "t0" {
+		t.Errorf("THE POINT: the refused sign-in was not kept: %v", data)
+	}
+}
+
+// TestLinkedMatrixRemovalStartsNothing: removing an account marked signed
+// out whose refresh token is still good renews its sign-in to end it on the
+// server, and starts no session for the account going, which would write
+// its encryption device again after its rows go.
+func TestLinkedMatrixRemovalStartsNothing(t *testing.T) {
+	alice := create_linked_test_env(t)
+	f := create_matrix_issuer(t)
+	linked_test_set(t, &matrix_sync_timeout, 200*time.Millisecond)
+	linked_test_set(t, &linked_retry, 50*time.Millisecond)
+	matrix_issued(t, alice, f, "m1", "t0", "r0", map[string]any{"error": linked_signed_out.Error()})
+	if _, err := api_account_remove(linked_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("m1")}, nil); err != nil {
+		t.Fatalf("removing the account: %v", err)
+	}
+	if f.refreshes() != 1 || f.ended() != 1 {
+		t.Fatalf("CONTROL: the removal did not renew the sign-in to end it: %d refreshes, %d logouts", f.refreshes(), f.ended())
+	}
+	time.Sleep(300 * time.Millisecond)
+	if f.synced() != 0 || matrix_running(alice, "m1") {
+		t.Errorf("THE POINT: a session ran for the account removed: %d syncs", f.synced())
+	}
+	linked_lock.Lock()
+	held := len(linked_removing)
+	linked_lock.Unlock()
+	if held != 0 {
+		t.Errorf("the removed account is still held from sessions: %d", held)
+	}
+}
+
+// TestLinkedMatrixRenewalLaterMark: a renewal that read the row unmarked,
+// while the session was refused and marked it, ends the mark as it keeps
+// the renewed tokens, and starts the session the mark ended.
+func TestLinkedMatrixRenewalLaterMark(t *testing.T) {
+	alice := create_linked_test_env(t)
+	f := create_matrix_issuer(t)
+	linked_test_set(t, &matrix_sync_timeout, 200*time.Millisecond)
+	matrix_issued(t, alice, f, "m1", "t0", "r0", nil)
+	f.hold("r0")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		matrix_ask(context.Background(), linked_get(alice, "m1"))
+	}()
+	f.held(t, "r0")
+	// The session's ending, keyed on the refresh token the row still holds.
+	if !linked_refused(linked_get(alice, "m1"), linked_signed_out) {
+		t.Fatal("CONTROL: the session's mark was not kept")
+	}
+	f.release("r0")
+	<-done
+	if data := matrix_account(t, alice, "m1"); data["error"] != nil || data["refresh"] == "r0" {
+		t.Fatalf("CONTROL: the renewal did not keep its tokens: %v", data)
+	}
+	wait(t, "THE POINT: the session the mark ended to run again", func() bool { return matrix_running(alice, "m1") })
+}
+
+// TestLinkedMatrixRefusedThenCleared: a session refused marks the account
+// and stops; a test that ended the mark before it stopped found it still
+// running and started none, so the session, stopping, reads the row again
+// and starts the next itself.
+func TestLinkedMatrixRefusedThenCleared(t *testing.T) {
+	alice := create_linked_test_env(t)
+	f := create_matrix_issuer(t)
+	linked_test_set(t, &matrix_sync_timeout, 200*time.Millisecond)
+	linked_test_set(t, &linked_retry, 50*time.Millisecond)
+	matrix_issued(t, alice, f, "m1", "t0", "r0", nil)
+	linked_resume()
+	wait(t, "CONTROL: the session to renew and sync", func() bool { return f.refreshes() == 1 && f.synced() > 1 })
+	data := matrix_account(t, alice, "m1")
+	token, _ := data["token"].(string)
+	// Held, the session stops only once the mark is ended.
+	linked_lock.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			linked_lock.Unlock()
+		}
+	}()
+	f.force(func(w http.ResponseWriter) {
+		answer(w, 401, map[string]any{"errcode": "M_UNKNOWN_TOKEN", "error": "Unknown refresh token"})
+	})
+	f.refuse(token)
+	wait(t, "CONTROL: the session to mark the account", func() bool {
+		return matrix_account(t, alice, "m1")["error"] == linked_signed_out.Error()
+	})
+	// The test: the token is accepted again, and the mark ended.
+	f.force(nil)
+	f.accept(token)
+	if !matrix_accepted(linked_get(alice, "m1")) {
+		t.Fatal("CONTROL: the test did not end the mark")
+	}
+	before := f.synced()
+	linked_lock.Unlock()
+	locked = false
+	wait(t, "THE POINT: a session to run again", func() bool { return matrix_running(alice, "m1") && f.synced() > before })
+}
+
+// TestLinkedMatrixRenewalElsewhere: a refusal from a server other than the
+// account's own renews nothing. The account's token goes to its own server
+// alone, so another's 401, with either code, says nothing of it, and such a
+// server cannot have the account spend its refresh token.
+func TestLinkedMatrixRenewalElsewhere(t *testing.T) {
+	// An account holding an access token, and one holding only its refresh
+	// token, whose request carries none and would renew where any refusal
+	// were taken for the account's own.
+	for _, held := range []string{"t0", ""} {
+		for _, code := range []string{"M_UNKNOWN_TOKEN", "M_MISSING_TOKEN"} {
+			t.Run(code+"/"+held, func(t *testing.T) {
+				alice := create_linked_test_env(t)
+				f := create_matrix_issuer(t)
+				matrix_issued(t, alice, f, "m1", held, "r0", nil)
+				var lock sync.Mutex
+				authorized := false
+				other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					lock.Lock()
+					authorized = authorized || r.Header.Get("Authorization") != ""
+					lock.Unlock()
+					answer(w, 401, map[string]any{"errcode": code, "error": "Who are you?"})
+				}))
+				t.Cleanup(other.Close)
+				status, _, err := linked_get(alice, "m1").json(context.Background(), "GET", other.URL+"/_matrix/client/v3/account/whoami", nil, nil)
+				if err != nil || status != 401 {
+					t.Fatalf("CONTROL: the other server was not asked: %d, %v", status, err)
+				}
+				lock.Lock()
+				if authorized {
+					t.Error("THE POINT: the account's token went to another server")
+				}
+				lock.Unlock()
+				if f.refreshes() != 0 {
+					t.Errorf("THE POINT: another server's refusal renewed the account %d times", f.refreshes())
+				}
+				data := matrix_account(t, alice, "m1")
+				if token, _ := data["token"].(string); token != held || data["refresh"] != "r0" || data["error"] != nil {
+					t.Errorf("THE POINT: another server's refusal changed the account: %v", data)
+				}
+			})
+		}
+	}
+}
+
+// TestLinkedMatrixRenewalRefused: a refresh token the server refuses - by its
+// error code, whatever client error it comes with - signs the account out:
+// the account is marked for the user to link again, and its session ends.
+func TestLinkedMatrixRenewalRefused(t *testing.T) {
+	refusals := map[string]struct {
+		status int
+		code   string
+	}{
+		"unknown":   {401, "M_UNKNOWN_TOKEN"},
+		"forbidden": {403, "M_FORBIDDEN"},
+		"invalid":   {400, "M_UNKNOWN_TOKEN"},
+	}
+	for name, refusal := range refusals {
+		t.Run(name, func(t *testing.T) {
+			alice := create_linked_test_env(t)
+			f := create_matrix_issuer(t)
+			linked_test_set(t, &matrix_sync_timeout, 200*time.Millisecond)
+			linked_test_set(t, &linked_retry, 50*time.Millisecond)
+			matrix_issued(t, alice, f, "m1", "t0", "r0", nil)
+			f.force(func(w http.ResponseWriter) {
+				answer(w, refusal.status, map[string]any{"errcode": refusal.code, "error": "Invalid refresh token"})
+			})
+			linked_resume()
+			wait(t, "THE POINT: the session to end", func() bool { return f.refreshes() > 0 && !matrix_running(alice, "m1") })
+			if data := matrix_account(t, alice, "m1"); data["error"] != linked_signed_out.Error() {
+				t.Errorf("THE POINT: the refusal was not kept: %v", data)
+			}
+			present := decoded(t)(api_account_get(linked_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("m1")}, nil))
+			if failure, _ := present["failure"].(map[string]any); failure["reason"] != "signed_out" {
+				t.Errorf("failure = %v", present["failure"])
+			}
+		})
+	}
+}
+
+// TestLinkedMatrixRenewalRelinked: an account linked again while a renewal
+// for its old sign-in waits on the server keeps the new sign-in, whether the
+// old refresh is answered or refused, and the request that renewed goes on
+// with the new token.
+func TestLinkedMatrixRenewalRelinked(t *testing.T) {
+	for _, refused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("refused %v", refused), func(t *testing.T) {
+			alice := create_linked_test_env(t)
+			f := create_matrix_issuer(t)
+			linked_test_set(t, &matrix_sync_timeout, 200*time.Millisecond)
+			matrix_issued(t, alice, f, "m1", "t0", "r0", nil)
+			f.hold("r0")
+			type outcome struct {
+				status int
+				err    error
+			}
+			done := make(chan outcome, 1)
+			old := linked_get(alice, "m1")
+			go func() {
+				status, err := matrix_ask(context.Background(), old)
+				done <- outcome{status, err}
+			}()
+			f.held(t, "r0")
+			account := decoded(t)(api_account_link(linked_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("matrix")}, linked_kwargs("username", "@alice:"+fake_host(f.server), "password", "secret")))
+			if account["id"] != "m1" {
+				t.Fatalf("CONTROL: the link made account %v", account["id"])
+			}
+			if refused {
+				f.force(func(w http.ResponseWriter) {
+					answer(w, 401, map[string]any{"errcode": "M_UNKNOWN_TOKEN", "error": "Unknown refresh token"})
+				})
+			}
+			f.release("r0")
+			result := <-done
+			if result.err != nil || result.status != 200 {
+				t.Errorf("the request answered %d, %v", result.status, result.err)
+			}
+			data := matrix_account(t, alice, "m1")
+			if data["token"] != "linked" || data["refresh"] != "relinked" || data["device"] != "DEV2" || data["error"] != nil {
+				t.Errorf("THE POINT: the renewal overwrote the new sign-in: %v", data)
+			}
+			if old.get("token") != "linked" {
+				t.Errorf("the copy went on with %q", old.get("token"))
+			}
+		})
+	}
+}
+
+// TestLinkedMatrixRenewalOnce: copies of an account renewing at once spend
+// its refresh token once: the second waits for the first and takes up the
+// token it renewed, as a real server forbids the spent one once the token it
+// issued is used.
+func TestLinkedMatrixRenewalOnce(t *testing.T) {
+	alice := create_linked_test_env(t)
+	f := create_matrix_issuer(t)
+	matrix_issued(t, alice, f, "m1", "t0", "r0", nil)
+	f.hold("r0")
+	statuses := make(chan int, 2)
+	for range 2 {
+		l := linked_get(alice, "m1")
+		go func() {
+			status, err := matrix_ask(context.Background(), l)
+			if err != nil {
+				t.Errorf("a copy's request failed: %v", err)
+			}
+			statuses <- status
+		}()
+	}
+	f.held(t, "r0")
+	wait(t, "the second copy to wait", func() bool {
+		matrix_renewals.Lock()
+		defer matrix_renewals.Unlock()
+		slot := matrix_renewals.slots[alice.UID+"\x00m1"]
+		return slot != nil && slot.count == 2
+	})
+	f.release("r0")
+	for range 2 {
+		if status := <-statuses; status != 200 {
+			t.Errorf("a copy's request answered %d", status)
+		}
+	}
+	if f.refreshes() != 1 {
+		t.Errorf("THE POINT: %d refreshes, want 1", f.refreshes())
+	}
+	if data := matrix_account(t, alice, "m1"); data["token"] != "t1" || data["refresh"] != "r1" || data["error"] != nil {
+		t.Errorf("stored = %v", data)
+	}
+}
+
+// TestLinkedMatrixRenewalApart: a refresh one account's server holds up holds
+// up no other account's renewal.
+func TestLinkedMatrixRenewalApart(t *testing.T) {
+	alice := create_linked_test_env(t)
+	f := create_matrix_issuer(t)
+	matrix_issued(t, alice, f, "m1", "a0", "ra", nil)
+	matrix_issued(t, alice, f, "m2", "b0", "rb", nil)
+	f.hold("ra")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		matrix_ask(context.Background(), linked_get(alice, "m1"))
+	}()
+	f.held(t, "ra")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if status, err := matrix_ask(ctx, linked_get(alice, "m2")); err != nil || status != 200 {
+		t.Errorf("THE POINT: the other account's renewal answered %d, %v", status, err)
+	}
+	f.release("ra")
+	<-done
+}
+
+// TestLinkedMatrixRenewalCancelled: a renewal waiting for another of the same
+// account ends with its context, and the slot goes once neither holds it.
+func TestLinkedMatrixRenewalCancelled(t *testing.T) {
+	alice := create_linked_test_env(t)
+	f := create_matrix_issuer(t)
+	matrix_issued(t, alice, f, "m1", "t0", "r0", nil)
+	f.hold("r0")
+	first := make(chan struct{})
+	go func() {
+		defer close(first)
+		matrix_ask(context.Background(), linked_get(alice, "m1"))
+	}()
+	f.held(t, "r0")
+	ctx, cancel := context.WithCancel(context.Background())
+	waited := make(chan error, 1)
+	go func() {
+		_, err := matrix_ask(ctx, linked_get(alice, "m1"))
+		waited <- err
+	}()
+	wait(t, "the second renewal to wait", func() bool {
+		matrix_renewals.Lock()
+		defer matrix_renewals.Unlock()
+		slot := matrix_renewals.slots[alice.UID+"\x00m1"]
+		return slot != nil && slot.count == 2
+	})
+	cancel()
+	select {
+	case err := <-waited:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("the waiter ended with %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("THE POINT: the waiter outlasted its context")
+	}
+	f.release("r0")
+	<-first
+	if f.refreshes() != 1 {
+		t.Errorf("%d refreshes, want 1", f.refreshes())
+	}
+	wait(t, "the slot to go", func() bool {
+		matrix_renewals.Lock()
+		defer matrix_renewals.Unlock()
+		return len(matrix_renewals.slots) == 0
+	})
+}
+
+// TestLinkedMatrixRenewalUnkept: tokens a refresh answered that could not be
+// kept are not used, so the refresh token they replaced stays good and the
+// next renewal refreshes with it again.
+func TestLinkedMatrixRenewalUnkept(t *testing.T) {
+	alice := create_linked_test_env(t)
+	f := create_matrix_issuer(t)
+	matrix_issued(t, alice, f, "m1", "t0", "r0", nil)
+	l := linked_get(alice, "m1")
+	allow := encryption_refusing(t, db_user(alice, "user"), "accounts")
+	unpanicked(t, "a renewal that could not be kept", func() {
+		if _, err := matrix_ask(context.Background(), l); err == nil || errors.Is(err, linked_signed_out) {
+			t.Errorf("THE POINT: a renewal that could not be kept answered %v", err)
+		}
+	})
+	if l.get("token") != "t0" || l.get("refresh") != "r0" {
+		t.Errorf("THE POINT: the copy took up tokens not kept: %v", l.data)
+	}
+	allow()
+	if status, err := matrix_ask(context.Background(), l); err != nil || status != 200 {
+		t.Fatalf("the next renewal answered %d, %v", status, err)
+	}
+	if data := matrix_account(t, alice, "m1"); data["token"] != "t2" || data["refresh"] != "r2" || data["error"] != nil {
+		t.Errorf("stored = %v", data)
 	}
 }

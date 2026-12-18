@@ -222,19 +222,42 @@ func mastodon_callback(ctx context.Context, user *User, st *oauth_state, code st
 // mastodon_revoke ends an access token on its server, best effort, with the
 // registration it was issued to.
 func mastodon_revoke(ctx context.Context, user *User, host string, client string, token string) {
+	mastodon_token_revoke(ctx, user, host, client, mastodon_secret(host, client), token)
+}
+
+// mastodon_secret is the secret of Mochi's registration on a server, or
+// empty where none is held.
+func mastodon_secret(host string, client string) string {
+	if host == "" {
+		return ""
+	}
+	row, _ := db_open("db/networks.db").row("select secret from clients where host=? and network='mastodon' and id=?", host, client)
+	return row_string(row, "secret")
+}
+
+// mastodon_token_revoke is mastodon_revoke with the registration's secret
+// read beforehand, for a revocation the trim could otherwise overtake
+// (linked_supersede). A token not ended is noted for the operator.
+func mastodon_token_revoke(ctx context.Context, user *User, host string, client string, secret string, token string) {
 	if host == "" || token == "" {
 		return
 	}
-	row, _ := db_open("db/networks.db").row("select id, secret from clients where host=? and network='mastodon' and id=?", host, client)
-	if row == nil {
+	if secret == "" {
+		info("Mastodon token for user %s on %s not revoked: no registration with the server is held", user.UID, host)
 		return
 	}
 	l := &linked{user: user, kind: "mastodon", data: map[string]any{"server": host}}
-	l.form(ctx, network_scheme+host+"/oauth/revoke", url.Values{
+	status, body, err := l.form(ctx, network_scheme+host+"/oauth/revoke", url.Values{
 		"client_id":     {client},
-		"client_secret": {row_string(row, "secret")},
+		"client_secret": {secret},
 		"token":         {token},
 	}, nil)
+	if err == nil && (status < 200 || status > 299) {
+		err = linked_failure(status, body)
+	}
+	if err != nil {
+		info("Mastodon token for user %s on %s not revoked: %v", user.UID, host, err)
+	}
 }
 
 // mastodon_address is the account's address, @user@host.

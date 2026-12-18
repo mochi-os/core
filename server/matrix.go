@@ -22,10 +22,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -214,40 +216,256 @@ func matrix_profile(ctx context.Context, l *linked, address string) (*linked_pro
 	return profile, nil
 }
 
-// matrix_renew renews the access token with the refresh token.
-func matrix_renew(ctx context.Context, l *linked) error {
-	refresh := l.get("refresh")
-	if refresh == "" {
-		return linked_signed_out
+// === Renewal ===
+//
+// A linked account has several copies in memory at once: its session's, its
+// encryption device's and each app call's, each holding the tokens it read.
+// A refresh token is spent once, so an account's copies renew one at a time
+// (matrix_hold), each reading the row first: a copy whose refused token the
+// row no longer holds takes up what the row holds instead of spending a
+// refresh token of its own. What a refresh answers is written to the row
+// before it is used, and only where the row still holds the refresh token
+// spent (account_data_swap): an account linked again meanwhile holds the new
+// sign-in's, which a renewal for the old one never overwrites. A refresh
+// whose answer could not be written is not used, and is done again: the
+// specification keeps the old refresh token good until the new tokens are
+// used.
+
+// matrix_renewals holds each linked Matrix account's renewal slot while a
+// renewal holds it or waits for it, by user and account.
+var matrix_renewals = struct {
+	sync.Mutex
+	slots map[string]*matrix_slot
+}{slots: map[string]*matrix_slot{}}
+
+// A matrix_slot is one account's renewal slot, held by sending into its
+// channel. count is how many renewals hold it or wait for it, counted under
+// matrix_renewals' lock, so the slot goes once none does.
+type matrix_slot struct {
+	channel chan struct{}
+	count   int
+}
+
+// matrix_hold waits for an account's renewal slot for as long as the context
+// lasts, and answers the function that lets it go. Only the account's own
+// renewals wait for it: one whose server stalls holds up no other account.
+func matrix_hold(ctx context.Context, l *linked) (func(), error) {
+	key := l.user.UID + "\x00" + l.id
+	matrix_renewals.Lock()
+	slot := matrix_renewals.slots[key]
+	if slot == nil {
+		slot = &matrix_slot{channel: make(chan struct{}, 1)}
+		matrix_renewals.slots[key] = slot
 	}
+	slot.count++
+	matrix_renewals.Unlock()
+	leave := func() {
+		matrix_renewals.Lock()
+		slot.count--
+		if slot.count == 0 {
+			delete(matrix_renewals.slots, key)
+		}
+		matrix_renewals.Unlock()
+	}
+	select {
+	case slot.channel <- struct{}{}:
+		return func() {
+			<-slot.channel
+			leave()
+		}, nil
+	case <-ctx.Done():
+		leave()
+		return nil, ctx.Err()
+	}
+}
+
+// matrix_stored reads the account's data as its row holds it now.
+func matrix_stored(l *linked) (map[string]any, error) {
+	row, err := db_user_brief(l.user, "user").row("select data from accounts where id=?", l.id)
+	if err != nil {
+		return nil, err
+	}
+	if row == nil {
+		return nil, fmt.Errorf("the account is no longer linked")
+	}
+	return account_data(row), nil
+}
+
+// matrix_adopt takes into the copy the credentials the account's row holds,
+// and whether the server refused them.
+func matrix_adopt(l *linked, stored map[string]any) {
+	l.take(map[string]any{"token": stored["token"], "refresh": stored["refresh"], "expires": stored["expires"], "error": stored["error"]})
+}
+
+// matrix_renew renews the access token a request was refused with (sent),
+// with the refresh token the account's row holds, one renewal of the account
+// at a time, or takes up the token the row holds where that is another. It
+// answers linked_signed_out, kept on the account, only where the server
+// refuses the refresh token (matrix_refused); any other failure may pass, and
+// is answered as it is. A renewal ends any mark of the account signed out,
+// and starts the session a mark ended: the row may have been marked after it
+// was read here, by a session refused while this renewal was under way.
+func matrix_renew(ctx context.Context, l *linked, sent string) error {
+	release, err := matrix_hold(ctx, l)
+	if err != nil {
+		return err
+	}
+	defer release()
+	stored, err := matrix_stored(l)
+	if err != nil {
+		return err
+	}
+	if token, _ := stored["token"].(string); token != "" && token != sent {
+		matrix_adopt(l, stored)
+		return nil
+	}
+	refresh, _ := stored["refresh"].(string)
+	if refresh == "" {
+		return matrix_ended(l, refresh, sent)
+	}
+	// The refresh goes as a copy holding no credential: the refresh token is
+	// its own, and it is never renewed itself.
+	plain := &linked{user: l.user, id: l.id, kind: l.kind, data: map[string]any{"base": stored["base"]}}
+	bounded, cancel := context.WithTimeout(ctx, linked_timeout)
+	defer cancel()
 	var session struct {
 		Token   string `json:"access_token"`
 		Refresh string `json:"refresh_token"`
 		Expires int64  `json:"expires_in_ms"`
 	}
-	l.set("token", "")
-	status, _, err := l.json(ctx, "POST", matrix_api(l, "client/v3/refresh", nil), map[string]any{"refresh_token": refresh}, &session)
+	status, body, err := plain.json(bounded, "POST", matrix_api(plain, "client/v3/refresh", nil), map[string]any{"refresh_token": refresh}, &session)
 	if err != nil {
 		return err
 	}
-	if status == 401 || status == 403 {
-		return linked_signed_out
+	if matrix_refused(status, body) {
+		return matrix_ended(l, refresh, sent)
 	}
-	if status != 200 || session.Token == "" {
-		return fmt.Errorf("the token refresh failed with status %d", status)
+	if status != 200 {
+		return linked_failure(status, body)
 	}
-	l.set("token", session.Token)
+	if session.Token == "" {
+		return fmt.Errorf("the token refresh answered no token")
+	}
+	// An answer with no refresh token leaves the one spent to be used again,
+	// and one with no lifetime a token that does not run out.
+	changes := map[string]any{"token": session.Token, "expires": nil, "error": nil}
 	if session.Refresh != "" {
-		l.set("refresh", session.Refresh)
+		changes["refresh"] = session.Refresh
 	}
 	if session.Expires > 0 {
-		l.set("expires", now()+session.Expires/1000)
+		changes["expires"] = now() + session.Expires/1000
 	}
-	l.save()
+	kept, err := db_user_brief(l.user, "user").account_data_swap(l.id, "refresh", refresh, changes)
+	if err != nil {
+		warn("Linked matrix account %s: keeping its renewed tokens failed: %v", l.id, err)
+		return err
+	}
+	if !kept {
+		return matrix_moved(l)
+	}
+	l.take(changes)
+	linked_refresh(l.user, l.id)
 	return nil
 }
 
-// matrix_verify checks the token with the server.
+// matrix_refused reports whether the answer to a refresh refuses the refresh
+// token, by the error code the client-server specification gives it: unknown
+// or missing, forbidden (spent, or expired), or the account deactivated,
+// with any client error's status. Anything else - a 5xx, a 429, an answer
+// with no such code, such as a proxy's own page - may pass.
+func matrix_refused(status int, body []byte) bool {
+	if status < 400 || status >= 500 || status == http.StatusTooManyRequests {
+		return false
+	}
+	switch matrix_error_code(body) {
+	case "M_UNKNOWN_TOKEN", "M_MISSING_TOKEN", "M_FORBIDDEN", "M_USER_DEACTIVATED":
+		return true
+	}
+	return false
+}
+
+// matrix_rejected reports whether the answer to a request says the server
+// does not accept the access token it went with, or its absence, once
+// renewal has been tried: a 401 whose code is the token unknown or missing.
+// A locked account's 401 is a soft logout the account comes back from when
+// unlocked, and one with no code is not the server's.
+func matrix_rejected(status int, body []byte) bool {
+	if status != http.StatusUnauthorized {
+		return false
+	}
+	code := matrix_error_code(body)
+	return code == "M_UNKNOWN_TOKEN" || code == "M_MISSING_TOKEN"
+}
+
+// matrix_mark keeps on the account that its server refused its sign-in,
+// where its row still holds that sign-in, and answers whether it did. A
+// sign-in is told by its refresh token, or where the server gives none, as
+// some do, by its access token: every sign-in on such a server holds the
+// same empty refresh token, and one linked again since would be marked.
+func matrix_mark(l *linked, refresh string, token string) (bool, error) {
+	refused := map[string]any{"error": linked_signed_out.Error()}
+	key, held := "refresh", refresh
+	if refresh == "" {
+		key, held = "token", token
+	}
+	kept, err := db_user_brief(l.user, "user").account_data_swap(l.id, key, held, refused)
+	if err != nil {
+		warn("Linked matrix account %s: keeping its refused sign-in failed: %v", l.id, err)
+	}
+	if kept {
+		l.take(refused)
+	}
+	return kept, err
+}
+
+// matrix_ended answers linked_signed_out for a sign-in the server refused,
+// its refresh token or, with none, its access token, kept on the account;
+// where the row holds another by now, the account linked again meanwhile,
+// the copy takes that up instead.
+func matrix_ended(l *linked, refresh string, token string) error {
+	kept, err := matrix_mark(l, refresh, token)
+	if err != nil {
+		return err
+	}
+	if !kept {
+		return matrix_moved(l)
+	}
+	return linked_signed_out
+}
+
+// matrix_moved takes into the copy the credentials of an account whose row
+// moved on from those a renewal read, linked again meanwhile.
+func matrix_moved(l *linked) error {
+	stored, err := matrix_stored(l)
+	if err != nil {
+		return err
+	}
+	matrix_adopt(l, stored)
+	return nil
+}
+
+// matrix_accepted ends the account's mark of a sign-in refused (error) once
+// the server has accepted its token again, where its row still holds that
+// token, and answers whether it did. Only a copy holding the mark writes.
+func matrix_accepted(l *linked) bool {
+	token := l.get("token")
+	if l.get("error") == "" || token == "" {
+		return false
+	}
+	accepted := map[string]any{"error": nil}
+	kept, err := db_user_brief(l.user, "user").account_data_swap(l.id, "token", token, accepted)
+	if err != nil {
+		warn("Linked matrix account %s: clearing its refused sign-in failed: %v", l.id, err)
+	}
+	if kept {
+		l.take(accepted)
+	}
+	return kept
+}
+
+// matrix_verify checks the token with the server. A token accepted again
+// ends a mark of the sign-in refused, and starts the session the refusal
+// ended.
 func matrix_verify(ctx context.Context, l *linked) error {
 	var answer struct {
 		User string `json:"user_id"`
@@ -256,11 +474,14 @@ func matrix_verify(ctx context.Context, l *linked) error {
 	if err != nil {
 		return err
 	}
-	if status == 401 {
+	if matrix_rejected(status, body) {
 		return linked_signed_out
 	}
 	if status != 200 || answer.User != l.get("id") {
 		return linked_failure(status, body)
+	}
+	if matrix_accepted(l) {
+		linked_refresh(l.user, l.id)
 	}
 	return nil
 }
@@ -458,7 +679,7 @@ func matrix_run(ctx context.Context, l *linked, s *linked_session) error {
 			return err
 		}
 		switch {
-		case code == 401:
+		case matrix_rejected(code, body):
 			return linked_signed_out
 		case code == 429:
 			wait := time.Duration(sync.Retry) * time.Millisecond
@@ -476,6 +697,7 @@ func matrix_run(ctx context.Context, l *linked, s *linked_session) error {
 		}
 		s.connected.Store(true)
 		s.outage.Store(nil)
+		matrix_accepted(l)
 		if device == nil {
 			if d := encryption_matrix_retry(l.user, l.id); d != nil {
 				open(d)

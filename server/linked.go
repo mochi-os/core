@@ -248,10 +248,30 @@ func (l *linked) set(key string, value any) {
 	l.changed[key] = true
 }
 
+// take changes the account's data in memory to what its row holds already,
+// a nil or empty value removing its key: no save writes them again.
+func (l *linked) take(values map[string]any) {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	for key, value := range values {
+		if value == nil || value == "" {
+			delete(l.data, key)
+		} else {
+			l.data[key] = value
+		}
+		delete(l.changed, key)
+	}
+}
+
 // save writes the keys changed since the last save to the account's row,
 // leaving every other key as the row has it. A session saves on its own
 // goroutine, where a panicking write would end the server, so a failed write
-// is answered: the keys stay changed, for the next save to write.
+// is answered: the keys stay changed, for the next save to write. A copy of
+// an account linked again since it was read, such as a session stopped by the
+// link or a renewal under way, writes nothing: the row is written only while
+// it holds the link the copy was read from (linked_store), so that what the
+// copy holds of the old link, a credential renewed included, is never written
+// over the new one, however the two fall.
 func (l *linked) save() error {
 	l.lock.Lock()
 	changed := l.changed
@@ -259,12 +279,17 @@ func (l *linked) save() error {
 	for key := range changed {
 		changes[key] = l.data[key]
 	}
+	generation, _ := l.data["generation"].(string)
 	l.changed = nil
 	l.lock.Unlock()
 	if len(changes) == 0 {
 		return nil
 	}
-	err := db_user_brief(l.user, "user").account_data_set(l.id, changes)
+	written, err := db_user_brief(l.user, "user").account_data_swap(l.id, "generation", generation, changes)
+	if err == nil && !written {
+		debug("Linked %s account %s: linked again or removed since this copy was read, so nothing saved", l.kind, l.id)
+		return fmt.Errorf("the account has been linked again or removed")
+	}
 	if err != nil {
 		warn("Linked %s account %s: saving its data failed: %v", l.kind, l.id, err)
 		l.lock.Lock()
@@ -320,6 +345,18 @@ func linked_store(user *User, kind string, profile *linked_profile, data map[str
 				previous = account_data(row)
 			}
 		}
+		// A link of another session than the account holds is a generation
+		// of its own, and a copy of the account read before it saves nothing
+		// over it (save). One bringing the session the account has keeps the
+		// generation, so a copy renewing that session meanwhile still saves.
+		generation := uid()
+		if previous != nil && linked_continued(kind, previous, data) {
+			generation, _ = previous["generation"].(string)
+		}
+		data["generation"] = generation
+		if generation == "" {
+			delete(data, "generation")
+		}
 		if id == "" {
 			id = uid()
 			db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values (?, ?, ?, ?, ?, ?, ?)", id, kind, profile.Name, profile.Address, json_encode(data), now(), now())
@@ -328,9 +365,9 @@ func linked_store(user *User, kind string, profile *linked_profile, data map[str
 		}
 		return id, previous
 	}()
-	// A Mastodon token is revoked before the new registration is recorded,
-	// while the linked table still cites the old one and the trim keeps its
-	// secret.
+	// Before the new Mastodon registration is recorded, while the linked
+	// table still cites the old one and the trim keeps its secret, which
+	// revokes the token replaced.
 	linked_supersede(user, id, kind, previous, data)
 	if kind == "mastodon" {
 		mastodon_issued(user, id, data)
@@ -343,15 +380,23 @@ func linked_store(user *User, kind string, profile *linked_profile, data map[str
 	return row
 }
 
+// linked_endings counts the replaced credentials still being ended
+// (linked_supersede), which a test waits for before its servers and
+// databases go.
+var linked_endings sync.WaitGroup
+
 // linked_supersede ends on its server the credential a second link of an
 // account replaced, with what an unlink ends one with (linked_forget), best
 // effort and within ten seconds: a Mastodon token is revoked with the
-// registration that issued it, and a Bluesky session is revoked or deleted.
-// previous is the account's data before the link, nil for an account first
-// linked, and data what the link brought: where that is the session the
-// account already had, nothing is ended (linked_continued). The session using
-// the credential is stopped first, so that it does not take the ending for
-// the server signing the account out. The credential is ended under no
+// registration that issued it, a Bluesky session is revoked or deleted, and a
+// Lemmy sign-in is logged out. previous is the account's data before the
+// link, nil for an account first linked, and data what the link brought:
+// where that is the session the account already had, nothing is ended
+// (linked_continued). The session using the credential is stopped first, so
+// that it does not take the ending for the server signing the account out.
+// The ending runs on its own goroutine, so the link does not wait on the old
+// credential's server, with what it ends read now, before anything else
+// changes: previous, and a Mastodon registration's secret. It acts under no
 // account id, so one renewed on its way to being ended is written to no row
 // (save).
 //
@@ -359,22 +404,35 @@ func linked_store(user *User, kind string, profile *linked_profile, data map[str
 // acting as the device first linked (encryption_open), so logging it out
 // would take away the keys the account still encrypts with.
 func linked_supersede(user *User, id string, kind string, previous map[string]any, data map[string]any) {
+	if previous == nil || linked_continued(kind, previous, data) {
+		return
+	}
 	var end func(context.Context, *linked)
 	switch kind {
 	case "mastodon":
+		server, _ := previous["server"].(string)
+		client, _ := previous["client"].(string)
+		secret := mastodon_secret(server, client)
 		end = func(ctx context.Context, l *linked) {
-			mastodon_revoke(ctx, l.user, l.get("server"), l.get("client"), l.get("token"))
+			mastodon_token_revoke(ctx, l.user, server, client, secret, l.get("token"))
 		}
 	case "bluesky":
 		end = bluesky_forget
+	case "lemmy":
+		end = lemmy_logout
 	}
-	if end == nil || previous == nil || linked_continued(kind, previous, data) {
+	if end == nil {
 		return
 	}
 	linked_stop(user.UID, id)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	end(ctx, &linked{user: user, kind: kind, data: previous})
+	l := &linked{user: user, kind: kind, data: previous}
+	linked_endings.Add(1)
+	go guard("linked supersede", nil, func() {
+		defer linked_endings.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		end(ctx, l)
+	})
 }
 
 // linked_continued reports whether what a second link of an account brought
@@ -463,7 +521,13 @@ func linked_forget(ctx context.Context, l *linked) {
 		omemo_withdraw(ctx, l.user, l.id)
 	}
 	// The session ends before the caller removes the account's rows: one
-	// still starting would write its devices and keys again after them.
+	// still starting would write its devices and keys again after them. None
+	// starts again until the caller has (linked_removed): telling the server
+	// may renew the account's sign-in, and a renewal or test meanwhile would
+	// otherwise start one.
+	linked_lock.Lock()
+	linked_removing[linked_session_key(l.user.UID, l.id)] = true
+	linked_lock.Unlock()
 	linked_halt(l.user.UID, l.id)
 	switch l.kind {
 	case "matrix":
@@ -472,6 +536,8 @@ func linked_forget(ctx context.Context, l *linked) {
 		bluesky_forget(ctx, l)
 	case "mastodon":
 		mastodon_unlink(ctx, l)
+	case "lemmy":
+		lemmy_logout(ctx, l)
 	}
 }
 
@@ -1297,11 +1363,17 @@ func network_login_notice(user *User, pending *network_login_pending) {
 // headers, and a body; the account's credential is added by its protocol, and
 // every request goes through the host policy for the user with the limiter
 // keyed by the host and the account, since that is how the server limits the
-// account. A credential the server says has expired is renewed once and the
-// request sent again; a nonce a server demands is taken up the same way. It
-// answers the status, the body up to linked_body_maximum and the headers.
+// account. A credential the server says has expired is renewed and the
+// request sent again, once, or twice for a Matrix account, whose first
+// renewal may take up a token another copy of the account renewed, which may
+// itself have run out since; a nonce a server demands is taken up the same
+// way. It answers the status, the body up to linked_body_maximum and the
+// headers.
 func (l *linked) request(ctx context.Context, method string, address string, headers map[string]string, body []byte) (int, []byte, http.Header, error) {
-	renewed, nonced := false, false
+	renewals, nonced := 1, false
+	if l.kind == "matrix" {
+		renewals = 2
+	}
 	for {
 		request, err := http.NewRequestWithContext(ctx, method, address, bytes.NewReader(body))
 		if err != nil {
@@ -1341,14 +1413,21 @@ func (l *linked) request(ctx context.Context, method string, address string, hea
 				}
 			}
 		}
-		// A refused sign-in is not an expired credential: only a request made
-		// with a token has one to renew.
-		if !renewed && l.get("token") != "" && l.expired(response.StatusCode, data) {
-			renewed = true
+		if renewals > 0 && l.expired(request, response.StatusCode, data) {
+			renewals--
 			token, refresh := l.get("token"), l.get("refresh")
-			if err := l.renew(ctx); err == nil {
+			err := l.renew(ctx, strings.TrimPrefix(request.Header.Get("Authorization"), "Bearer "))
+			if err == nil {
 				continue
-			} else if errors.Is(err, linked_signed_out) {
+			}
+			// A Matrix renewal keeps a refused sign-in on the account itself
+			// (matrix_renew), and one that failed for a reason that may pass
+			// is the request's failure: the refusal alone would read as the
+			// account signed out.
+			if l.kind == "matrix" {
+				return response.StatusCode, data, response.Header, err
+			}
+			if errors.Is(err, linked_signed_out) {
 				// The account is marked only while it still holds the
 				// credential refused: one linked again since, or renewed by
 				// another copy, holds one this copy never tried, and what
@@ -1482,14 +1561,29 @@ func (l *linked) home(address *url.URL) bool {
 	return server != "" && strings.EqualFold(address.Host, server)
 }
 
-// expired reports whether an answer says the credential has run out, so that
-// renew should be tried.
-func (l *linked) expired(status int, body []byte) bool {
+// expired reports whether the answer to a request says the credential it went
+// with has run out, so that renew should be tried. A refused sign-in is not
+// one: only a request made with a token has one to renew, or a Matrix
+// account's request to its server that went without the token the account
+// lost while it kept its refresh token, which the server answers missing.
+// Whatever a Matrix refusal's soft_logout says, the refresh token is tried:
+// a session the server ended refuses it too.
+func (l *linked) expired(request *http.Request, status int, body []byte) bool {
 	switch l.kind {
 	case "matrix":
-		return status == http.StatusUnauthorized && matrix_error_code(body) == "M_UNKNOWN_TOKEN"
+		if status != http.StatusUnauthorized {
+			return false
+		}
+		sent := request.Header.Get("Authorization") != ""
+		switch matrix_error_code(body) {
+		case "M_UNKNOWN_TOKEN":
+			return sent
+		case "M_MISSING_TOKEN":
+			return !sent && l.home(request.URL) && l.get("refresh") != ""
+		}
+		return false
 	case "bluesky":
-		return bluesky_expired(status, body)
+		return l.get("token") != "" && bluesky_expired(status, body)
 	}
 	return false
 }
@@ -1497,11 +1591,11 @@ func (l *linked) expired(status int, body []byte) bool {
 // renew gets a fresh credential where the protocol has a way: a Matrix
 // refresh token, a Bluesky refresh, or the app password again. It answers
 // linked_signed_out when nothing works, which marks the account for the user
-// to link again.
-func (l *linked) renew(ctx context.Context) error {
+// to link again. sent is the token the refused request went with.
+func (l *linked) renew(ctx context.Context, sent string) error {
 	switch l.kind {
 	case "matrix":
-		return matrix_renew(ctx, l)
+		return matrix_renew(ctx, l, sent)
 	case "bluesky":
 		return bluesky_renew(ctx, l)
 	}
@@ -2415,7 +2509,7 @@ func linked_start(l *linked) {
 	key := linked_session_key(l.user.UID, l.id)
 	linked_lock.Lock()
 	defer linked_lock.Unlock()
-	if _, running := linked_sessions[key]; running {
+	if _, running := linked_sessions[key]; running || linked_removing[key] {
 		return
 	}
 	if user_quiet_now(l.user.UID) {
@@ -2428,6 +2522,26 @@ func linked_start(l *linked) {
 		defer close(s.ended)
 		linked_run(ctx, l, s)
 	}()
+}
+
+// linked_removing holds the accounts being removed, from linked_forget until
+// their rows are gone (linked_removed): none of them starts a session.
+var linked_removing = map[string]bool{}
+
+// linked_removed ends what linked_forget held of an account once its rows
+// are gone, or of all a user's with no id.
+func linked_removed(uid string, id string) {
+	linked_lock.Lock()
+	defer linked_lock.Unlock()
+	if id != "" {
+		delete(linked_removing, linked_session_key(uid, id))
+		return
+	}
+	for key := range linked_removing {
+		if strings.HasPrefix(key, uid+"/") {
+			delete(linked_removing, key)
+		}
+	}
 }
 
 // linked_stop ends an account's session.
@@ -2507,6 +2621,20 @@ func linked_refresh(user *User, id string) {
 	linked_start(l)
 }
 
+// linked_refused keeps on the account that its server no longer accepts its
+// sign-in, and answers whether it did. A Matrix account's is kept only where
+// its row still holds the session's refresh token: one linked again, or
+// renewed by another copy, holds another, and the session runs again with
+// what the row holds.
+func linked_refused(l *linked, err error) bool {
+	if l.kind != "matrix" {
+		l.store("error", err.Error())
+		return true
+	}
+	kept, _ := matrix_mark(l, l.get("refresh"), l.get("token"))
+	return kept
+}
+
 // linked_retry is how long a session waits before its first retry. A variable
 // so tests can lower it.
 var linked_retry = time.Minute
@@ -2556,9 +2684,17 @@ func linked_run(ctx context.Context, l *linked, s *linked_session) {
 		if err != nil {
 			debug("Linked %s account %s: %v", fresh.kind, fresh.id, err)
 		}
-		if errors.Is(err, linked_signed_out) {
-			fresh.store("error", err.Error())
+		if errors.Is(err, linked_signed_out) && linked_refused(fresh, err) {
 			linked_stop(l.user.UID, l.id)
+			// A Matrix renewal or test that ended the mark between the two
+			// found this session still running and started none: the row
+			// says. No other kind's mark is ended but by linking again,
+			// which starts its own session.
+			if fresh.kind == "matrix" {
+				if again := linked_get(l.user, l.id); again != nil && again.get("error") == "" {
+					linked_refresh(l.user, l.id)
+				}
+			}
 			return
 		}
 		if time.Since(started) > 5*time.Minute {

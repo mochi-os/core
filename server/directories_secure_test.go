@@ -640,15 +640,20 @@ func TestDirectoriesRefusalsNameNoCommandOnAPlantedName(t *testing.T) {
 		}
 		// What the server's own entry grants another account is refused in
 		// place, naming the command that removes it only when the name cannot
-		// make it do more: a name that could stays out of it.
-		for _, err := range []error{directories_writable(path, writable, nil), directories_explicit(path, writable, nil)} {
+		// make it do more: a name that could stays out of it. A file another
+		// account may write to names no command at all: its remedy is a copy,
+		// checked, in words.
+		for _, c := range []struct {
+			err     error
+			command bool
+		}{{directories_writable(path, writable, nil), false}, {directories_explicit(path, writable, nil), name == "a+b"}} {
 			var alien *directories_alien
-			if err == nil || errors.As(err, &alien) {
-				t.Errorf("the server's own %q, which another account may change: %v, want it refused in place", name, err)
+			if c.err == nil || errors.As(c.err, &alien) {
+				t.Errorf("the server's own %q, which another account may change: %v, want it refused in place", name, c.err)
 				continue
 			}
-			if quoted := strings.Contains(err.Error(), `"`); quoted != (name == "a+b") {
-				t.Errorf("the refusal of the server's own %q names a command %v: %v", name, quoted, err)
+			if quoted := strings.Contains(c.err.Error(), `"`); quoted != c.command {
+				t.Errorf("the refusal of the server's own %q names a command %v: %v", name, quoted, c.err)
 			}
 		}
 		moves := []directories_movement{}
@@ -843,9 +848,9 @@ func TestDirectoriesWritableRefusesAFileOthersMayChange(t *testing.T) {
 	user := "S-1-5-21-1004336348-1177238915-682003330-1001"
 	path := `C:\ProgramData\Mochi\data\users\u1\files\moved.txt`
 	// The file is the server's, as its owner says, so it is refused where it
-	// is: a copy made in the directory, or its permissions reset, gives it the
-	// directory's entries.
-	remedy := `; replace it with a copy of itself made in the directory from an elevated command prompt, which takes the permissions of the directory it is in, or reset its permissions from an elevated command prompt with: icacls "` + path + `" /reset /l, then start Mochi`
+	// is: a copy made in the directory gives it the directory's entries, once
+	// checked, and never a reset, which keeps the same file and its handles.
+	remedy := `; copy it within its directory from an elevated command prompt, which gives the copy the directory's permissions, check what the copy holds, since that account may have written to it, then delete the original and give the copy its name, then start Mochi`
 	locked := []directories_rule{
 		directories_allowing(directories_test_system, directories_test_full, 0x10),
 		directories_allowing(directories_test_builtin, directories_test_full, 0x10),
@@ -919,7 +924,7 @@ func TestDirectoriesWritableNeverMovesTheServersOwnFile(t *testing.T) {
 	path := `C:\ProgramData\Mochi\data\db\users.db`
 	err := directories_writable(path, object, nil)
 	var alien *directories_alien
-	if err == nil || errors.As(err, &alien) || !strings.Contains(err.Error(), `icacls "`+path+`" /reset /l`) {
+	if err == nil || errors.As(err, &alien) || !strings.Contains(err.Error(), "check what the copy holds") || strings.Contains(err.Error(), "/reset") {
 		t.Errorf("the server's own file that Everyone may change: %v, want it refused in place", err)
 	}
 	if err := directories_entry(path, object, nil); err != nil {

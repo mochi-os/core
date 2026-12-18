@@ -693,6 +693,15 @@ func TestMastodonRelinkRevokesTheReplacedToken(t *testing.T) {
 	if row_string(row, "id") != id {
 		t.Fatalf("CONTROL: the new token was stored in account %q, want %q", row_string(row, "id"), id)
 	}
+	// The replaced token is revoked on a goroutine of its own, while the
+	// registration that issued it, cited by no account now, is the trim's to
+	// take: the secret that revokes it was read as the link was stored.
+	networks.exec("update clients set redirect='http://gone.example/_/auth/oauth/mastodon/callback', used=0 where host=? and id=?", host, client)
+	mastodon_clients_trim(networks, host)
+	if n := networks.integer("select count(*) from clients where host=? and id=?", host, client); n != 0 {
+		t.Errorf("CONTROL: the trim kept the registration no account cites")
+	}
+	linked_endings.Wait()
 	if r := revoked(); r != client+" mtok" {
 		t.Errorf("THE POINT (replaced): revoked %q, want the replaced token ended once with the registration that issued it, %q", r, client)
 	}

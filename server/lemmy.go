@@ -78,6 +78,22 @@ func lemmy_link(ctx context.Context, user *User, fields map[string]string) (*lin
 	return profile, l.data, nil
 }
 
+// lemmy_logout ends the account's sign-in on its server, best effort, as the
+// account is unlinked or linked again (linked_supersede): the server
+// invalidates the token the request is made with (POST user/logout).
+func lemmy_logout(ctx context.Context, l *linked) {
+	if l.get("token") == "" {
+		return
+	}
+	status, body, err := l.json(ctx, "POST", lemmy_api(l, "user/logout", nil), map[string]any{}, nil)
+	if err == nil && (status < 200 || status > 299) {
+		err = linked_failure(status, body)
+	}
+	if err != nil {
+		info("Lemmy sign-in for user %s on %s not ended: %v", l.user.UID, l.get("server"), err)
+	}
+}
+
 // lemmy_profile reads the person behind the token from the site document.
 func lemmy_profile(ctx context.Context, l *linked) (*linked_profile, error) {
 	var site struct {

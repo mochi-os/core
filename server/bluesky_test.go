@@ -42,7 +42,7 @@ type bluesky_fake struct {
 	put        map[string]any       // the record the last putRecord wrote
 	issue      bluesky_fake_session // what the next sign-in issues, when it names a token, in place of at1 and rt1 by OAuth or a1 and r1 by app password
 	keys       []string             // the key of each OAuth session signed in
-	revoked    []string             // the token of each revocation, and the key its proof was signed with
+	revoked    []string             // the token of each revocation, its type's hint where one was given, and the key its proof was signed with
 	deleted    []string             // the credential each session was deleted with
 }
 
@@ -190,9 +190,13 @@ func create_bluesky_fake(t *testing.T) *bluesky_fake {
 		if fault == "" {
 			fault = assertion(r)
 		}
+		token := r.Form.Get("token")
+		if hint := r.Form.Get("token_type_hint"); hint != "" {
+			token += " " + hint
+		}
 		f.lock.Lock()
 		f.revokes++
-		f.revoked = append(f.revoked, strings.TrimSpace(r.Form.Get("token")+" "+thumbprint+" "+fault))
+		f.revoked = append(f.revoked, strings.TrimSpace(token+" "+thumbprint+" "+fault))
 		f.lock.Unlock()
 		w.WriteHeader(200)
 	})
@@ -760,7 +764,8 @@ func TestBlueskyNonceBoundedInLengthAndTime(t *testing.T) {
 // authorization server, the tokens bound to the session's key and checked
 // against the account resolved - and every request proves possession of the
 // key with the token's hash, renews an expired token with the refresh token,
-// and the session is revoked when the account is unlinked.
+// and the session is revoked when the account is unlinked: its refresh token
+// first, which every server must end (RFC 7009), then its access token.
 func TestBlueskyOAuth(t *testing.T) {
 	alice, fake := bluesky_test_setup(t)
 	thread := linked_thread(alice)
@@ -831,10 +836,10 @@ func TestBlueskyOAuth(t *testing.T) {
 		t.Fatalf("remove = %v, %v", value, err)
 	}
 	fake.lock.Lock()
-	revokes := fake.revokes
+	revoked, thumbprint := strings.Join(fake.revoked, ", "), fake.thumbprint
 	fake.lock.Unlock()
-	if revokes != 1 {
-		t.Errorf("%d revocations, want 1", revokes)
+	if want := "rt2 refresh_token " + thumbprint + ", at2 " + thumbprint; revoked != want {
+		t.Errorf("THE POINT: revoked %q, want the refresh token then the access token, each proved with the session's key: %q", revoked, want)
 	}
 }
 
@@ -886,8 +891,11 @@ func TestBlueskyRelinkRevokesTheReplacedSession(t *testing.T) {
 	if len(keys) != 2 || keys[0] == keys[1] {
 		t.Fatalf("CONTROL: the two links signed in with keys %q", keys)
 	}
-	if r := revoked(); r != "at1 "+keys[0] {
-		t.Errorf("THE POINT (replaced): revoked %q, want the replaced session's token once, proved with that session's key", r)
+	// The replaced session is ended on a goroutine of its own.
+	linked_endings.Wait()
+	ended := "rt1 refresh_token " + keys[0] + ", at1 " + keys[0]
+	if r := revoked(); r != ended {
+		t.Errorf("THE POINT (replaced): revoked %q, want the replaced session's refresh token, then its access token, each once and proved with that session's key", r)
 	}
 	second := linked_get(alice, id)
 	if second == nil || second.get("token") != "at3" || second.get("refresh") != "rt3" || second.get("key") == first.get("key") {
@@ -902,14 +910,15 @@ func TestBlueskyRelinkRevokesTheReplacedSession(t *testing.T) {
 	if row := linked_store(alice, "bluesky", profile, renewed); row_string(row, "id") != id {
 		t.Fatalf("CONTROL: the renewed session was stored in account %q, want %q", row_string(row, "id"), id)
 	}
-	if r := revoked(); r != "at1 "+keys[0] {
+	linked_endings.Wait()
+	if r := revoked(); r != ended {
 		t.Errorf("THE POINT (same session): revoked %q, want nothing more: the link brought the session the account already had", r)
 	}
 
 	if value, err := api_account_remove(thread, fn, sl.Tuple{sl.String(id)}, nil); err != nil || value != sl.True {
 		t.Fatalf("remove = %v, %v", value, err)
 	}
-	if r := revoked(); r != "at1 "+keys[0]+", at4 "+keys[1] {
+	if r := revoked(); r != ended+", rt4 refresh_token "+keys[1]+", at4 "+keys[1] {
 		t.Errorf("CONTROL: revoked %q, want the unlinked account's session revoked too, with its own key", r)
 	}
 }
@@ -930,6 +939,8 @@ func TestBlueskyPasswordSessionEnded(t *testing.T) {
 		fake.lock.Unlock()
 		account := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("bluesky")}, linked_kwargs("handle", fake.handle, "password", "app-pass")))
 		id, _ := account["id"].(string)
+		// A replaced session is deleted on a goroutine of its own.
+		linked_endings.Wait()
 		return id
 	}
 	deleted := func() string {
@@ -968,6 +979,82 @@ func TestBlueskyPasswordSessionEnded(t *testing.T) {
 	}
 	if d := deleted(); d != "r1, r3" {
 		t.Errorf("THE POINT (unlinked): deleted %q, want the unlinked account's session deleted too", d)
+	}
+}
+
+// TestBlueskyStaleRenewalSavesNothing: a copy of an account read before the
+// account was linked again with another session, renewing the session it
+// held, wrote the renewed tokens over the new link's, so the account went on
+// with the old session and the new one was left standing with nothing to end
+// it. A copy of a link the account no longer holds saves nothing to its row;
+// a copy of the new link saves, and so does a copy read before a link that
+// brought the session the account already had.
+func TestBlueskyStaleRenewalSavesNothing(t *testing.T) {
+	alice, fake := bluesky_test_setup(t)
+	thread := linked_thread_plain(alice)
+	fn := sl.NewBuiltin("test", nil)
+	link := func(issue bluesky_fake_session) string {
+		t.Helper()
+		fake.lock.Lock()
+		fake.issue = issue
+		fake.lock.Unlock()
+		account := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("bluesky")}, linked_kwargs("handle", fake.handle, "password", "app-pass")))
+		linked_endings.Wait()
+		id, _ := account["id"].(string)
+		return id
+	}
+	held := func(id string) *linked {
+		t.Helper()
+		l := linked_get(alice, id)
+		if l == nil {
+			t.Fatalf("CONTROL: account %q is gone", id)
+		}
+		return l
+	}
+
+	id := link(bluesky_fake_session{})
+	stale := held(id)
+	if stale.get("token") != "a1" || stale.get("refresh") != "r1" {
+		t.Fatalf("CONTROL: the first link stored %+v", stale.data)
+	}
+
+	// Linked again with another session, then the copy read before finds
+	// its token expired and renews the session it holds.
+	if again := link(bluesky_fake_session{access: "a3", refresh: "r3"}); again != id {
+		t.Fatalf("CONTROL: linking again made account %q, want %q", again, id)
+	}
+	fake.lock.Lock()
+	fake.expired = true
+	fake.lock.Unlock()
+	if _, _, err := bluesky_xrpc(context.Background(), stale, "GET", "com.atproto.server.getSession", nil, nil, "", nil); err != nil {
+		t.Fatalf("CONTROL: the stale copy's request: %v", err)
+	}
+	if stale.get("token") != "a2" || stale.get("refresh") != "r2" {
+		t.Fatalf("CONTROL: the stale copy renewed to %q and %q, want a2 and r2", stale.get("token"), stale.get("refresh"))
+	}
+	if l := held(id); l.get("token") != "a3" || l.get("refresh") != "r3" {
+		t.Errorf("THE POINT (renewal): the stale copy's renewal left the account holding %q and %q, want the new link's a3 and r3", l.get("token"), l.get("refresh"))
+	}
+	if err := stale.store("position", "stale"); err == nil || held(id).get("position") != "" {
+		t.Errorf("THE POINT (any write): the stale copy's write answered %v and left the position %q, want it refused", err, held(id).get("position"))
+	}
+
+	// A copy of the new link saves.
+	if err := held(id).store("position", "p1"); err != nil || held(id).get("position") != "p1" {
+		t.Fatalf("CONTROL: a copy of the new link saved %v and left the position %q", err, held(id).get("position"))
+	}
+
+	// Linked again, the server answering with the session the account has
+	// under a new access token: a copy read before the link still saves.
+	before := held(id)
+	if again := link(bluesky_fake_session{access: "a9", refresh: "r3"}); again != id {
+		t.Fatalf("CONTROL: linking a third time made account %q, want %q", again, id)
+	}
+	if l := held(id); l.get("token") != "a9" || l.get("refresh") != "r3" {
+		t.Fatalf("CONTROL: the third link stored %+v", l.data)
+	}
+	if err := before.store("position", "p2"); err != nil || held(id).get("position") != "p2" {
+		t.Errorf("THE POINT (same session): a copy read before a link that brought the session the account had saved %v and left the position %q, want p2", err, held(id).get("position"))
 	}
 }
 
@@ -1129,7 +1216,8 @@ func TestBlueskyClientPublicURL(t *testing.T) {
 // its client id, on a server with no public URL set for OAuth, has no client
 // to renew or end it as: its renewal asks the user to link the account again
 // (linked_signed_out) rather than failing with an error that says nothing,
-// and no revocation is sent; with its client id it is revoked.
+// and no revocation is sent; with its client id it is revoked, its refresh
+// token and its access token.
 func TestBlueskySessionWithoutClient(t *testing.T) {
 	alice, fake := bluesky_test_setup(t)
 	_, private, err := key_generate(key_p256)
@@ -1151,8 +1239,8 @@ func TestBlueskySessionWithoutClient(t *testing.T) {
 	}
 	l.data["client"] = "https://example.com/oauth/client-metadata.json"
 	bluesky_forget(context.Background(), l)
-	if n := revoked(); n != 1 {
-		t.Errorf("CONTROL: a session with its client id was revoked %d times, want 1", n)
+	if n := revoked(); n != 2 {
+		t.Errorf("CONTROL: a session with its client id was revoked %d times, want 2: its refresh token and its access token", n)
 	}
 }
 
@@ -1228,8 +1316,8 @@ func TestNetworkStepUpBluesky(t *testing.T) {
 	if accrued, _ := sessions.exists("select 1 from reauthentication where user=? and session=? and methods like '%oauth%'", alice.UID, began); !accrued {
 		t.Error("the factor did not accrue in the session that began the step-up")
 	}
-	if revoked() != 1 {
-		t.Errorf("THE POINT: %d sessions revoked after a step-up, want 1", revoked())
+	if revoked() != 2 {
+		t.Errorf("THE POINT: %d revocations after a step-up, want 2: the session's refresh token and its access token", revoked())
 	}
 
 	// The consent finished in a browser holding another of the user's
@@ -1238,8 +1326,8 @@ func TestNetworkStepUpBluesky(t *testing.T) {
 	begin(elsewhere)
 	state, _ = oauth_only_ceremony(t)
 	network_login_callback("bluesky", "state="+state+"&code=code-1&iss="+url.QueryEscape(fake.server.URL), stranger)
-	if revoked() != 2 {
-		t.Fatalf("the consent finished elsewhere was not exchanged: %d revocations, want 2", revoked())
+	if revoked() != 4 {
+		t.Fatalf("the consent finished elsewhere was not exchanged: %d revocations, want 4", revoked())
 	}
 	if proved(elsewhere) {
 		t.Error("THE POINT: a consent finished in another session's browser proved the beginning session")

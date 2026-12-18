@@ -662,7 +662,10 @@ const directories_exposed = directories_write | directories_append | directories
 // beneath a directory whose DACL is protected keeps the entries it brought,
 // marked inherited, from wherever it was. Such a file is the server's, owned
 // as it is, so it is refused in place, never moved out: a copy of it made in
-// the directory, or its permissions reset, gives it the directory's entries.
+// the directory gives it the directory's entries, once the copy is checked,
+// since such an account may have written to the original. Resetting its
+// permissions would keep the same file, and any handle that account opened
+// on it.
 func directories_writable(path string, object directories_object, accounts []string) error {
 	if object.null {
 		return directories_unlisted(path)
@@ -671,12 +674,14 @@ func directories_writable(path string, object directories_object, accounts []str
 	if !found {
 		return nil
 	}
-	remedy := "replace it with a copy of itself made in the directory from an elevated command prompt, which takes the permissions of the directory it is in"
-	if directories_quotable(path) {
-		remedy += fmt.Sprintf(`, or reset its permissions from an elevated command prompt with: icacls "%s" /reset /l`, path)
-	}
-	return fmt.Errorf("%s lets %s %s; %s, then start Mochi", path, directories_holder(rule.identity, rule.name), directories_describe(held), remedy)
+	return fmt.Errorf("%s lets %s %s; %s, then start Mochi", path, directories_holder(rule.identity, rule.name), directories_describe(held), directories_recopy)
 }
+
+// directories_recopy is the remedy for a file of the server's that another
+// account may write to: a copy takes the directory's DACL, and is checked
+// before it takes the file's place, since what it copies may be that
+// account's.
+const directories_recopy = "copy it within its directory from an elevated command prompt, which gives the copy the directory's permissions, check what the copy holds, since that account may have written to it, then delete the original and give the copy its name"
 
 // directories_listless is the reason an entry with no access control list is
 // refused for (directories_unlisted).

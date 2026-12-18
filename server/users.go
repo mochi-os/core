@@ -1845,6 +1845,7 @@ func user_delete(id string) (string, error) {
 	release()
 	db_purge_prefix(fmt.Sprintf("users/%s", id))
 	storage_forget(id)
+	linked_removed(id, "")
 	// The one step that leaves the process: a failure here keeps the account's
 	// databases readable on disk with no row left to say they should not be.
 	if err := purge_remove(fmt.Sprintf("%s/users/%s", data_dir, id)); err != nil {

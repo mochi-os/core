@@ -106,9 +106,13 @@ output, so the effective configuration is safe to copy into bug reports.
     permissions; a re-lock refuses one that grants another account rights
     of its own, as Explorer's "Continue" does for an administrator's own
     account on a folder, naming the command that removes the entry,
-    **icacls** "*path*" **/remove:g** \**SID* **/l**, and a file another
-    account may change, naming **icacls** "*path*" **/reset /l**, both to
-    be run elevated; a path no command can name safely is named alone. A
+    **icacls** "*path*" **/remove:g** \**SID* **/l**, to be run elevated,
+    and a file another account may change, to be copied within its
+    directory from an elevated prompt, the copy checked, since that account
+    may have written to the file, and put in the original's place;
+    resetting the file's permissions would keep the same file, and any
+    handle that account opened on it. A path no command can name safely is
+    named alone. A
     file with other names (hard links) is refused where it is at every
     lock, the first included, and never moved or copied: delete it, from
     an elevated **cmd** or in Explorer, never PowerShell, which runs what a

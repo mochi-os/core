@@ -1334,7 +1334,7 @@ func TestDirectoriesTreeRefusesAMovedFileOthersMayChange(t *testing.T) {
 	}
 	moved := filepath.Join(below, "moved.txt")
 	err := directories_tree(directories_test_open(t, locked), locked, nil, trust)
-	if err == nil || !strings.HasPrefix(err.Error(), moved+" lets ") || !strings.Contains(err.Error(), "(S-1-5-11) write to it (FILE_WRITE_DATA)") || !strings.Contains(err.Error(), `icacls "`+moved+`" /reset`) {
+	if err == nil || !strings.HasPrefix(err.Error(), moved+" lets ") || !strings.Contains(err.Error(), "(S-1-5-11) write to it (FILE_WRITE_DATA)") || !strings.Contains(err.Error(), "check what the copy holds") || strings.Contains(err.Error(), "/reset") {
 		t.Errorf("a file moved in that Authenticated Users may change: %v, want it refused", err)
 	}
 	// Moved in beneath a directory never locked, it is the server's, owned as

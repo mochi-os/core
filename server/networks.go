@@ -29,7 +29,6 @@ import (
 	"github.com/gin-gonic/gin"
 	sl "go.starlark.net/starlark"
 	sls "go.starlark.net/starlarkstruct"
-	"golang.org/x/net/publicsuffix"
 	"mellium.im/xmpp/jid"
 )
 
@@ -353,28 +352,52 @@ func certificates_recent() int {
 }
 
 // certificates_demand is how much of a registered domain's weekly allowance
-// names asked for on demand under a wildcard row (handles, room hosts, a
-// routed app's names) may spend, leaving the rest for the names registered by
-// hand and for automatic HTTPS: anyone may create handles or name hosts under
-// the wildcard, each a new certificate.
+// names asked for on demand may spend: those certified through a row not their
+// own (domains_demanded) - a wildcard row's match, or a handle's or the room
+// service's host under its base row - which anyone creating a handle or naming
+// a host asks for, each a new certificate. The rest is kept for the names
+// registered by hand as rows of their own; automatic HTTPS takes no name
+// sharing a row's registered domain (domains_automatic_shared).
 const certificates_demand = 40
 
-// certificates_registered counts the certificates issued in the last week for
-// names under the registered domain host is under, as the authority counts
-// them.
-func certificates_registered(host string) int {
-	site, err := publicsuffix.EffectiveTLDPlusOne(host)
+// certificates_interval is how long the authority takes to give back one
+// certificate of a registered domain's allowance.
+const certificates_interval = certificates_window / certificates_limit
+
+// certificates_spent is how much of the allowance of the registered domain
+// site (domains_automatic_site) the authority holds spent: each certificate
+// issued for a new name under it takes one, and one comes back every
+// certificates_interval, a part counting whole. The week's are taken in the
+// order issued, from the most the week before can have left spent: its count,
+// up to the limit. A table that cannot be read counts the allowance spent.
+func certificates_spent(site string) int {
+	now := time.Now().Unix()
+	week := int64(certificates_window / time.Second)
+	interval := int64(certificates_interval / time.Second)
+	rows, err := networks_database().rows("select host, issued from certificates where issued>? order by issued", now-2*week)
 	if err != nil {
+		return certificates_limit
+	}
+	start := now - week
+	before := int64(0)
+	// When the allowance is whole again, as the authority keeps it.
+	refilled := start
+	for _, row := range rows {
+		if domains_automatic_site(row_string(row, "host")) != site {
+			continue
+		}
+		issued := row_int(row, "issued")
+		if issued <= start {
+			before = min(before+1, certificates_limit)
+			refilled = start + before*interval
+			continue
+		}
+		refilled = max(refilled, issued) + interval
+	}
+	if refilled <= now {
 		return 0
 	}
-	rows, _ := networks_database().rows("select host from certificates where issued>?", time.Now().Add(-certificates_window).Unix())
-	count := 0
-	for _, row := range rows {
-		if under, err := publicsuffix.EffectiveTLDPlusOne(row_string(row, "host")); err == nil && under == site {
-			count++
-		}
-	}
-	return count
+	return int((refilled - now + interval - 1) / interval)
 }
 
 // mochi.account.networks() -> list: The networks a user may host accounts on,

@@ -8,15 +8,29 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
 	"fmt"
+	"math/big"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	sl "go.starlark.net/starlark"
+	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
 )
 
@@ -345,33 +359,100 @@ func TestDomainHostPolicyWildcard(t *testing.T) {
 	}
 }
 
-// TestDomainHostPolicyDemand: names asked for on demand under a wildcard row
-// stop at certificates_demand of their registered domain's certificates in
-// the week, told once, while a name already holding a certificate, one
-// registered by hand and one under another registered domain are still
-// served.
-func TestDomainHostPolicyDemand(t *testing.T) {
+// demand_test_env is the handles' test environment with the wildcard rows
+// *.here.com and *.there.org, under which names beginning with one of the
+// words given are answered, and a manager whose certificate cache, which it
+// returns, is a directory of the test's own; no place is held and no refusal
+// told.
+func demand_test_env(t *testing.T, answered ...string) autocert.DirCache {
+	t.Helper()
 	create_handles_test_env(t)
-	ctx := context.Background()
 	route_normalise_domain(t, "*.here.com")
-	route_normalise_domain(t, "shop.here.com")
 	route_normalise_domain(t, "*.there.org")
 	saved := certificate_answerers
 	manager := domains_acme_manager
 	t.Cleanup(func() {
 		certificate_answerers = saved
 		domains_acme_manager = manager
-		domains_demand_refused.Store(false)
+		demand_reset()
 	})
-	domains_demand_refused.Store(false)
+	demand_reset()
 	certificate_answer(func(host string) bool {
-		return strings.HasPrefix(host, "new.") || strings.HasPrefix(host, "held.")
+		for _, word := range answered {
+			if strings.HasPrefix(host, word+".") {
+				return true
+			}
+		}
+		return false
 	})
 	cache := autocert.DirCache(t.TempDir())
 	domains_acme_manager = &autocert.Manager{Cache: cache}
+	return cache
+}
+
+// demand_reset gives back every place for an order on demand and forgets the
+// refusals told.
+func demand_reset() {
+	domains_demand_lock.Lock()
+	defer domains_demand_lock.Unlock()
+	domains_demand_orders = map[string]int{}
+	domains_demand_told = map[string]time.Time{}
+}
+
+// demand_holding says whether a name holds a place for an order on demand.
+func demand_holding(name string) bool {
+	domains_demand_lock.Lock()
+	defer domains_demand_lock.Unlock()
+	return domains_demand_orders[name] > 0
+}
+
+// demand_issue records count certificates issued at a time, for names under
+// a registered domain.
+func demand_issue(site string, count int, issued int64) {
+	for i := range count {
+		networks_database().exec("insert into certificates (host, issued) values (?, ?)", fmt.Sprintf("h%d-%d.%s", issued, i, site), issued)
+	}
+}
+
+// demand_certificate_rsa writes an RSA certificate for name into a
+// certificate cache's directory under entry, as autocert stores one.
+func demand_certificate_rsa(t *testing.T, directory string, entry string, name string) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: name},
+		DNSNames:     []string{name},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(365 * 24 * time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+	data = append(data, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...)
+	if err := os.WriteFile(filepath.Join(directory, entry), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDomainHostPolicyDemand: names asked for on demand under a wildcard row
+// stop at certificates_demand of their registered domain's certificates in
+// the week, while a name already holding a certificate of either kind, one
+// registered by hand and one under another registered domain are still
+// served.
+func TestDomainHostPolicyDemand(t *testing.T) {
+	cache := demand_test_env(t, "new", "held", "rsa")
+	ctx := context.Background()
+	route_normalise_domain(t, "shop.here.com")
 	if err := cache.Put(ctx, "held.here.com", []byte("pem")); err != nil {
 		t.Fatal(err)
 	}
+	demand_certificate_rsa(t, string(cache), "rsa.here.com+rsa", "rsa.here.com")
 	for i := 1; i < certificates_demand; i++ {
 		certificates_record(fmt.Sprintf("h%d.here.com", i))
 	}
@@ -381,29 +462,266 @@ func TestDomainHostPolicyDemand(t *testing.T) {
 
 	certificates_record("last.here.com")
 	certificates_record("other.there.org")
-	captured := log_captured(t)
 	for range 2 {
 		if err := domains_host_policy(ctx, "new.here.com"); err == nil {
 			t.Errorf("THE POINT: an answered name with %d of the registered domain's certificates issued was given one", certificates_demand)
 		}
 	}
-	told := 0
-	for _, line := range captured.copied() {
-		if strings.Contains(line, "are refused this week") {
-			told++
-		}
-	}
-	if told != 1 {
-		t.Errorf("THE POINT (once): the refusal was told %d times, want once", told)
-	}
 	if err := domains_host_policy(ctx, "held.here.com"); err != nil {
 		t.Errorf("THE POINT (held): a name already holding a certificate was refused: %v", err)
+	}
+	// An RSA-only client's handshake, served the RSA certificate the name
+	// holds.
+	hello := &tls.ClientHelloInfo{
+		ServerName:       "rsa.here.com",
+		SignatureSchemes: []tls.SignatureScheme{tls.PKCS1WithSHA256},
+		CipherSuites:     []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+		SupportedProtos:  []string{"h2", "http/1.1"},
+	}
+	if certificate, err := domains_get_certificate(hello); err != nil || certificate == nil {
+		t.Errorf("THE POINT (held RSA): a name holding an RSA certificate was not served it: %v", err)
 	}
 	if err := domains_host_policy(ctx, "shop.here.com"); err != nil {
 		t.Errorf("a name registered by hand under the same registered domain was refused: %v", err)
 	}
 	if err := domains_host_policy(ctx, "new.there.org"); err != nil {
 		t.Errorf("THE POINT (registered domain): a name under another registered domain was refused: %v", err)
+	}
+}
+
+// TestCertificateCacheCountsEitherKind: a certificate first issued as RSA is
+// counted, under its name's registered domain, and one issued as ECDSA for
+// the same name after it is not, the authority counting it as a renewal.
+func TestCertificateCacheCountsEitherKind(t *testing.T) {
+	demand_test_env(t)
+	cache := domains_cache{autocert.DirCache(t.TempDir())}
+	ctx := context.Background()
+	put := func(name string) {
+		if err := cache.Put(ctx, name, []byte("pem")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("carol.here.com+rsa")
+	if n := certificates_recent(); n != 1 {
+		t.Errorf("THE POINT (RSA): a certificate first issued as RSA counted %d times, want once", n)
+	}
+	if n := certificates_spent("here.com"); n != 1 {
+		t.Errorf("THE POINT (its name): the RSA certificate spent %d of its registered domain's allowance, want 1", n)
+	}
+	put("carol.here.com")
+	if n := certificates_recent(); n != 1 {
+		t.Errorf("THE POINT (renewal): an ECDSA certificate after an RSA one for the same name counted: %d, want 1", n)
+	}
+}
+
+// TestDomainHostPolicyDemandBucket: the allowance is spent as the authority
+// keeps it, each certificate coming back certificates_interval after the one
+// before, a part counting whole, and what the week before spent kept while
+// the week's issuances hold it.
+func TestDomainHostPolicyDemandBucket(t *testing.T) {
+	demand_test_env(t, "new")
+	ctx := context.Background()
+	interval := int64(certificates_interval / time.Second)
+	week := int64(certificates_window / time.Second)
+	now := time.Now().Unix()
+	refused := func() bool {
+		return domains_host_policy(ctx, "new.here.com") != nil
+	}
+	forget := func() {
+		networks_database().exec("delete from certificates")
+	}
+
+	demand_issue("here.com", certificates_demand, now)
+	if !refused() {
+		t.Fatalf("CONTROL: an answered name with %d certificates issued now was given one", certificates_demand)
+	}
+	forget()
+	// Six days on, the week's count still holds all of them, and the
+	// authority has given every one back.
+	demand_issue("here.com", certificates_demand, now-6*24*3600)
+	if refused() {
+		t.Errorf("THE POINT (bucket): an answered name was refused with %d certificates issued six days ago", certificates_demand)
+	}
+	forget()
+	demand_issue("here.com", certificates_demand, now-interval-60)
+	if refused() {
+		t.Errorf("CONTROL: an answered name was refused with %d certificates issued one interval and a minute ago", certificates_demand)
+	}
+	forget()
+	demand_issue("here.com", certificates_demand, now-interval+60)
+	if !refused() {
+		t.Errorf("THE POINT (round up): an answered name was given one with %d certificates issued a minute short of one interval ago, a part of one back", certificates_demand)
+	}
+	forget()
+	// The week before's burst, held spent by one issued every interval
+	// through the week: the authority has given back as many as it took.
+	demand_issue("here.com", certificates_demand, now-week-3600)
+	for k := int64(1); k <= certificates_limit; k++ {
+		demand_issue("here.com", 1, now-week+k*interval-60)
+	}
+	if !refused() {
+		t.Errorf("THE POINT (the week before): an answered name was given one while the week before's %d certificates are still spent", certificates_demand)
+	}
+}
+
+// TestDomainHostPolicyDemandHandle: a handle's host under an exact row,
+// certified through its base row, stops at certificates_demand as a name
+// under a wildcard does, while the row's own name is served.
+func TestDomainHostPolicyDemandHandle(t *testing.T) {
+	demand_test_env(t)
+	ctx := context.Background()
+	alice := user_by_uid("u-alice")
+	if _, err := handle_reserve(alice, "example.com", "alice", "handle"); err != nil {
+		t.Fatal(err)
+	}
+	db_user(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('a1', 'bluesky', '', 'alice.example.com', '{\"hosted\":true,\"handle\":\"alice\",\"domain\":\"example.com\"}', 1, 1)")
+	if d := domain_certified("alice.example.com"); d == nil || d.Domain != "example.com" {
+		t.Fatalf("CONTROL: the handle's host certified under %v, want its base row", d)
+	}
+	for i := 1; i < certificates_demand; i++ {
+		certificates_record(fmt.Sprintf("h%d.example.com", i))
+	}
+	if err := domains_host_policy(ctx, "alice.example.com"); err != nil {
+		t.Fatalf("CONTROL: the handle's host with %d of the registered domain's certificates issued was refused: %v", certificates_demand-1, err)
+	}
+	certificates_record("last.example.com")
+	if err := domains_host_policy(ctx, "alice.example.com"); err == nil {
+		t.Errorf("THE POINT: the handle's host under an exact row with %d of the registered domain's certificates issued was given one", certificates_demand)
+	}
+	if err := domains_host_policy(ctx, "example.com"); err != nil {
+		t.Errorf("the row's own name was refused: %v", err)
+	}
+}
+
+// TestDomainHostPolicyDemandOrders: an order under way holds its place, so
+// with one short of certificates_demand issued and an order under way for
+// another name, a third name's handshake is refused, and the place is given
+// back when the order's handshake ends.
+func TestDomainHostPolicyDemandOrders(t *testing.T) {
+	cache := demand_test_env(t, "first", "third")
+	ctx := context.Background()
+	// An authority that answers nothing until the test lets it, then refuses
+	// as one the client does not retry: the first name's order is under way
+	// until then.
+	hold := make(chan struct{})
+	var once sync.Once
+	let := func() { once.Do(func() { close(hold) }) }
+	authority := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-hold:
+		case <-r.Context().Done():
+		}
+		http.Error(w, "refused", http.StatusBadRequest)
+	}))
+	t.Cleanup(authority.Close)
+	t.Cleanup(let)
+	domains_acme_manager = &autocert.Manager{
+		Prompt:     autocert.AcceptTOS,
+		HostPolicy: domains_host_policy,
+		Cache:      cache,
+		Client:     &acme.Client{DirectoryURL: authority.URL},
+	}
+	for i := 1; i < certificates_demand; i++ {
+		certificates_record(fmt.Sprintf("h%d.here.com", i))
+	}
+	if err := domains_host_policy(ctx, "third.here.com"); err != nil {
+		t.Fatalf("CONTROL: an answered name with %d of the registered domain's certificates issued was refused: %v", certificates_demand-1, err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := domains_get_certificate(automatic_hello("first.here.com"))
+		done <- err
+	}()
+	deadline := time.Now().Add(30 * time.Second)
+	for !demand_holding("first.here.com") {
+		if time.Now().After(deadline) {
+			t.Fatal("CONTROL: the first name's handshake took no place for its order")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// Refused at once; a handshake let through would wait on the authority
+	// with the first.
+	third := make(chan error, 1)
+	go func() {
+		_, err := domains_get_certificate(automatic_hello("third.here.com"))
+		third <- err
+	}()
+	select {
+	case err := <-third:
+		var refusal *domains_spent
+		if !errors.As(err, &refusal) {
+			t.Errorf("THE POINT: with %d issued and an order under way for another name, a third name's handshake was not refused as spent: %v", certificates_demand-1, err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Errorf("THE POINT: with %d issued and an order under way for another name, a third name's handshake went on to order", certificates_demand-1)
+		defer func() { <-third }()
+	}
+
+	let()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("CONTROL: an order the authority refused gave a certificate")
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("CONTROL: the first name's handshake did not end once the authority answered")
+	}
+	if demand_holding("first.here.com") {
+		t.Error("THE POINT (given back): the first name still holds its place once its handshake ended")
+	}
+	if err := domains_host_policy(ctx, "third.here.com"); err != nil {
+		t.Errorf("THE POINT (given back): the third name was refused once the other order ended: %v", err)
+	}
+}
+
+// TestDomainHostPolicyDemandTold: a handshake refused because the allowance on
+// demand is spent is told once an hour for each registered domain, with the
+// figure spent there; a check of whether a certificate could be had, as port
+// 80's redirect makes for anyone, tells nothing.
+func TestDomainHostPolicyDemandTold(t *testing.T) {
+	demand_test_env(t, "new")
+	for i := 0; i <= certificates_demand; i++ {
+		certificates_record(fmt.Sprintf("h%d.here.com", i))
+	}
+	for i := 0; i < certificates_demand; i++ {
+		certificates_record(fmt.Sprintf("h%d.there.org", i))
+	}
+	captured := log_captured(t)
+	told := func(site string) []string {
+		var lines []string
+		for _, line := range captured.copied() {
+			if strings.Contains(line, "under "+site+" are refused") {
+				lines = append(lines, line)
+			}
+		}
+		return lines
+	}
+
+	if web_https_serves("new.here.com") {
+		t.Fatal("CONTROL: port 80 would redirect a name whose allowance is spent")
+	}
+	if lines := told("here.com"); len(lines) != 0 {
+		t.Errorf("THE POINT (port 80): a check whether a certificate could be had told the owner: %q", lines)
+	}
+
+	for range 2 {
+		if _, err := domains_get_certificate(automatic_hello("new.here.com")); err == nil {
+			t.Fatal("CONTROL: a handshake was given a certificate with the allowance spent")
+		}
+	}
+	if _, err := domains_get_certificate(automatic_hello("new.there.org")); err == nil {
+		t.Fatal("CONTROL: a handshake was given a certificate with the allowance spent")
+	}
+	here := told("here.com")
+	if len(here) != 1 {
+		t.Errorf("THE POINT (once): two refusals under one registered domain were told %d times, want once", len(here))
+	}
+	if len(here) > 0 && !strings.Contains(here[0], fmt.Sprintf("%d of the %d", certificates_demand+1, certificates_limit)) {
+		t.Errorf("THE POINT (figure): the refusal told %q, want the %d spent", here[0], certificates_demand+1)
+	}
+	if there := told("there.org"); len(there) != 1 {
+		t.Errorf("THE POINT (each registered domain): a refusal under another registered domain was told %d times, want once", len(there))
 	}
 }
 

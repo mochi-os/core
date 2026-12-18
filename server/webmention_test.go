@@ -203,6 +203,40 @@ func TestWebmentionReceive(t *testing.T) {
 	if got := calls.last("webmention/receive"); got["source"] != blog.server.URL+"/jump" || got["final"] != blog.server.URL+"/landed" || got["author"].(map[string]any)["name"] != "Erin" {
 		t.Errorf("THE POINT (final): a source that redirected = %v", got)
 	}
+	if got := calls.last("webmention/receive"); got["url"] != blog.server.URL+"/landed" {
+		t.Errorf("THE POINT (entry): an entry naming no address of its own was given the source's, not the page read's: %v", got["url"])
+	}
+	blog.set("/café", webmention_page{body: `<div class="h-entry"><p>See <a href="` + target + `">this</a></p></div>`})
+	webmention_mention(blog.server.URL+"/café", target)
+	webmention_work()
+	if got := calls.last("webmention/receive"); got["source"] != blog.server.URL+"/café" || got["deleted"] != false {
+		t.Fatalf("CONTROL (encoded): a source Go writes in its own encoding = %v", got)
+	} else if final, given := got["final"]; given {
+		t.Errorf("THE POINT (encoded): a source that did not redirect was told a final address, %v, for being written in another encoding", final)
+	}
+	blog.set("/moved", webmention_page{status: http.StatusFound, headers: map[string]string{"Location": "{base}/vanished"}})
+	webmention_mention(blog.server.URL+"/moved", target)
+	webmention_work()
+	if got := calls.last("webmention/receive"); got["source"] != blog.server.URL+"/moved" || got["deleted"] != true || got["final"] != blog.server.URL+"/vanished" {
+		t.Errorf("THE POINT (deletion): a deletion read where the source redirected did not name the page that is gone: %v", got)
+	}
+	far := calls.count("webmention/receive")
+	blog.set("/far", webmention_page{status: http.StatusFound, headers: map[string]string{"Location": "{base}/" + strings.Repeat("a", 2100)}})
+	webmention_mention(blog.server.URL+"/far", target)
+	webmention_work()
+	if calls.count("webmention/receive") != far {
+		t.Errorf("THE POINT (long): a redirect to an address longer than any core hands an app was handed over: %v", calls.last("webmention/receive")["final"])
+	}
+	elsewhere := strings.Replace(blog.server.URL, "127.0.0.1", "localhost", 1)
+	blog.set("/hop", webmention_page{status: http.StatusFound, headers: map[string]string{"Location": elsewhere + "/titled"}})
+	blog.set("/titled", webmention_page{body: `<html><head><title>Elsewhere</title></head><body><p>See <a href="` + target + `">this</a>.</p></body></html>`})
+	webmention_mention(blog.server.URL+"/hop", target)
+	webmention_work()
+	if got := calls.last("webmention/receive"); got["final"] != elsewhere+"/titled" || got["content"] != "Elsewhere" {
+		t.Fatalf("CONTROL (host): a source redirecting to another host = %v", got)
+	} else if got["author"].(map[string]any)["name"] != "localhost" {
+		t.Errorf("THE POINT (host): a page naming no author was given the source's host, not the page read's: %v", got["author"])
+	}
 
 	before := calls.count("webmention/receive")
 	blog.set("/down", webmention_page{status: http.StatusServiceUnavailable})

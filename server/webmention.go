@@ -16,7 +16,7 @@
 // to the app's webmention/receive function as the entity's owner, with the
 // address the source ended at (final) where it redirected, since the page read
 // is that one. A source that is gone, or no longer links, arrives as a
-// deletion.
+// deletion, naming the page read the same way.
 //
 // Sending, an app names a page of its own and the pages it links to
 // (mochi.webmention.send); core finds each one's endpoint and tells it. Both
@@ -307,6 +307,19 @@ func webmention_check(row map[string]any) (bool, int64) {
 		return true, 0
 	}
 	mention := Map{"source": source, "target": target, "entity": row_string(row, "entity"), "deleted": false}
+	// A source that redirected is read where it ended, and the app is told
+	// that address (final) with the mention and with a deletion alike, so it
+	// knows which page said what: one that did not is told none, as an app
+	// that predates the field takes it. Whether it redirected is judged on
+	// the address as it was asked for, which Go writes in its own encoding.
+	page := source
+	if final != webmention_requested(source) {
+		if webmention_web(final) == "" {
+			return false, 0
+		}
+		page = final
+		mention["final"] = final
+	}
 	switch {
 	case status == http.StatusGone || status == http.StatusNotFound:
 		mention["deleted"] = true
@@ -321,11 +334,8 @@ func webmention_check(row map[string]any) (bool, int64) {
 		if !webmention_links(document, base, target) {
 			mention["deleted"] = true
 		} else {
-			for k, v := range webmention_entry(document, base, source, target) {
+			for k, v := range webmention_entry(document, base, page, target) {
 				mention[k] = v
-			}
-			if final != source {
-				mention["final"] = final
 			}
 		}
 	}
@@ -333,6 +343,16 @@ func webmention_check(row map[string]any) (bool, int64) {
 		info("Webmention from %s to %s not taken: %v", source, target, err)
 	}
 	return false, 0
+}
+
+// webmention_requested is a source's address as a request for it writes it,
+// which is how the address a fetch ended at is written where nothing
+// redirected it.
+func webmention_requested(source string) string {
+	if u, err := url.Parse(source); err == nil {
+		return u.String()
+	}
+	return source
 }
 
 // webmention_domain is the domain a received mention's call is made for
@@ -673,9 +693,10 @@ func webmention_web(value string) string {
 // was published, and what kind of mention it makes of the target - a reply,
 // a like, a repost, a bookmark or a mention. A page with no h-entry gives
 // its title as its text and its host as its author. An address or photo that
-// is not a web address is left out, as one the page does not give.
-func webmention_entry(document *html.Node, base *url.URL, source string, target string) Map {
-	out := Map{"kind": "mention", "url": source, "content": "", "published": int64(0)}
+// is not a web address is left out, as one the page does not give. page is
+// the address the page was read at.
+func webmention_entry(document *html.Node, base *url.URL, page string, target string) Map {
+	out := Map{"kind": "mention", "url": page, "content": "", "published": int64(0)}
 	author := map[string]any{"name": "", "url": "", "photo": ""}
 	entry := webmention_classed(document, "h-entry")
 	if entry == nil {
@@ -752,7 +773,7 @@ func webmention_entry(document *html.Node, base *url.URL, source string, target 
 		}
 	}
 	if author["name"] == "" {
-		if u, err := url.Parse(source); err == nil {
+		if u, err := url.Parse(page); err == nil {
 			author["name"] = u.Hostname()
 		}
 	}

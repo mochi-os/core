@@ -415,3 +415,100 @@ func TestIcalResolveReadsUntilInTheDefinedZone(t *testing.T) {
 		}
 	}
 }
+
+// A name a calendar defines with the daylight-saving rule a zone the database
+// knows keeps now reads as that zone, as Outlook's own copies of a zone are
+// written: a weekly 09:00 keeps 09:00 in summer, where its standard offset
+// alone read it an hour out, and an edit wrote that offset back. A name whose
+// rule no known zone keeps still reads at its standard offset.
+func TestIcalResolveMatchesAKnownZonesRule(t *testing.T) {
+	custom := strings.Replace(ical_zones_test_berlin, "TZID:Europe/Berlin", "TZID:Customized Time Zone", 1)
+	resolve := func(zone string) ical.Prop {
+		t.Helper()
+		text := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n" + zone +
+			"BEGIN:VEVENT\r\nUID:c1\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;TZID=Customized Time Zone:20260706T090000\r\n" +
+			"DTEND;TZID=Customized Time Zone:20260706T100000\r\nRRULE:FREQ=WEEKLY\r\nSUMMARY:Standup\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+		cal, err := ical_decode(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, child := range ical_resolve(cal).Children {
+			if child.Name == ical.CompEvent {
+				return *child.Props.Get(ical.PropDateTimeStart)
+			}
+		}
+		t.Fatal("no event")
+		return ical.Prop{}
+	}
+
+	start := resolve(custom)
+	zone := start.Params.Get(ical.ParamTimezoneID)
+	loc, err := time.LoadLocation(zone)
+	if err != nil || start.Value != "20260706T090000" {
+		t.Fatalf("custom zone keeping Berlin's rule read as %q %q (%v)", zone, start.Value, err)
+	}
+	if _, offset := time.Date(2026, 7, 6, 9, 0, 0, 0, loc).Zone(); offset != 2*3600 {
+		t.Fatalf("%s is %d seconds east in July, want summer time", zone, offset)
+	}
+
+	odd := strings.NewReplacer("BYMONTH=3", "BYMONTH=2", "BYMONTH=10", "BYMONTH=11").Replace(custom)
+	if fixed := resolve(odd); fixed.Params.Get(ical.ParamTimezoneID) != "" || fixed.Value != "20260706T080000Z" {
+		t.Fatalf("custom zone keeping no known rule read as %q %q, want its standard offset in UTC", fixed.Params.Get(ical.ParamTimezoneID), fixed.Value)
+	}
+
+	// Where several zones keep a rule now, the one that kept it longest, by
+	// the first Windows name where several kept it as long: Grand Turk keeps
+	// New York's rule but kept standard time all year until 2018, Chisinau
+	// has kept Kyiv's since 2022, and Indianapolis and Hobart have kept New
+	// York's and Sydney's as long as they have.
+	outlook := func(standard, daylight, from, to string, standardDay, daylightDay string) string {
+		return "BEGIN:VTIMEZONE\r\nTZID:Customized Time Zone\r\n" +
+			"BEGIN:STANDARD\r\nDTSTART:16010101T" + standard + "\r\nTZOFFSETFROM:" + to + "\r\nTZOFFSETTO:" + from + "\r\nRRULE:FREQ=YEARLY;INTERVAL=1;" + standardDay + "\r\nEND:STANDARD\r\n" +
+			"BEGIN:DAYLIGHT\r\nDTSTART:16010101T" + daylight + "\r\nTZOFFSETFROM:" + from + "\r\nTZOFFSETTO:" + to + "\r\nRRULE:FREQ=YEARLY;INTERVAL=1;" + daylightDay + "\r\nEND:DAYLIGHT\r\n" +
+			"END:VTIMEZONE\r\n"
+	}
+	for want, zone := range map[string]string{
+		"America/New_York":    outlook("020000", "020000", "-0500", "-0400", "BYDAY=1SU;BYMONTH=11", "BYDAY=2SU;BYMONTH=3"),
+		"America/Los_Angeles": outlook("020000", "020000", "-0800", "-0700", "BYDAY=1SU;BYMONTH=11", "BYDAY=2SU;BYMONTH=3"),
+		"Australia/Sydney":    outlook("030000", "020000", "+1000", "+1100", "BYDAY=1SU;BYMONTH=4", "BYDAY=1SU;BYMONTH=10"),
+		"Europe/Kyiv":         outlook("040000", "030000", "+0200", "+0300", "BYDAY=-1SU;BYMONTH=10", "BYDAY=-1SU;BYMONTH=3"),
+	} {
+		if got := resolve(zone).Params.Get(ical.ParamTimezoneID); got != want {
+			t.Errorf("THE POINT: custom zone keeping %s's rule read as %q", want, got)
+		}
+	}
+}
+
+// A name a calendar defines with a rule no known zone keeps is matched once,
+// however many properties name it, as each match reads every part of the
+// zone.
+func TestIcalResolveMatchesEachNameOnce(t *testing.T) {
+	var parts, exclusions strings.Builder
+	for i := 0; i < 60; i++ {
+		fmt.Fprintf(&parts, "BEGIN:STANDARD\r\nDTSTART:%d0101T000000\r\nTZOFFSETFROM:+0130\r\nTZOFFSETTO:+0130\r\nEND:STANDARD\r\n", 1900+i)
+		fmt.Fprintf(&exclusions, "EXDATE;TZID=Odd:2026%02d%02dT090000\r\n", 2+i/28, 1+i%28)
+	}
+	cal, err := ical_decode("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VTIMEZONE\r\nTZID:Odd\r\n" + parts.String() + "END:VTIMEZONE\r\n" +
+		"BEGIN:VEVENT\r\nUID:o1\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;TZID=Odd:20260101T090000\r\nRRULE:FREQ=DAILY\r\n" + exclusions.String() +
+		"SUMMARY:Odd\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	asked := 0
+	defer func(saved func(*ical.Component) (string, bool)) { ical_matcher = saved }(ical_matcher)
+	ical_matcher = func(zone *ical.Component) (string, bool) {
+		asked++
+		return ical_matched(zone)
+	}
+	resolved := ical_resolve(cal)
+	if asked != 1 {
+		t.Errorf("THE POINT: a name 61 properties name was matched %d times, want once", asked)
+	}
+	for _, child := range resolved.Children {
+		if child.Name == ical.CompEvent {
+			if start := child.Props.Get(ical.PropDateTimeStart); start.Value != "20260101T073000Z" {
+				t.Errorf("the start read as %q, want its standard offset in UTC", start.Value)
+			}
+		}
+	}
+}

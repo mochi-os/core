@@ -7,6 +7,7 @@
 package main
 
 import (
+	"context"
 	"math"
 	"regexp"
 	"sort"
@@ -158,64 +159,173 @@ func ical_day_numbers(day string) []float64 {
 	return out
 }
 
-// ical_generates (generates) is whether the series whose rule is rule and
-// whose first day is first has an occurrence on day, both on the clock it
-// repeats on: by its frequency and interval counted from the first day, and
-// by the months, days of the month and weekdays the rule names, or the first
-// day's where it names none (RFC 5545 3.3.10). Unread for a rule naming week
-// numbers, days of the year, set positions or times of day.
-func ical_generates(rule, first, day string) ical_verdict {
-	parts := ical_split_entries(rule)
-	for _, name := range []string{"BYWEEKNO", "BYYEARDAY", "BYSETPOS", "BYHOUR", "BYMINUTE", "BYSECOND"} {
-		if _, ok := parts.get(name); ok {
-			return ical_unread
+// ical_rule_maximum is the longest rule the calendar editor reads, ten times
+// the longest any calendar client writes: one longer does not read as a
+// rule, so no work on it grows with what a client or a feed stores.
+const ical_rule_maximum = 1024
+
+// ical_set is a list of numbers as a set, as ical_holds reads the list: a
+// value is held where one equals it, so NaN never is.
+type ical_set map[float64]bool
+
+// ical_set_of is a list's set.
+func ical_set_of(values []float64) ical_set {
+	out := ical_set{}
+	for _, value := range values {
+		if !math.IsNaN(value) {
+			out[value] = true
 		}
 	}
-	began := ical_between(first, day)
-	if began < 0 {
-		return ical_no
+	return out
+}
+
+// ical_nth is a weekday a rule names, 0 for Sunday, with which such weekday
+// of its month or year it is, 0 for every one.
+type ical_nth struct {
+	weekday int64
+	nth     float64
+}
+
+// ical_monthdays is the days of the month a rule names, as generates reads
+// them: a day is one where a value is its date, or where a value below 0 is
+// its date counted from its month's end, length+n+1. A whole value counts
+// so exactly, and is held by itself; any other is held by the date it
+// counts to in a month of each length, 28 to 31 days.
+type ical_monthdays struct {
+	dates  ical_set
+	ends   ical_set
+	others map[[2]float64]bool
+}
+
+// ical_monthdays_of is a rule's days of the month.
+func ical_monthdays_of(values []float64) ical_monthdays {
+	out := ical_monthdays{dates: ical_set_of(values), ends: ical_set{}, others: map[[2]float64]bool{}}
+	for _, n := range values {
+		if !(n < 0) {
+			continue
+		}
+		if ical_integer(n) && n > -(1<<53) {
+			out.ends[n] = true
+			continue
+		}
+		for length := 28.0; length <= 31; length++ {
+			out.others[[2]float64{length, length + n + 1}] = true
+		}
+	}
+	return out
+}
+
+// holds is whether the rule names the day of the month date, of a month
+// length days long.
+func (m ical_monthdays) holds(date, length float64) bool {
+	return m.dates[date] || m.ends[date-length-1] || m.others[[2]float64{length, date}]
+}
+
+// ical_calendar is a rule read as generates reads it, once, for each day it is
+// asked about: the months, days of the month and weekdays it names each a
+// set, so a day's question does not grow with the rule.
+type ical_calendar struct {
+	// unread is a rule naming week numbers, days of the year, set positions
+	// or times of day; strange, one naming a weekday it does not read.
+	unread    bool
+	strange   bool
+	frequency string
+	interval  float64
+	weekly    bool
+	weekdays  map[ical_nth]bool
+	monthly   bool
+	months    ical_set
+	dated     bool
+	monthdays ical_monthdays
+	// week is the weekday its weeks begin on, WKST, Monday where it names
+	// none.
+	week int64
+	// The first day last asked from, as each day a walk asks about is, read
+	// once: where it begins, its numbers, its weekday, and the start of its
+	// week.
+	first   string
+	begun   bool
+	opening int64
+	opens   []float64
+	weekday int64
+	back    string
+}
+
+// begin reads the first day a day is asked about from, where it is not the
+// one last asked from.
+func (d *ical_calendar) begin(first string) {
+	if d.begun && d.first == first {
+		return
+	}
+	d.begun, d.first = true, first
+	d.opening = ical_civil(first)
+	d.opens = ical_day_numbers(first)
+	d.weekday = ical_weekday(first)
+	d.back = ical_add(first, -((d.weekday - d.week + 7) % 7))
+}
+
+// ical_calendar_of reads a rule as generates reads it: one too long to read
+// (ical_rule_maximum) reads as none.
+func ical_calendar_of(rule string) *ical_calendar {
+	if len(rule) > ical_rule_maximum {
+		return &ical_calendar{unread: true}
+	}
+	return ical_calendar_read(ical_split_entries(rule))
+}
+
+// ical_calendar_read reads a rule's parts as generates reads them.
+func ical_calendar_read(parts *ical_entries) *ical_calendar {
+	out := &ical_calendar{}
+	for _, name := range []string{"BYWEEKNO", "BYYEARDAY", "BYSETPOS", "BYHOUR", "BYMINUTE", "BYSECOND"} {
+		if _, ok := parts.get(name); ok {
+			out.unread = true
+			return out
+		}
 	}
 	list := func(name string) ([]string, bool) {
 		value, ok := parts.get(name)
 		if !ok {
 			return nil, false
 		}
-		var out []string
+		var items []string
 		for _, item := range strings.Split(value, ",") {
 			if item != "" {
-				out = append(out, item)
+				items = append(items, item)
 			}
 		}
-		return out, true
+		return items, true
 	}
 	numbers := func(name string) ([]float64, bool) {
 		items, ok := list(name)
 		if !ok {
 			return nil, false
 		}
-		out := make([]float64, len(items))
+		values := make([]float64, len(items))
 		for i, item := range items {
-			out[i] = ical_number(item)
+			values[i] = ical_number(item)
 		}
-		return out, true
+		return values, true
 	}
 	tokens, weekly := list("BYDAY")
-	var matches [][]string
+	out.weekly = weekly
+	out.weekdays = map[ical_nth]bool{}
 	for _, token := range tokens {
 		match := ical_byday_value.FindStringSubmatch(token)
 		if match == nil {
-			return ical_unread
+			out.strange = true
+			break
 		}
-		matches = append(matches, match)
+		nth := 0.0
+		if match[1] != "" {
+			nth = ical_number(match[1])
+		}
+		out.weekdays[ical_nth{weekday: ical_weekday_index(match[2]), nth: nth}] = true
 	}
 	months, monthly := numbers("BYMONTH")
+	out.monthly, out.months = monthly, ical_set_of(months)
 	monthdays, dated := numbers("BYMONTHDAY")
-	numbered := ical_day_numbers(day)
-	year, month, date := numbered[0], numbered[1], numbered[2]
-	opens := ical_day_numbers(first)
-	weekday := ical_weekday(day)
-	length := float64(ical_month_length(int64(year), int64(month)))
-	frequency, _ := parts.get("FREQ")
+	out.dated, out.monthdays = dated, ical_monthdays_of(monthdays)
+	out.frequency, _ = parts.get("FREQ")
 	interval := 1.0
 	if text, ok := parts.get("INTERVAL"); ok {
 		interval = ical_number(text)
@@ -223,26 +333,49 @@ func ical_generates(rule, first, day string) ical_verdict {
 	if math.IsNaN(interval) || interval == 0 {
 		interval = 1
 	}
-	interval = math.Max(1, interval)
-	if monthly && !ical_holds(months, month) {
+	out.interval = math.Max(1, interval)
+	start := "MO"
+	if text, ok := parts.get("WKST"); ok {
+		start = text
+	}
+	out.week = ical_weekday_index(start)
+	return out
+}
+
+// generates (generates) is whether the series whose rule was read and whose
+// first day is first has an occurrence on day, both on the clock it repeats
+// on: by its frequency and interval counted from the first day, and by the
+// months, days of the month and weekdays the rule names, or the first day's
+// where it names none (RFC 5545 3.3.10). Unread for a rule naming week
+// numbers, days of the year, set positions or times of day.
+func (d *ical_calendar) generates(first, day string) ical_verdict {
+	if d.unread {
+		return ical_unread
+	}
+	d.begin(first)
+	// ical_between from first, read once.
+	began := ical_round(float64(ical_civil(day)-d.opening) / 86400)
+	if began < 0 {
 		return ical_no
 	}
-	if dated {
-		found := false
-		for _, n := range monthdays {
-			if n == date || (n < 0 && length+n+1 == date) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return ical_no
-		}
+	if d.strange {
+		return ical_unread
 	}
-	if weekly {
+	numbered := ical_day_numbers(day)
+	year, month, date := numbered[0], numbered[1], numbered[2]
+	opens := d.opens
+	weekday := ical_weekday(day)
+	length := float64(ical_month_length(int64(year), int64(month)))
+	if d.monthly && !d.months[month] {
+		return ical_no
+	}
+	if d.dated && !d.monthdays.holds(date, length) {
+		return ical_no
+	}
+	if d.weekly {
 		// Which such weekday of the month, or of the year for a yearly rule
 		// naming no month, from its start and from its end.
-		yearly := frequency == "YEARLY" && !monthly
+		yearly := d.frequency == "YEARLY" && !d.monthly
 		position, count := date, length
 		if yearly {
 			opening := ical_string(year) + "-01-01"
@@ -251,62 +384,70 @@ func ical_generates(rule, first, day string) ical_verdict {
 		}
 		forward := math.Floor((position-1)/7) + 1
 		backward := -(math.Floor((count-position)/7) + 1)
-		counted := frequency == "MONTHLY" || frequency == "YEARLY"
-		named := false
-		for _, match := range matches {
-			nth := 0.0
-			if match[1] != "" {
-				nth = ical_number(match[1])
-			}
-			if ical_weekday_index(match[2]) == weekday && (nth == 0 || (counted && (nth == forward || nth == backward))) {
-				named = true
-				break
-			}
-		}
+		counted := d.frequency == "MONTHLY" || d.frequency == "YEARLY"
+		// Every such weekday, or, counted, this one from the start or the
+		// end; neither is ever 0.
+		named := d.weekdays[ical_nth{weekday: weekday}] ||
+			(counted && (d.weekdays[ical_nth{weekday: weekday, nth: forward}] || d.weekdays[ical_nth{weekday: weekday, nth: backward}]))
 		if !named {
 			return ical_no
 		}
 	}
-	switch frequency {
+	switch d.frequency {
 	case "DAILY":
-		return ical_verdict_of(math.Mod(float64(began), interval) == 0)
+		return ical_verdict_of(math.Mod(float64(began), d.interval) == 0)
 	case "WEEKLY":
 		// Weeks counted from the week the first day falls in, each beginning
-		// on WKST, Monday where the rule names none.
-		start := "MO"
-		if text, ok := parts.get("WKST"); ok {
-			start = text
-		}
-		opening := ical_weekday_index(start)
-		back := func(on string) string {
-			return ical_add(on, -((ical_weekday(on) - opening + 7) % 7))
-		}
-		weeks := float64(ical_between(back(first), back(day))) / 7
-		if math.Mod(weeks, interval) != 0 {
+		// on WKST.
+		back := ical_add(day, -((weekday - d.week + 7) % 7))
+		weeks := float64(ical_between(d.back, back)) / 7
+		if math.Mod(weeks, d.interval) != 0 {
 			return ical_no
 		}
-		if weekly {
+		if d.weekly {
 			return ical_yes
 		}
-		return ical_verdict_of(weekday == ical_weekday(first))
+		return ical_verdict_of(weekday == d.weekday)
 	case "MONTHLY":
-		if math.Mod((year-opens[0])*12+month-opens[1], interval) != 0 {
+		if math.Mod((year-opens[0])*12+month-opens[1], d.interval) != 0 {
 			return ical_no
 		}
-		if weekly || dated {
+		if d.weekly || d.dated {
 			return ical_yes
 		}
 		return ical_verdict_of(date == opens[2])
 	case "YEARLY":
-		if math.Mod(year-opens[0], interval) != 0 {
+		if math.Mod(year-opens[0], d.interval) != 0 {
 			return ical_no
 		}
-		if weekly || dated {
+		if d.weekly || d.dated {
 			return ical_yes
 		}
-		return ical_verdict_of((monthly || month == opens[1]) && date == opens[2])
+		return ical_verdict_of((d.monthly || month == opens[1]) && date == opens[2])
 	}
 	return ical_unread
+}
+
+// ical_pattern is a rule read once for the questions gives puts to it, as a
+// walk puts them at each of its steps: the times of day it names each a set,
+// and its days as generates reads them (ical_calendar), so a step's work does
+// not grow with the rule's length.
+type ical_pattern struct {
+	// unread is a rule of a frequency gives does not read, or one too long
+	// to read (ical_rule_maximum).
+	unread bool
+	step   int64
+	// times is each part naming times of day, nil for one it does not name.
+	times [3]ical_set
+	// interval is the steps of one more often than daily.
+	interval  float64
+	positions bool
+	days      *ical_calendar
+	// The start last asked from, as a walk asks from one at each step, and
+	// its day, read once.
+	first   int64
+	begun   bool
+	opening string
 }
 
 // ical_gives (gives) is whether the series whose rule is rule and whose
@@ -318,30 +459,31 @@ func ical_generates(rule, first, day string) ical_verdict {
 // whose days it does not, though one naming positions has none on a day it
 // would not have without them.
 func ical_gives(rule string, first, at int64) ical_verdict {
+	return ical_pattern_read(rule).gives(first, at)
+}
+
+// ical_pattern_read reads a rule as gives reads it.
+func ical_pattern_read(rule string) *ical_pattern {
+	if len(rule) > ical_rule_maximum {
+		return &ical_pattern{unread: true}
+	}
 	parts := ical_split_entries(rule)
 	frequency, _ := parts.get("FREQ")
-	step := ical_steps(frequency)
-	if frequency != "DAILY" && frequency != "WEEKLY" && frequency != "MONTHLY" && frequency != "YEARLY" && step == 0 {
-		return ical_unread
+	out := &ical_pattern{step: ical_steps(frequency)}
+	if frequency != "DAILY" && frequency != "WEEKLY" && frequency != "MONTHLY" && frequency != "YEARLY" && out.step == 0 {
+		out.unread = true
+		return out
 	}
-	for _, unit := range ical_times {
-		value := func(clock int64) float64 {
-			return float64(ical_modulo(clock, 86400) / unit.size % unit.most)
-		}
-		// A part it does not name is its start's, but every value where it
-		// steps by that part or a smaller one, as an hourly rule's hours.
+	for i, unit := range ical_times {
 		if text, ok := parts.get(unit.name); ok {
-			if !ical_holds(ical_numbers(text), value(at)) {
-				return ical_no
-			}
-		} else if !(step != 0 && unit.size >= step) && value(at) != value(first) {
-			return ical_no
+			out.times[i] = ical_set_of(ical_numbers(text))
 		}
 		parts.remove(unit.name)
 	}
 	// One more often than daily steps every so many hours, minutes or
-	// seconds from its start, on any day the rest of it names.
-	if step != 0 {
+	// seconds from its start, on any day the rest of it names, as a daily
+	// rule names them.
+	if out.step != 0 {
 		interval := 1.0
 		if text, ok := parts.get("INTERVAL"); ok {
 			interval = ical_number(text)
@@ -349,23 +491,47 @@ func ical_gives(rule string, first, at int64) ical_verdict {
 		if math.IsNaN(interval) || interval == 0 {
 			interval = 1
 		}
-		interval = math.Max(1, interval)
-		taken := ical_floor(at, step) - ical_floor(first, step)
-		if taken < 0 || math.Mod(float64(taken), interval) != 0 {
-			return ical_no
-		}
+		out.interval = math.Max(1, interval)
 		parts.remove("INTERVAL")
 		parts.set("FREQ", "DAILY")
 	}
-	positions := parts.remove("BYSETPOS")
-	written := make([]string, len(parts.names))
-	for i, name := range parts.names {
-		written[i] = name + "=" + parts.values[name]
+	out.positions = parts.remove("BYSETPOS")
+	out.days = ical_calendar_read(parts)
+	return out
+}
+
+// gives is ical_gives of the rule read.
+func (p *ical_pattern) gives(first, at int64) ical_verdict {
+	if p.unread {
+		return ical_unread
 	}
-	opening, _ := ical_parted(first)
+	for i, unit := range ical_times {
+		value := func(clock int64) float64 {
+			return float64(ical_modulo(clock, 86400) / unit.size % unit.most)
+		}
+		// A part it does not name is its start's, but every value where it
+		// steps by that part or a smaller one, as an hourly rule's hours.
+		if p.times[i] != nil {
+			if !p.times[i][value(at)] {
+				return ical_no
+			}
+		} else if !(p.step != 0 && unit.size >= p.step) && value(at) != value(first) {
+			return ical_no
+		}
+	}
+	if p.step != 0 {
+		taken := ical_floor(at, p.step) - ical_floor(first, p.step)
+		if taken < 0 || math.Mod(float64(taken), p.interval) != 0 {
+			return ical_no
+		}
+	}
+	if !p.begun || p.first != first {
+		p.begun, p.first = true, first
+		p.opening, _ = ical_parted(first)
+	}
 	day, _ := ical_parted(at)
-	found := ical_generates(strings.Join(written, ";"), opening, day)
-	if found == ical_yes && positions {
+	found := p.days.generates(p.opening, day)
+	if found == ical_yes && p.positions {
 		return ical_unread
 	}
 	return found
@@ -376,7 +542,12 @@ func ical_gives(rule string, first, at int64) ical_verdict {
 // minute: at the start's seconds (gives), so a date listed at seconds past a
 // minute the rule gives is the rule's own.
 func ical_minutely(rule string, first, at int64) ical_verdict {
-	return ical_gives(rule, first, at-ical_modulo(at, 60)+ical_modulo(first, 60))
+	return ical_pattern_read(rule).minutely(first, at)
+}
+
+// minutely is ical_minutely of the rule read.
+func (p *ical_pattern) minutely(first, at int64) ical_verdict {
+	return p.gives(first, at-ical_modulo(at, 60)+ical_modulo(first, 60))
 }
 
 var ical_count_part = regexp.MustCompile(`(?i)(?:^|;)` + ical_spacing + `*COUNT=(\d+)`)
@@ -459,13 +630,73 @@ func ical_meaning(rule string) string {
 
 var ical_byday_signed = regexp.MustCompile(`^([+-]?\d+)?(SU|MO|TU|WE|TH|FR|SA)$`)
 
+// ical_times_maximum is the most times of day a rule may name: one a
+// minute, as combinations of the hours, minutes and seconds it lists.
+const ical_times_maximum = 1440
+
+// ical_crowded is whether the lists of hours, minutes and seconds a rule
+// names (ical_named_times), nil for one it does not, name times no series
+// has: more than ical_times_maximum combinations of them. A walk or a move
+// builds every combination, which grow as the cube of the lists, so a rule
+// naming such lists is refused before any is built.
+func ical_crowded(lists ...[]float64) bool {
+	combinations := 1
+	for _, list := range lists {
+		if list == nil {
+			continue
+		}
+		if len(list) > ical_times_maximum {
+			return true
+		}
+		combinations *= len(list)
+		if combinations > ical_times_maximum {
+			return true
+		}
+	}
+	return false
+}
+
+// ical_named_times is the lists of hours, minutes and seconds a rule's parts
+// name, read by value from a part's name, nil for one it does not name; each
+// value once, in the order first named, as a value named twice gives its
+// times once.
+func ical_named_times(value func(name string) (string, bool)) [][]float64 {
+	lists := make([][]float64, len(ical_times))
+	for i, unit := range ical_times {
+		text, ok := value(unit.name)
+		if !ok {
+			continue
+		}
+		lists[i] = []float64{}
+		seen := ical_set{}
+		unnumbered := false
+		for _, number := range ical_numbers(text) {
+			if math.IsNaN(number) {
+				if unnumbered {
+					continue
+				}
+				unnumbered = true
+			} else {
+				if seen[number] {
+					continue
+				}
+				seen[number] = true
+			}
+			lists[i] = append(lists[i], number)
+		}
+	}
+	return lists
+}
+
 // ical_malformed (malformed) is whether a rule does not read as a rule: one
 // with a space within it, naming no frequency or one not of the seven, with
 // an empty item in a list, a number that is not a whole number, or that is
 // out of its part's range, or a weekday it does not know. An empty part
-// names nothing. A move of its series is refused.
+// names nothing. A move of its series is refused. So is one longer than
+// ical_rule_maximum, and one naming times of day no series has
+// (ical_crowded).
 func ical_malformed(rule string) bool {
-	if ical_spaced(ical_trim(rule)) {
+	if len(rule) > ical_rule_maximum || ical_spaced(ical_trim(rule)) {
 		return true
 	}
 	fields := map[string]string{}
@@ -541,7 +772,10 @@ func ical_malformed(rule string) bool {
 			return true
 		}
 	}
-	return false
+	return ical_crowded(ical_named_times(func(name string) (string, bool) {
+		value, ok := fields[name]
+		return value, ok
+	})...)
 }
 
 // ical_daylong (daylong) is a rule for a series made all day from one whose
@@ -628,6 +862,12 @@ func ical_clocking(rule string, from, to, start int64) (string, bool) {
 	} else if distance%86400 == 0 {
 		return rule, true
 	}
+	// Its times are each combination of those it names, which it may not
+	// name too many of.
+	named := ical_named_times(get)
+	if ical_crowded(named...) {
+		return "", false
+	}
 	unit := func(clock, size, most int64) int64 {
 		return ical_modulo(clock, 86400) / size % most
 	}
@@ -646,8 +886,8 @@ func ical_clocking(rule string, from, to, start int64) (string, bool) {
 	every := func(size int64) bool { return step != 0 && size >= step }
 	lists := make([][]int64, len(ical_times))
 	for i, part := range ical_times {
-		if text, ok := get(part.name); ok {
-			for _, value := range ical_numbers(text) {
+		if named[i] != nil {
+			for _, value := range named[i] {
 				lists[i] = append(lists[i], int64(value))
 			}
 		} else if every(part.size) {
@@ -1200,7 +1440,7 @@ type ical_journey struct {
 // give from, at its time of day to the minute: the start then moves as far
 // as the occurrence did. Refused where no month in 120 of its steps has the
 // day.
-func ical_travelled(rule string, from, to, clock int64) *ical_journey {
+func ical_travelled(budget *ical_budget, rule string, from, to, clock int64) *ical_journey {
 	frequency := ical_frequency(rule)
 	daily := frequency == "DAILY" || frequency == "WEEKLY"
 	if (!daily && frequency != "MONTHLY" && frequency != "YEARLY") || ical_malformed(rule) {
@@ -1248,7 +1488,7 @@ func ical_travelled(rule string, from, to, clock int64) *ical_journey {
 	// A start its rule does not give goes where its first occurrence lands.
 	real := clock
 	if ical_gives(rule, clock, clock) != ical_yes {
-		next, ok := ical_upcoming(rule, clock, clock-1, "UTC", "UTC", nil)
+		next, ok := ical_upcoming(budget, rule, clock, clock-1, "UTC", "UTC", nil)
 		if !ok {
 			return nil
 		}
@@ -1303,13 +1543,32 @@ func ical_travelled(rule string, from, to, clock int64) *ical_journey {
 // dates it lists; but for those it excludes, which count. It looks ten
 // years on, or two of its rule's periods where those are longer. Its start
 // where none follows, or its rule does not read.
-func ical_following(master *ical_block, after int64, zone, timezone string) int64 {
+func ical_following(budget *ical_budget, master *ical_block, after int64, zone, timezone string) int64 {
+	return ical_sequel_of(master, zone, timezone).following(budget, after)
+}
+
+// ical_sequel is a master read once for ical_following, for a caller asking
+// for the occurrence after one instant and then after later ones: its dates
+// read once, and its rule walked once (ical_walk).
+type ical_sequel struct {
+	begins int64
+	known  bool
+	// listed is each instant the master lists that it does not exclude, in
+	// order.
+	listed []int64
+	// walk is its rule's, nil for a master with no rule or a start it does
+	// not read.
+	walk *ical_walk
+}
+
+// ical_sequel_of reads a master for ical_following.
+func ical_sequel_of(master *ical_block, zone, timezone string) *ical_sequel {
+	out := &ical_sequel{}
 	first, opened := ical_opening(master, zone, timezone)
-	begins, ok := ical_beginning(master, timezone)
-	if !ok {
-		return after
+	out.begins, out.known = ical_beginning(master, timezone)
+	if !out.known {
+		return out
 	}
-	rule := ical_value(master, "RRULE")
 	excluded := map[int64]bool{}
 	for _, item := range master.properties {
 		if item.name == "EXDATE" {
@@ -1320,48 +1579,143 @@ func ical_following(master *ical_block, after int64, zone, timezone string) int6
 			}
 		}
 	}
-	var found []int64
 	for _, item := range master.properties {
 		if item.name == "RDATE" {
 			for _, entry := range ical_list(item, timezone) {
-				if entry.known && entry.seconds > after && !excluded[entry.seconds] {
-					found = append(found, entry.seconds)
+				if entry.known && !excluded[entry.seconds] {
+					out.listed = append(out.listed, entry.seconds)
 				}
 			}
 		}
 	}
-	if rule != "" && opened {
-		if given, ok := ical_upcoming(rule, first, after, zone, timezone, excluded); ok {
-			found = append(found, given)
+	sort.Slice(out.listed, func(a, b int) bool { return out.listed[a] < out.listed[b] })
+	if rule := ical_value(master, "RRULE"); rule != "" && opened {
+		out.walk = ical_walk_of(rule, first, zone, timezone, excluded)
+	}
+	return out
+}
+
+// following is ical_following of the master read, after an instant never
+// earlier than one asked before.
+func (s *ical_sequel) following(budget *ical_budget, after int64) int64 {
+	if !s.known {
+		return after
+	}
+	var least int64
+	found := false
+	if at := sort.Search(len(s.listed), func(i int) bool { return s.listed[i] > after }); at < len(s.listed) {
+		least, found = s.listed[at], true
+	}
+	if s.walk != nil {
+		if given, ok := s.walk.next(budget, after); ok && (!found || given < least) {
+			least, found = given, true
 		}
 	}
-	if len(found) == 0 {
-		return begins
-	}
-	least := found[0]
-	for _, value := range found[1:] {
-		least = min(least, value)
+	if !found {
+		return s.begins
 	}
 	return least
+}
+
+// ical_budget is the walking one call of the calendar editor's builtins may
+// do: steps shared by every walk the call makes (ical_walk, ical_spent), so
+// a save, a drag or a delete making many walks takes no more than one
+// budget's in all, and the call's context, whose end spends what is left. A
+// step is a day or a time of day walked, a microsecond or so. A walk the
+// budget cuts off gives none, as one walking a secondly rule counted from
+// long ago, or one stepping centuries, would otherwise hold the request for
+// as long as it walks.
+type ical_budget struct {
+	context context.Context
+	steps   int64
+	// ended is a budget whose call's context has ended.
+	ended bool
+}
+
+// ical_budget_call is the steps of one call: enough to walk a daily series
+// counted from 1900 to today three times over.
+const ical_budget_call = 300000
+
+// ical_budget_of is the budget of one call under ctx.
+func ical_budget_of(ctx context.Context) *ical_budget {
+	return &ical_budget{context: ctx, steps: ical_budget_call}
+}
+
+// spend takes a step, false once none are left or the call has ended, which
+// it asks every so many steps.
+func (b *ical_budget) spend() bool {
+	if b.steps <= 0 || b.ended {
+		return false
+	}
+	b.steps--
+	if b.steps%1024 == 0 && b.context.Err() != nil {
+		b.ended = true
+		return false
+	}
+	return true
 }
 
 // ical_upcoming (upcoming) is the first occurrence rule, from the reading
 // first, gives after the instant after on zone's clock, but for those
 // excluded, within its end and its count (following); false for none.
-func ical_upcoming(rule string, first, after int64, zone, timezone string, excluded map[int64]bool) (int64, bool) {
+func ical_upcoming(budget *ical_budget, rule string, first, after int64, zone, timezone string, excluded map[int64]bool) (int64, bool) {
+	return ical_walk_of(rule, first, zone, timezone, excluded).next(budget, after)
+}
+
+// ical_walk is ical_upcoming's walk of a rule, read once, day by day from
+// its start or from the day it is asked after, and kept, so one asked for
+// the occurrence after an instant and then after later ones goes on from
+// where it stopped rather than walking from the start again. An occurrence
+// an ask passed over, being at or before the instant it was asked after, or
+// excluded, or not given, every later ask passes over too, and a count
+// counts the same occurrences whichever ask counts them, so each answers as
+// ical_upcoming would.
+type ical_walk struct {
+	// unread is a rule naming times of day no series has (ical_crowded),
+	// which gives none.
+	unread   bool
+	rule     *ical_pattern
+	first    int64
+	zone     string
+	excluded map[int64]bool
+	ends     int64
+	bounded  bool
+	count    float64
+	limited  bool
+	step     int64
+	interval float64
+	span     float64
+	opening  int64
+	// times is the times of day a daily or longer rule gives; offsets, the
+	// seconds into each step one more often than daily gives, on each day
+	// daily gives.
+	times   []float64
+	offsets []float64
+	daily   *ical_pattern
+	// Where the last ask stopped: on day, at its place-th time, having
+	// counted found occurrences before it; and that day's times, cached.
+	started bool
+	day     int64
+	place   int
+	found   float64
+	cached  int64
+	clocks  []float64
+}
+
+// ical_walk_of reads a rule for ical_upcoming.
+func ical_walk_of(rule string, first int64, zone, timezone string, excluded map[int64]bool) *ical_walk {
+	out := &ical_walk{rule: ical_pattern_read(rule), first: first, zone: zone, excluded: excluded}
 	parts := &ical_entries{values: map[string]string{}}
 	for _, part := range strings.Split(rule, ";") {
 		at := strings.Index(part, "=")
 		parts.set(strings.ToUpper(ical_trim(part[:max(at, 0)])), ical_trim(part[at+1:]))
 	}
-	var ends int64
-	bounded := false
 	if until, ok := parts.get("UNTIL"); ok && until != "" {
 		if instant := ical_instant(ical_plain_line("UNTIL", until), timezone); instant != nil {
-			ends, bounded = instant.seconds, true
+			out.ends, out.bounded = instant.seconds, true
 		}
 	}
-	count, limited := ical_limit(rule)
+	out.count, out.limited = ical_limit(rule)
 	frequency, _ := parts.get("FREQ")
 	frequency = strings.ToUpper(frequency)
 	interval := 1.0
@@ -1371,128 +1725,156 @@ func ical_upcoming(rule string, first, after int64, zone, timezone string, exclu
 	if math.IsNaN(interval) || interval == 0 {
 		interval = 1
 	}
-	interval = math.Max(1, interval)
-	step := ical_steps(frequency)
+	out.interval = math.Max(1, interval)
+	out.step = ical_steps(frequency)
 	lengths := map[string]float64{"YEARLY": 366, "MONTHLY": 31, "WEEKLY": 7}
 	length, ok := lengths[frequency]
 	if !ok {
 		length = 1
 	}
-	span := math.Max(3660, 2*interval*length+1)
-	daytime := func(clock int64) int64 { return ical_modulo(clock, 86400) }
-	// The times of day a daily or longer rule gives: each hour it names at
-	// each minute and second, its start's where it names none. A value that
-	// is not a whole number gives no time.
-	values := func(name string, size, most int64) []float64 {
-		if text, ok := parts.get(name); ok {
-			return ical_numbers(text)
-		}
-		return []float64{float64(daytime(first) / size % most)}
+	out.span = math.Max(3660, 2*out.interval*length+1)
+	out.opening = ical_floor(first, 86400)
+	// The times of day it gives are each combination of those it names,
+	// which it may not name too many of: none are built for one naming more.
+	named := ical_named_times(parts.get)
+	if ical_crowded(named...) {
+		out.unread = true
+		return out
 	}
-	var times []float64
-	for _, hour := range values("BYHOUR", 3600, 24) {
-		for _, minute := range values("BYMINUTE", 60, 60) {
-			for _, second := range values("BYSECOND", 1, 60) {
-				times = append(times, hour*3600+minute*60+second)
-			}
+	// Each part's values, its start's where it names none. A value that is
+	// not a whole number gives no time.
+	values := make([][]float64, len(ical_times))
+	for i, unit := range ical_times {
+		values[i] = named[i]
+		if values[i] == nil {
+			values[i] = []float64{float64(ical_modulo(first, 86400) / unit.size % unit.most)}
 		}
 	}
-	times = ical_ordered(times)
-	// One more often than daily steps from its start, each step at every
-	// minute and second within it the rule names, the start's where it names
-	// none.
-	offsets := []float64{0}
-	if step != 0 {
-		for _, unit := range ical_times {
-			if unit.size >= step {
-				continue
-			}
-			var sums []float64
-			for _, sum := range offsets {
-				for _, value := range values(unit.name, unit.size, unit.most) {
-					sums = append(sums, sum+value*float64(unit.size))
+	if out.step == 0 {
+		// The times of day a daily or longer rule gives: each hour it names
+		// at each minute and second.
+		for _, hour := range values[0] {
+			for _, minute := range values[1] {
+				for _, second := range values[2] {
+					out.times = append(out.times, hour*3600+minute*60+second)
 				}
 			}
-			offsets = sums
 		}
-		var within []float64
-		for _, offset := range offsets {
-			if offset < float64(step) {
-				within = append(within, offset)
+		out.times = ical_ordered(out.times)
+		return out
+	}
+	// One more often than daily steps from its start, each step at every
+	// minute and second within it the rule names, the start's where it names
+	// none, on each day the rest of it names.
+	offsets := []float64{0}
+	for i, unit := range ical_times {
+		if unit.size >= out.step {
+			continue
+		}
+		var sums []float64
+		for _, sum := range offsets {
+			for _, value := range values[i] {
+				sums = append(sums, sum+value*float64(unit.size))
 			}
 		}
-		offsets = ical_ordered(within)
+		offsets = sums
 	}
+	var within []float64
+	for _, offset := range offsets {
+		if offset < float64(out.step) {
+			within = append(within, offset)
+		}
+	}
+	out.offsets = ical_ordered(within)
 	var days []string
 	for _, name := range parts.names {
 		if strings.HasPrefix(name, "BY") && name != "BYHOUR" && name != "BYMINUTE" && name != "BYSECOND" && name != "BYSETPOS" {
 			days = append(days, name+"="+parts.values[name])
 		}
 	}
-	daily := strings.Join(append([]string{"FREQ=DAILY"}, days...), ";")
-	today := ical_floor(ical_reading(after, zone), 86400)
-	opening := ical_floor(first, 86400)
-	// A count counts from the start on, an excluded occurrence too.
-	found := 0.0
-	begins := max(today, opening)
-	if limited {
-		begins = opening
+	out.daily = ical_pattern_read(strings.Join(append([]string{"FREQ=DAILY"}, days...), ";"))
+	return out
+}
+
+// on is the times the rule gives on a day, readings in order; none on a day
+// one more often than daily does not give.
+func (w *ical_walk) on(day int64) []float64 {
+	if w.clocks != nil && w.cached == day {
+		return w.clocks
 	}
-	// The walk is bounded, as an expansion is (ical_budget_object): a
-	// secondly rule counted from long ago, or one stepping centuries, would
-	// otherwise hold the request for as long as it walks. One it cuts off
-	// gives none.
-	steps := ical_budget_object
-	for day := begins; float64(day) < float64(today)+span; day++ {
-		if steps--; steps < 0 {
+	var clocks []float64
+	if w.step == 0 {
+		clocks = make([]float64, len(w.times))
+		for i, at := range w.times {
+			clocks[i] = float64(day*86400) + at
+		}
+	} else if w.daily.gives(w.first, day*86400+ical_modulo(w.first, 86400)) != ical_no {
+		// The steps of the day, every interval from the start's.
+		each := float64(86400 / w.step)
+		own := float64(ical_floor(w.first, w.step))
+		opens := math.Max(own, own+math.Ceil((float64(day)*each-own)/w.interval)*w.interval)
+		for at := opens; at < float64(day+1)*each; at += w.interval {
+			for _, offset := range w.offsets {
+				clocks = append(clocks, at*float64(w.step)+offset)
+			}
+		}
+	}
+	if clocks == nil {
+		clocks = []float64{}
+	}
+	w.cached, w.clocks = day, clocks
+	return clocks
+}
+
+// next is the occurrence the rule gives after the instant after
+// (ical_upcoming), asked after an instant never earlier than one asked
+// before. It walks from the day after falls on, or from the start for a rule
+// with a count, which counts from the start on, an excluded occurrence too.
+func (w *ical_walk) next(budget *ical_budget, after int64) (int64, bool) {
+	if w.unread {
+		return 0, false
+	}
+	today := ical_floor(ical_reading(after, w.zone), 86400)
+	begins := max(today, w.opening)
+	if w.limited {
+		begins = w.opening
+	}
+	if !w.started || w.day < begins {
+		w.started, w.day, w.place, w.found = true, begins, 0, 0
+	}
+	for ; float64(w.day) < float64(today)+w.span; w.day, w.place = w.day+1, 0 {
+		if w.place == 0 && !budget.spend() {
 			return 0, false
 		}
-		var clocks []float64
-		if step == 0 {
-			for _, at := range times {
-				clocks = append(clocks, float64(day*86400)+at)
-			}
-		} else {
-			if ical_gives(daily, first, day*86400+daytime(first)) == ical_no {
-				continue
-			}
-			// The steps of the day, every interval from the start's.
-			each := float64(86400 / step)
-			own := float64(ical_floor(first, step))
-			opens := math.Max(own, own+math.Ceil((float64(day)*each-own)/interval)*interval)
-			for at := opens; at < float64(day+1)*each; at += interval {
-				for _, offset := range offsets {
-					clocks = append(clocks, at*float64(step)+offset)
-				}
-			}
-		}
-		for _, value := range clocks {
-			if steps--; steps < 0 {
+		clocks := w.on(w.day)
+		for ; w.place < len(clocks); w.place++ {
+			if !budget.spend() {
 				return 0, false
 			}
+			value := clocks[w.place]
 			if !ical_integer(value) {
 				continue
 			}
 			clock := int64(value)
-			if clock < first {
+			if clock < w.first {
 				continue
 			}
-			instant := ical_placing(clock, zone)
-			if bounded && instant > ends {
+			instant := ical_placing(clock, w.zone)
+			if w.bounded && instant > w.ends {
 				return 0, false
 			}
-			given := ical_gives(rule, first, clock)
+			given := w.rule.gives(w.first, clock)
 			if given == ical_unread {
 				return 0, false
 			}
 			if given == ical_no {
 				continue
 			}
-			found++
-			if limited && found > count {
+			if w.limited && w.found+1 > w.count {
 				return 0, false
 			}
-			if instant <= after || excluded[instant] {
+			if instant <= after || w.excluded[instant] {
+				w.found++
 				continue
 			}
 			return instant, true
@@ -1551,7 +1933,7 @@ func ical_added(master *ical_block, start int64, zone, timezone string, given *s
 // occurrences before start, so a COUNT of as many leaves none at or after
 // it. Counted once a day, at the start's time of day, which is never too
 // many; false for a rule whose days are not read.
-func ical_spent(master *ical_block, count float64, start int64, zone, timezone string) bool {
+func ical_spent(budget *ical_budget, master *ical_block, count float64, start int64, zone, timezone string) bool {
 	rule := ical_value(master, "RRULE")
 	first, opened := ical_opening(master, zone, timezone)
 	limit, limited := ical_limit(rule)
@@ -1560,14 +1942,14 @@ func ical_spent(master *ical_block, count float64, start int64, zone, timezone s
 	}
 	found := 0.0
 	last := ical_reading(start, zone)
-	// Bounded as ical_upcoming's walk is; one it cuts off has not spent its
-	// count.
-	steps := ical_budget_object
+	read := ical_pattern_read(rule)
+	// Bounded as ical_upcoming's walk is (ical_budget); one it cuts off has
+	// not spent its count.
 	for clock := first; clock <= last && found < count; clock += 86400 {
-		if steps--; steps < 0 {
+		if !budget.spend() {
 			return false
 		}
-		given := ical_gives(rule, first, clock)
+		given := read.gives(first, clock)
 		if given == ical_unread {
 			return false
 		}

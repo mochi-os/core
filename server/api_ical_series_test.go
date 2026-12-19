@@ -7,6 +7,7 @@
 package main
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -392,14 +393,14 @@ func TestIcalWalksAreBounded(t *testing.T) {
 		ical_plain_line("RRULE", "FREQ=SECONDLY;COUNT=999999999"),
 	}}
 	begun := time.Now()
-	if next := ical_following(secondly, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Unix(), "UTC", "UTC"); next != 0 {
+	if next := ical_following(ical_budget_of(context.Background()), secondly, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Unix(), "UTC", "UTC"); next != 0 {
 		t.Fatalf("following = %d, want the series' start", next)
 	}
 	daily := &ical_block{name: "VEVENT", properties: []*ical_line{
 		ical_plain_line("DTSTART", "10000101T090000Z"),
 		ical_plain_line("RRULE", "FREQ=DAILY;COUNT=999999"),
 	}}
-	if ical_spent(daily, 999999, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Unix(), "UTC", "UTC") {
+	if ical_spent(ical_budget_of(context.Background()), daily, 999999, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Unix(), "UTC", "UTC") {
 		t.Fatal("a count walked past its bound was spent")
 	}
 	if took := time.Since(begun); took > 20*time.Second {
@@ -473,5 +474,26 @@ func TestIcalNoOccurrenceIsTheFirst(t *testing.T) {
 				t.Fatalf("copy with no occurrence %v, want it on %v", copied, opened["start"])
 			}
 		})
+	}
+}
+
+// A copy of one occurrence an override for this and future occurrences
+// governs opens on what the editor shows of it: that override moved onto the
+// occurrence, with no repeat, never the series' own details.
+func TestIcalCopyOfAGovernedOccurrence(t *testing.T) {
+	text := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n" +
+		"BEGIN:VEVENT\r\nUID:g1\r\nDTSTAMP:20260901T000000Z\r\nDTSTART;TZID=Europe/London:20260901T090000\r\nDTEND;TZID=Europe/London:20260901T100000\r\nSUMMARY:Weekly\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\n" +
+		"BEGIN:VEVENT\r\nUID:g1\r\nRECURRENCE-ID;RANGE=THISANDFUTURE;TZID=Europe/London:20260915T090000\r\nDTSTAMP:20260901T000000Z\r\nDTSTART;TZID=Europe/London:20260915T110000\r\nDTEND;TZID=Europe/London:20260915T120000\r\nSUMMARY:Weekly, later\r\nEND:VEVENT\r\n" +
+		"END:VCALENDAR\r\n"
+	occurrence := ical_series_test_london(t, 22, 9, time.September)
+	governing := map[string]any{"override": ical_series_test_london(t, 15, 9, time.September), "start": ical_series_test_london(t, 22, 11, time.September)}
+	opened := ical_series_test_draft(t, text, "Europe/London", map[string]any{"calendar": "c1", "occurrence": occurrence, "governing": governing})
+	if opened["title"] != "Weekly, later" || opened["startTime"] != int64(660) {
+		t.Fatalf("the governed occurrence opens as %v", opened)
+	}
+	copied := ical_series_test_draft(t, text, "Europe/London", map[string]any{"calendar": "c1", "occurrence": occurrence, "governing": governing, "copy": "one"})
+	repeat, _ := copied["repeat"].(map[string]any)
+	if copied["title"] != "Weekly, later" || copied["startTime"] != int64(660) || copied["start"] != "2026-09-22" || repeat["frequency"] != "never" {
+		t.Fatalf("a copy of the governed occurrence opens as %v", copied)
 	}
 }

@@ -159,6 +159,88 @@ func ical_format_reading(at *ical_dial) string {
 // another time of day. The listing gives the reading itself where the zone
 // skips it, given, which is taken first.
 func ical_occurred(master *ical_block, start int64, zone, timezone string, given *string) (int64, bool) {
+	return ical_namer_of(master, zone, timezone).occurred(start, given)
+}
+
+// ical_namer is a master read for the questions put to it of one instant
+// after another, as ical_cut puts them of each date it carries: whether its
+// series has an occurrence there (names), and the reading it writes one at
+// (occurred), on zone's clock. Each part is read the first time it is asked
+// for and kept: the dates it lists, which would otherwise each be read again
+// for every date asked about, and its rule.
+type ical_namer struct {
+	master   *ical_block
+	zone     string
+	timezone string
+	// listed is each instant it lists; written, each reading a date it
+	// lists is written at on zone's clock (ical_live).
+	listed  map[int64]bool
+	written map[int64]bool
+	read    *ical_pattern
+	days    *ical_calendar
+}
+
+// ical_namer_of is a master read on zone's clock, floating times in
+// timezone.
+func ical_namer_of(master *ical_block, zone, timezone string) *ical_namer {
+	return &ical_namer{master: master, zone: zone, timezone: timezone}
+}
+
+// lists is whether the master lists the instant seconds.
+func (n *ical_namer) lists(seconds int64) bool {
+	if n.listed == nil {
+		n.listed = map[int64]bool{}
+		for _, item := range n.master.properties {
+			if item.name != "RDATE" {
+				continue
+			}
+			for _, entry := range ical_list(item, n.timezone) {
+				if entry.known {
+					n.listed[entry.seconds] = true
+				}
+			}
+		}
+	}
+	return n.listed[seconds]
+}
+
+// writes is whether the master lists a date written at the reading clock on
+// zone's clock, which names the instant clock places at there.
+func (n *ical_namer) writes(clock int64) bool {
+	if n.written == nil {
+		n.written = map[int64]bool{}
+		for _, item := range n.master.properties {
+			if item.name != "RDATE" {
+				continue
+			}
+			own, ok := item.first("TZID")
+			if !ok {
+				own = n.timezone
+			}
+			if ical_current(own) != ical_current(n.zone) {
+				continue
+			}
+			for _, value := range strings.Split(item.value, ",") {
+				if match := ical_local_value.FindStringSubmatch(ical_trim(value)); match != nil {
+					n.written[ical_clocked(match[1]+"-"+match[2]+"-"+match[3], int64(ical_digits(match[4])*60+ical_digits(match[5])))+int64(ical_digits(match[6]))] = true
+				}
+			}
+		}
+	}
+	return n.written[clock]
+}
+
+// rule is the master's rule as gives reads it.
+func (n *ical_namer) rule() *ical_pattern {
+	if n.read == nil {
+		n.read = ical_pattern_read(ical_value(n.master, "RRULE"))
+	}
+	return n.read
+}
+
+// occurred is ical_occurred of the master read.
+func (n *ical_namer) occurred(start int64, given *string) (int64, bool) {
+	zone, timezone := n.zone, n.timezone
 	// The reading the listing gives the occurrence where its zone skips it,
 	// the server's own word on which it is, while it names the occurrence.
 	if stated := ical_parse_reading(given); stated != nil {
@@ -167,8 +249,8 @@ func ical_occurred(master *ical_block, start int64, zone, timezone string, given
 			return clock, true
 		}
 	}
-	dtstart := ical_property(master, "DTSTART")
-	first, ok := ical_beginning(master, timezone)
+	dtstart := ical_property(n.master, "DTSTART")
+	first, ok := ical_beginning(n.master, timezone)
 	if !ok {
 		return 0, false
 	}
@@ -190,24 +272,16 @@ func ical_occurred(master *ical_block, start int64, zone, timezone string, given
 	if len(found) < 2 {
 		return found[0], true
 	}
-	listed := func(clock int64) bool {
-		for _, item := range master.properties {
-			if item.name != "RDATE" {
-				continue
-			}
-			for _, value := range strings.Split(item.value, ",") {
-				if written, ok := ical_live(item.valued(value), start, zone, timezone); ok && written == clock {
-					return true
-				}
-			}
-		}
-		return false
+	// Each names start: the one a date is listed at, which is a date listed
+	// at start, or the one the rule gives.
+	rule := ical_property(n.master, "RRULE")
+	if rule != nil && n.days == nil {
+		n.days = ical_calendar_of(rule.value)
 	}
-	rule := ical_property(master, "RRULE")
 	opening, _ := ical_parted(own)
 	for _, clock := range found {
 		day, _ := ical_parted(clock)
-		if listed(clock) || (rule != nil && ical_generates(rule.value, opening, day) == ical_yes) {
+		if n.writes(clock) || (rule != nil && n.days.generates(opening, day) == ical_yes) {
 			return clock, true
 		}
 	}
@@ -428,7 +502,25 @@ func ical_zoning(master *ical_block, draft *ical_form, timezone string) ical_zon
 // reading names another instant, it is the instant itself, in UTC. A series
 // of whole days names the occurrence by its date.
 func ical_identifier(master *ical_block, start int64, timezone string, named *ical_dial, given *string) *ical_line {
+	return ical_naming(master, timezone).identifier(start, named, given)
+}
+
+// ical_naming is a master read on the clock its occurrences are named on
+// (ical_identifier), for a caller naming one occurrence after another: its
+// zone's, or for a floating series timezone's.
+func ical_naming(master *ical_block, timezone string) *ical_namer {
 	dtstart := ical_property(master, "DTSTART")
+	own, _ := dtstart.first("TZID")
+	if ical_floating(dtstart) {
+		own = timezone
+	}
+	return ical_namer_of(master, own, timezone)
+}
+
+// identifier is ical_identifier of a master read by ical_naming.
+func (n *ical_namer) identifier(start int64, named *ical_dial, given *string) *ical_line {
+	timezone := n.timezone
+	dtstart := ical_property(n.master, "DTSTART")
 	zone, _ := dtstart.first("TZID")
 	if dtstart != nil && ical_whole(dtstart.value) {
 		within := zone
@@ -438,10 +530,7 @@ func ical_identifier(master *ical_block, start int64, timezone string, named *ic
 		return ical_dated_line("RECURRENCE-ID", ical_date(ical_dating(start, within, given)))
 	}
 	floating := ical_floating(dtstart)
-	own := zone
-	if floating {
-		own = timezone
-	}
+	own := n.zone
 	seconds := ical_modulo(start, 60)
 	var clock int64
 	known := false
@@ -451,7 +540,7 @@ func ical_identifier(master *ical_block, start int64, timezone string, named *ic
 		case named != nil:
 			clock = ical_clocked(named.Day, named.Minutes) + seconds
 		default:
-			if written, ok := ical_occurred(master, start, own, timezone, given); ok {
+			if written, ok := n.occurred(start, given); ok {
 				clock = written
 			} else {
 				clock = ical_reading(start, own)
@@ -510,13 +599,13 @@ var ical_series_names = map[string]bool{"RECURRENCE-ID": true, "RRULE": true, "R
 // and writes an override for the one occurrence, replacing an earlier
 // override of it. An occurrence an override for this and future occurrences
 // governs keeps what the draft does not hold from that override.
-func ical_edited(components []*ical_block, draft *ical_form, scope string, start int64, timezone string, given *string, governing *ical_ruler) []*ical_block {
+func ical_edited(budget *ical_budget, components []*ical_block, draft *ical_form, scope string, start int64, timezone string, given *string, governing *ical_ruler) []*ical_block {
 	master := ical_master(components)
 	if master == nil {
 		return []*ical_block{ical_compose(draft, nil)}
 	}
 	if scope == "all" {
-		move := ical_motion(master, draft, timezone, nil)
+		move := ical_motion(budget, master, draft, timezone, nil)
 		written := draft
 		if move != nil {
 			written = move.draft
@@ -540,18 +629,18 @@ func ical_edited(components []*ical_block, draft *ical_form, scope string, start
 			return append([]*ical_block{rewritten}, ical_without(components, master)...)
 		}
 		// An exclusion or an override that named an occurrence and lands
-		// where the series has none goes; one that named none stays.
-		occurs := func(component *ical_block, seconds int64, zone string) bool {
-			return ical_names(component, seconds, zone, timezone) != ical_no
-		}
+		// where the series has none goes; one that named none stays. Each
+		// series is read once for every date asked about.
 		stripped := &ical_block{name: rewritten.name, components: rewritten.components}
 		for _, item := range rewritten.properties {
 			if item.name != "RDATE" && item.name != "EXDATE" {
 				stripped.properties = append(stripped.properties, item)
 			}
 		}
+		was := ical_namer_of(master, move.zone.source, timezone)
+		bare := ical_namer_of(stripped, move.zone.target, timezone)
 		kept := func(from, to int64) bool {
-			return !occurs(master, from, move.zone.source) || occurs(stripped, to, move.zone.target)
+			return was.names(from) == ical_no || bare.names(to) != ical_no
 		}
 		_, dates := ical_cut(master.properties, ical_bottom, shift, timezone, kept, stripped)
 		head := &ical_block{name: stripped.name, components: stripped.components, properties: append([]*ical_line{}, stripped.properties...)}
@@ -566,8 +655,9 @@ func ical_edited(components []*ical_block, draft *ical_form, scope string, start
 				out = append(out, item)
 			}
 		}
+		now := ical_namer_of(head, move.zone.target, timezone)
 		return append(out, ical_carried(components, master, head, ical_bottom, shift, draft.Calendar, timezone, func(from, to int64) bool {
-			return !occurs(master, from, move.zone.source) || occurs(head, to, move.zone.target)
+			return was.names(from) == ical_no || now.names(to) != ical_no
 		}, ical_lag_none)...)
 	}
 	existing := ical_override(components, start, timezone)
@@ -595,7 +685,7 @@ func ical_edited(components []*ical_block, draft *ical_form, scope string, start
 	// governing the later ones from the next (reanchored).
 	out := append(ical_without(components, existing), override)
 	if existing != nil {
-		if onward := ical_reanchored(components, master, existing, start, timezone); onward != nil {
+		if onward := ical_reanchored(budget, components, master, existing, start, timezone); onward != nil {
 			out = append(out, onward)
 		}
 	}
@@ -606,7 +696,7 @@ func ical_edited(components []*ical_block, draft *ical_form, scope string, start
 // occurrence of a series is deleted: the master gains an exception for it
 // and any override of it is dropped, but an override for this and future
 // occurrences goes on governing the later ones from the next.
-func ical_deleted(components []*ical_block, start int64, timezone string, given *string) []*ical_block {
+func ical_deleted(budget *ical_budget, components []*ical_block, start int64, timezone string, given *string) []*ical_block {
 	master := ical_master(components)
 	if master == nil {
 		return nil
@@ -614,7 +704,7 @@ func ical_deleted(components []*ical_block, start int64, timezone string, given 
 	existing := ical_override(components, start, timezone)
 	var onward *ical_block
 	if existing != nil {
-		onward = ical_reanchored(components, master, existing, start, timezone)
+		onward = ical_reanchored(budget, components, master, existing, start, timezone)
 	}
 	out := []*ical_block{}
 	for _, item := range components {
@@ -645,25 +735,39 @@ func ical_ranged(component *ical_block) bool {
 // names, moved on the series' clock, its RANGE kept, so every later
 // occurrence is listed as before while this one is written alone. Nil for
 // an override of this occurrence alone, and where the override governs none
-// after it.
-func ical_reanchored(components []*ical_block, master, found *ical_block, start int64, timezone string) *ical_block {
+// after it. The series is walked once, each occurrence after the last
+// (ical_sequel), however many overrides it passes.
+func ical_reanchored(budget *ical_budget, components []*ical_block, master, found *ical_block, start int64, timezone string) *ical_block {
 	if !ical_ranged(found) {
 		return nil
 	}
 	dtstart := ical_property(master, "DTSTART")
 	zone := ical_repeats(dtstart, timezone)
+	// The occurrences an override names, as ical_override finds them.
+	overridden := map[int64]bool{}
+	for _, item := range components {
+		if item.name != "VEVENT" {
+			continue
+		}
+		if id := ical_property(item, "RECURRENCE-ID"); id != nil {
+			if instant := ical_instant(id, timezone); instant != nil {
+				overridden[instant.seconds] = true
+			}
+		}
+	}
+	sequel := ical_sequel_of(master, zone, timezone)
 	next := start
 	for tries := 0; tries <= len(components); tries++ {
-		after := ical_following(master, next, zone, timezone)
+		after := sequel.following(budget, next)
 		if after <= next {
 			return nil
 		}
 		next = after
-		if ical_override(components, next, timezone) == nil {
+		if !overridden[next] {
 			break
 		}
 	}
-	if next == start || ical_override(components, next, timezone) != nil {
+	if next == start || overridden[next] {
 		return nil
 	}
 	for _, item := range components {
@@ -862,15 +966,15 @@ func ical_cut(properties []*ical_line, start int64, shift *ical_shift, timezone 
 	// made all day loses together.
 	cancelled := map[int64]bool{}
 	if series != nil && now && !was {
-		excluded := instants("EXDATE")
-		for _, entry := range instants("RDATE") {
-			if !entry.known || entry.seconds < start {
-				continue
+		excluded := map[int64]bool{}
+		for _, entry := range instants("EXDATE") {
+			if entry.known {
+				excluded[entry.seconds] = true
 			}
-			for _, other := range excluded {
-				if other.known && other.seconds == entry.seconds {
-					cancelled[entry.seconds] = true
-				}
+		}
+		for _, entry := range instants("RDATE") {
+			if entry.known && entry.seconds >= start && excluded[entry.seconds] {
+				cancelled[entry.seconds] = true
 			}
 		}
 	}
@@ -881,6 +985,17 @@ func ical_cut(properties []*ical_line, start int64, shift *ical_shift, timezone 
 		}
 	}
 	source := ical_repeats(dtstart, timezone)
+	// The series as it was and without its listed dates, each read once for
+	// every date asked about.
+	rules := ical_namer_of(ruled, source, timezone)
+	owns := ical_namer_of(own, source, timezone)
+	// The series a date is named in once moved, as the save makes it or as
+	// it was, read once likewise.
+	within := own
+	if series != nil {
+		within = series
+	}
+	naming := ical_naming(within, timezone)
 	for _, item := range properties {
 		if item.name != "RDATE" && item.name != "EXDATE" {
 			before = append(before, item)
@@ -897,14 +1012,14 @@ func ical_cut(properties []*ical_line, start int64, shift *ical_shift, timezone 
 			}
 			head := strings.Split(entry.value, "/")[0]
 			from := entry.seconds
-			if cancelled[from] && (item.name == "RDATE" || ical_names(ruled, from, source, timezone) != ical_yes) {
+			if cancelled[from] && (item.name == "RDATE" || rules.names(from) != ical_yes) {
 				continue
 			}
 			// Whether an exclusion named an occurrence of the series, one
 			// written as a day the occurrence at its midnight.
 			named := ical_unread
 			if item.name == "EXDATE" {
-				named = ical_names(own, from, ical_repeats(dtstart, timezone), timezone)
+				named = owns.names(from)
 			}
 			// One written as a day of a timed series that names an occurrence
 			// is that occurrence, and moves as it does.
@@ -929,11 +1044,7 @@ func ical_cut(properties []*ical_line, start int64, shift *ical_shift, timezone 
 				if now || ical_placing(ical_clocked(ical_dating(to, timezone, nil), 0), timezone) == to {
 					form = ical_dated_line(item.name, ical_date(ical_dating(to, timezone, nil)))
 				} else {
-					within := series
-					if within == nil {
-						within = own
-					}
-					identifier := ical_identifier(within, to, timezone, nil, nil)
+					identifier := naming.identifier(to, nil, nil)
 					form = &ical_line{name: item.name, parameters: identifier.parameters, value: identifier.value}
 				}
 				after = append(after, form)
@@ -947,7 +1058,7 @@ func ical_cut(properties []*ical_line, start int64, shift *ical_shift, timezone 
 				if now {
 					form = ical_dated_line(item.name, ical_date(ical_dating(to, timezone, nil)))
 				} else {
-					identifier := ical_identifier(series, to, timezone, nil, nil)
+					identifier := naming.identifier(to, nil, nil)
 					form = &ical_line{name: item.name, parameters: identifier.parameters, value: identifier.value}
 				}
 				after = append(after, form)
@@ -1144,7 +1255,7 @@ type ical_cutting struct {
 // own, from the rule's own reading on that day, the date itself, to to.
 // mapped says a date may not land as far on as the start. Nil for a master
 // with no start.
-func ical_motion(master *ical_block, draft *ical_form, timezone string, at *ical_cutting) *ical_movement {
+func ical_motion(budget *ical_budget, master *ical_block, draft *ical_form, timezone string, at *ical_cutting) *ical_movement {
 	first, ok := ical_beginning(master, timezone)
 	if !ok {
 		return nil
@@ -1231,7 +1342,7 @@ func ical_motion(master *ical_block, draft *ical_form, timezone string, at *ical
 	// series' first, where its rule does not give its start (travelled).
 	real := from
 	if draft.Carried != nil && at == nil && rule != "" && opened && ical_gives(rule, opens, opens) != ical_yes {
-		if next, ok := ical_upcoming(rule, opens, opens-1, "UTC", "UTC", nil); ok {
+		if next, ok := ical_upcoming(budget, rule, opens, opens-1, "UTC", "UTC", nil); ok {
 			real = next
 		}
 	}
@@ -1366,8 +1477,10 @@ func ical_motion(master *ical_block, draft *ical_form, timezone string, at *ical
 	}
 	var ruled ical_mapping
 	if lands != nil && opened {
+		// Read once for each date it is asked about.
+		read := ical_pattern_read(rule)
 		ruled = func(clock int64) (int64, int) {
-			if ical_minutely(rule, opens, clock) == ical_yes {
+			if read.minutely(opens, clock) == ical_yes {
 				if value, ok := turn(clock); ok {
 					return value, ical_landing_found
 				}
@@ -1458,19 +1571,13 @@ func ical_until_moved(rule string, shift *ical_shift, timezone, target string) s
 	return strings.Replace(rule, until[0], until[1]+until[2]+moved, 1)
 }
 
-// ical_names (names) is whether a master's series has an occurrence at
+// names (names) is whether the master's series has an occurrence at
 // seconds: its rule gives it at the reading the series writes it at on
 // zone's clock (gives), or it lists it. Unread where its rule is not read.
-func ical_names(master *ical_block, seconds int64, zone, timezone string) ical_verdict {
-	for _, item := range master.properties {
-		if item.name != "RDATE" {
-			continue
-		}
-		for _, entry := range ical_list(item, timezone) {
-			if entry.known && entry.seconds == seconds {
-				return ical_yes
-			}
-		}
+func (n *ical_namer) names(seconds int64) ical_verdict {
+	master, zone, timezone := n.master, n.zone, n.timezone
+	if n.lists(seconds) {
+		return ical_yes
 	}
 	rule := ical_value(master, "RRULE")
 	first, opened := ical_opening(master, zone, timezone)
@@ -1482,7 +1589,7 @@ func ical_names(master *ical_block, seconds int64, zone, timezone string) ical_v
 	var clock int64
 	if whole {
 		clock = ical_clocked(ical_dating(seconds, zone, nil), 0)
-	} else if written, ok := ical_occurred(master, seconds, zone, timezone, nil); ok {
+	} else if written, ok := n.occurred(seconds, nil); ok {
 		clock = written
 	} else {
 		clock = ical_reading(seconds, zone)
@@ -1490,7 +1597,7 @@ func ical_names(master *ical_block, seconds int64, zone, timezone string) ical_v
 	if ical_placing(clock, zone) != seconds {
 		return ical_no
 	}
-	return ical_gives(rule, first, clock)
+	return n.rule().gives(first, clock)
 }
 
 // ical_beginning (masterStart) is the instant a series' master begins,
@@ -1530,7 +1637,7 @@ func ical_opening(master *ical_block, zone, timezone string) (int64, bool) {
 // one written at a time the clocks skip keeps that reading where it lands.
 // A monthly or yearly series' start goes where its rule carries it
 // (travelled). A draft already on the series' start is as it is.
-func ical_rewound(draft *ical_form, master *ical_block, start int64, timezone string, given *string) *ical_form {
+func ical_rewound(budget *ical_budget, draft *ical_form, master *ical_block, start int64, timezone string, given *string) *ical_form {
 	first, ok := ical_beginning(master, timezone)
 	if !ok {
 		return draft
@@ -1557,7 +1664,7 @@ func ical_rewound(draft *ical_form, master *ical_block, start int64, timezone st
 		// The occurrence its rule carries its start by, where it does.
 		var carried *ical_route
 		shift := ical_shifting(start, begins, zone, timezone, ical_clocks{from: &from, to: &to, whole: own.Allday}, func(clock int64) (int64, int) {
-			travel := ical_travelled(rule, from, to, clock)
+			travel := ical_travelled(budget, rule, from, to, clock)
 			if travel == nil {
 				return 0, ical_landing_unknown
 			}
@@ -1596,7 +1703,7 @@ func ical_rewound(draft *ical_form, master *ical_block, start int64, timezone st
 	if !ok {
 		to = ical_reading(begins, zone.target)
 	}
-	travel := ical_travelled(rule, from, to, base)
+	travel := ical_travelled(budget, rule, from, to, base)
 	onto := base + to - from
 	if travel != nil {
 		onto = travel.clock
@@ -1681,7 +1788,7 @@ func ical_occurrence(master *ical_block, start int64, calendar, timezone string,
 // its rule gives the occurrence dragged (travelled): for an override, the
 // one it replaces, at the reading slot on the draft's clock, moved as far
 // as the override was.
-func ical_dropped(draft, opened *ical_form, start, length int64, dropped *ical_row, slot *ical_slot) *ical_form {
+func ical_dropped(budget *ical_budget, draft, opened *ical_form, start, length int64, dropped *ical_row, slot *ical_slot) *ical_form {
 	zone := draft.Zone.Start
 	// A reading to the minute, as a draft holds one.
 	minute := func(seconds int64) int64 { return ical_floor(ical_reading(seconds, zone), 60) * 60 }
@@ -1706,7 +1813,7 @@ func ical_dropped(draft, opened *ical_form, start, length int64, dropped *ical_r
 	if slot != nil {
 		occurrence = ical_clocked(slot.Day, slot.Minutes)
 	}
-	travel := ical_travelled(draft.Repeat.Rule, occurrence, occurrence+to-from, own)
+	travel := ical_travelled(budget, draft.Repeat.Rule, occurrence, occurrence+to-from, own)
 	clock := own + to - from
 	if travel != nil {
 		clock = travel.clock
@@ -1936,21 +2043,21 @@ func ical_situated(components []*ical_block, start int64, timezone string, given
 // replaces the occurrence's own override rather than leaving it over the
 // series. An occurrence an override for this and future occurrences governs
 // writes onto the series what the form changed (seriesForm).
-func ical_saved(components []*ical_block, draft *ical_form, scope string, start int64, timezone string, given *string, governing *ical_ruler) []*ical_block {
+func ical_saved(budget *ical_budget, components []*ical_block, draft *ical_form, scope string, start int64, timezone string, given *string, governing *ical_ruler) []*ical_block {
 	master := ical_master(components)
 	if scope != "all" || master == nil {
-		return ical_edited(components, draft, scope, start, timezone, given, governing)
+		return ical_edited(budget, components, draft, scope, start, timezone, given, governing)
 	}
-	written := ical_rewound(ical_formed(components, draft, start, timezone, given, governing), master, start, timezone, given)
-	return ical_edited(ical_replaced(components, start, timezone), written, "all", start, timezone, nil, nil)
+	written := ical_rewound(budget, ical_formed(components, draft, start, timezone, given, governing), master, start, timezone, given)
+	return ical_edited(budget, ical_replaced(components, start, timezone), written, "all", start, timezone, nil, nil)
 }
 
 // ical_halved (savedSplit) is the two events saving the editor's draft for
 // "This and following" writes, as ical_split builds them, less the override
 // of the occurrence the draft was opened on. Nil on the series' first
 // occurrence.
-func ical_halved(components []*ical_block, draft *ical_form, start int64, timezone string, given *string, governing *ical_ruler) *ical_halves {
-	return ical_split(ical_replaced(components, start, timezone), draft, start, timezone, given, governing)
+func ical_halved(budget *ical_budget, components []*ical_block, draft *ical_form, start int64, timezone string, given *string, governing *ical_ruler) *ical_halves {
+	return ical_split(budget, ical_replaced(components, start, timezone), draft, start, timezone, given, governing)
 }
 
 // ical_continued (savedDraft) is the editor's draft of the occurrence at
@@ -1959,7 +2066,7 @@ func ical_halved(components []*ical_block, draft *ical_form, start int64, timezo
 // event a series made not to repeat becomes, at its start. The form goes on
 // from there. One an override for this and future occurrences governs goes
 // on as far from where the series has it as the override places it.
-func ical_continued(components []*ical_block, draft *ical_form, start int64, timezone string, given *string, governing *ical_ruler) *ical_form {
+func ical_continued(budget *ical_budget, components []*ical_block, draft *ical_form, start int64, timezone string, given *string, governing *ical_ruler) *ical_form {
 	master := ical_master(components)
 	if master == nil {
 		return draft
@@ -1968,11 +2075,11 @@ func ical_continued(components []*ical_block, draft *ical_form, start int64, tim
 	opened, _ := ical_instants(draft)
 	formed, _ := ical_instants(form)
 	offset := opened - formed
-	written := ical_rewound(form, master, start, timezone, given)
+	written := ical_rewound(budget, form, master, start, timezone, given)
 	if !ical_recurs(ical_compose(written, master)) {
 		return written
 	}
-	move := ical_motion(master, written, timezone, nil)
+	move := ical_motion(budget, master, written, timezone, nil)
 	// The occurrence read as the series writes it: at the reading the
 	// listing gives one the clocks skip, a whole day at its midnight.
 	read := ical_property(master, "DTSTART")
@@ -1986,7 +2093,7 @@ func ical_continued(components []*ical_block, draft *ical_form, start int64, tim
 	// occurrence after it, or at its start where none follows.
 	lands, ok := move.shift.lands(start, read)
 	if !ok {
-		lands = ical_following(ical_edited(ical_replaced(components, start, timezone), written, "all", start, timezone, nil, nil)[0], start, move.zone.target, timezone)
+		lands = ical_following(budget, ical_edited(budget, ical_replaced(components, start, timezone), written, "all", start, timezone, nil, nil)[0], start, move.zone.target, timezone)
 	}
 	lands += offset
 	if lands == opened {
@@ -2072,12 +2179,12 @@ var ical_lag_none = ical_lag{}
 // series where that override placed it: the overrides carried name their
 // occurrences moved as far as the series' are, but their own times move by
 // as far as the draft was moved from there alone.
-func ical_split(components []*ical_block, draft *ical_form, start int64, timezone string, given *string, governing *ical_ruler) *ical_halves {
+func ical_split(budget *ical_budget, components []*ical_block, draft *ical_form, start int64, timezone string, given *string, governing *ical_ruler) *ical_halves {
 	before := ical_truncated(components, start, timezone, given)
 	master := ical_master(components)
 	var move *ical_movement
 	if master != nil {
-		move = ical_motion(master, draft, timezone, &ical_cutting{start: start, given: given})
+		move = ical_motion(budget, master, draft, timezone, &ical_cutting{start: start, given: given})
 	}
 	if before == nil || master == nil || move == nil {
 		return nil
@@ -2125,7 +2232,7 @@ func ical_split(components []*ical_block, draft *ical_form, start int64, timezon
 	extra := ical_added(master, start, zone.source, timezone, given)
 	counted := extra && ical_gives(rule, opens, opens) != ical_no
 	count, limited := ical_limit(rule)
-	none := extra && !counted && limited && ical_spent(master, count, start, zone.source, timezone)
+	none := extra && !counted && limited && ical_spent(budget, master, count, start, zone.source, timezone)
 	named := ical_identifier(head, begins, timezone, nil, nil)
 	moved := listed
 	if second != nil {
@@ -2161,12 +2268,13 @@ func ical_split(components []*ical_block, draft *ical_form, start int64, timezon
 	// An exclusion or an override that, moved, names no occurrence of the
 	// new series goes.
 	series := &ical_block{name: head.name, properties: properties, components: head.components}
+	onward := ical_namer_of(series, zone.target, timezone)
 	occurs := func(item *ical_line) bool {
 		if item == nil {
 			return true
 		}
 		instant := ical_instant(item, timezone)
-		return instant == nil || ical_names(series, instant.seconds, zone.target, timezone) != ical_no
+		return instant == nil || onward.names(instant.seconds) != ical_no
 	}
 	first := &ical_block{name: series.name, components: series.components, properties: []*ical_line{}}
 	for _, item := range properties {
@@ -2226,6 +2334,8 @@ func ical_carried(components []*ical_block, master, head *ical_block, from int64
 		}
 		replaced[seconds] = source
 	}
+	// The new master, read once for every occurrence named in it.
+	naming := ical_naming(head, timezone)
 	for _, item := range components {
 		if item == master || item.name != "VEVENT" {
 			continue
@@ -2301,7 +2411,7 @@ func ical_carried(components []*ical_block, master, head *ical_block, from int64
 				override.properties = append(override.properties, entry)
 			}
 		}
-		override.properties = append(override.properties, ical_kept(ical_identifier(head, occurrence, timezone, named, nil), id))
+		override.properties = append(override.properties, ical_kept(naming.identifier(occurrence, named, nil), id))
 		out = append(out, override)
 	}
 	return out
@@ -2310,11 +2420,12 @@ func ical_carried(components []*ical_block, master, head *ical_block, from int64
 // === Copying ===
 
 // ical_copied (copyDraft) is the draft a copy of an occurrence opens the
-// editor on: for "This event", the occurrence alone, its own override where
-// it has one and otherwise the master moved onto it, with no repeat; for
-// "All events", the whole series as its master describes it. Nil without a
-// master.
-func ical_copied(components []*ical_block, start int64, calendar, timezone, scope string, given *string) *ical_form {
+// editor on: for "This event", the occurrence alone as the editor shows it,
+// its own override where it has one, else the override for this and future
+// occurrences governing it moved onto it (ical_governed), else the master
+// moved onto it, with no repeat; for "All events", the whole series as its
+// master describes it. Nil without a master.
+func ical_copied(components []*ical_block, start int64, calendar, timezone, scope string, given *string, governing *ical_ruler) *ical_form {
 	master := ical_master(components)
 	if master == nil {
 		return nil
@@ -2325,6 +2436,9 @@ func ical_copied(components []*ical_block, start int64, calendar, timezone, scop
 	if override := ical_override(components, start, timezone); override != nil {
 		return ical_lone(ical_draft(override, calendar, timezone))
 	}
+	if governed := ical_governed(components, start, calendar, timezone, governing); governed != nil {
+		return ical_lone(governed)
+	}
 	return ical_lone(ical_occurrence(master, start, calendar, timezone, given))
 }
 
@@ -2333,7 +2447,7 @@ func ical_copied(components []*ical_block, start int64, calendar, timezone, scop
 // holds the opened occurrence's dates, so "This event" copies it where it
 // is, with no repeat, and "All events" moves it back to the series' start
 // as saving does, its rule's weekdays moving with that start.
-func ical_duplicate(draft *ical_form, components []*ical_block, start int64, timezone, scope string, recurring bool, given *string) *ical_form {
+func ical_duplicate(budget *ical_budget, draft *ical_form, components []*ical_block, start int64, timezone, scope string, recurring bool, given *string) *ical_form {
 	master := ical_master(components)
 	if !recurring || master == nil {
 		return draft
@@ -2343,9 +2457,9 @@ func ical_duplicate(draft *ical_form, components []*ical_block, start int64, tim
 	}
 	// Its rule's weekdays move with its start, as saving moves them, and the
 	// repeat settings name those its rule then does.
-	written := ical_rewound(draft, master, start, timezone, given)
+	written := ical_rewound(budget, draft, master, start, timezone, given)
 	moved := written
-	if move := ical_motion(master, written, timezone, nil); move != nil {
+	if move := ical_motion(budget, master, written, timezone, nil); move != nil {
 		moved = move.draft
 	}
 	if moved.Repeat.Rule == "" || moved.Repeat.Rule == written.Repeat.Rule {
@@ -2362,7 +2476,7 @@ func ical_duplicate(draft *ical_form, components []*ical_block, start int64, tim
 // yearly one (travelled), else as many days on. minutes is the time of day
 // the occurrence is at on the series' clock, at which its rule must give
 // it, the start's where not given.
-func ical_carry(draft *ical_form, from, to string, minutes *int64) *ical_form {
+func ical_carry(budget *ical_budget, draft *ical_form, from, to string, minutes *int64) *ical_form {
 	// A series of whole days is read at its midnights.
 	var own, at int64
 	if !draft.Allday {
@@ -2372,7 +2486,7 @@ func ical_carry(draft *ical_form, from, to string, minutes *int64) *ical_form {
 			at = *minutes
 		}
 	}
-	travel := ical_travelled(draft.Repeat.Rule, ical_clocked(from, at), ical_clocked(to, at), ical_clocked(draft.Start, own))
+	travel := ical_travelled(budget, draft.Repeat.Rule, ical_clocked(from, at), ical_clocked(to, at), ical_clocked(draft.Start, own))
 	if travel == nil {
 		return ical_restarted(draft, ical_add(draft.Start, ical_between(from, to)), draft.StartTime)
 	}

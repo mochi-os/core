@@ -2608,7 +2608,8 @@ type ical_event struct {
 }
 
 // ical_event_read reads a stored event's text; false for text that does not
-// parse.
+// parse, or that holds a rule longer than any the editor reads
+// (ical_rule_maximum).
 func ical_event_read(text string) (*ical_event, bool) {
 	cal, err := ical_decode(text)
 	if err != nil {
@@ -2623,6 +2624,11 @@ func ical_event_read(text string) (*ical_event, bool) {
 		if !ok {
 			return nil, false
 		}
+		for _, line := range block.properties {
+			if line.name == "RRULE" && len(line.value) > ical_rule_maximum {
+				return nil, false
+			}
+		}
 		if block.name != ical.CompTimezone {
 			event.components = append(event.components, block)
 		}
@@ -2634,30 +2640,28 @@ func ical_event_read(text string) (*ical_event, bool) {
 	return event, true
 }
 
-// ical_event_text writes components as an event's text: in the calendar the
-// event was read from, its own properties kept, else a new one; each zone
-// they name described, from the zone database or, for a name it does not
-// know, as the event described it; and each event of it under uid, stamped
-// now. False where the components cannot be written.
+// ical_event_text writes components as an event's text: in a calendar of
+// its own, written afresh, as the app keeps only the events of what it is
+// given and a stored calendar's own properties may be ones the encoder
+// refuses, as two PRODIDs; each zone they name described, from the zone
+// database or, for a name it does not know, as the event described it; and
+// each event of it under uid, stamped now. False where the components
+// cannot be written, or hold a rule longer than any the editor reads
+// (ical_rule_maximum), as the event could not then be read back.
 func ical_event_text(event *ical_event, components []*ical_block, uid string) (string, bool) {
 	now := time.Now()
 	root := ical.NewComponent(ical.CompCalendar)
-	if event != nil {
-		for name, props := range event.calendar.Props {
-			root.Props[name] = append([]ical.Prop{}, props...)
-		}
-	}
-	if root.Props.Get(ical.PropVersion) == nil {
-		ical_raw(root, ical.PropVersion, "2.0")
-	}
-	if root.Props.Get(ical.PropProductID) == nil {
-		ical_raw(root, ical.PropProductID, "-//Mochisoft//Mochi//EN")
-	}
+	ical_raw(root, ical.PropVersion, "2.0")
+	ical_raw(root, ical.PropProductID, "-//Mochisoft//Mochi//EN")
 	var named []string
 	seen := map[string]bool{}
+	long := false
 	var walk func(block *ical_block)
 	walk = func(block *ical_block) {
 		for _, line := range block.properties {
+			if line.name == "RRULE" && len(line.value) > ical_rule_maximum {
+				long = true
+			}
 			for _, zone := range line.parameters["TZID"] {
 				if zone != "" && !seen[zone] {
 					seen[zone] = true
@@ -2671,6 +2675,9 @@ func ical_event_text(event *ical_event, components []*ical_block, uid string) (s
 	}
 	for _, block := range components {
 		walk(block)
+	}
+	if long {
+		return "", false
 	}
 	for _, zone := range named {
 		if described, err := ical_timezone(zone, now); err == nil {
@@ -2741,13 +2748,20 @@ func ical_given_of(given string) *string {
 }
 
 // ical_form_valid reads a draft a builtin is given, false where it is not
-// one or names a day that is not YYYY-MM-DD.
+// one, names a day that is not YYYY-MM-DD, or a rule longer than any the
+// editor reads (ical_rule_maximum).
 func ical_form_valid(value sl.Value) (*ical_form, bool) {
 	form, ok := ical_form_read(sl_decode(value))
-	if !ok || !ical_day_written.MatchString(form.Start) || !ical_day_written.MatchString(form.Finish) {
+	if !ok || !ical_day_written.MatchString(form.Start) || !ical_day_written.MatchString(form.Finish) || len(form.Repeat.Rule) > ical_rule_maximum {
 		return nil, false
 	}
 	return form, true
+}
+
+// ical_ended is the error a builtin answers once its call's context has
+// ended, its work cut short by it: nil while it has not.
+func ical_ended(budget *ical_budget) error {
+	return budget.context.Err()
 }
 
 // ical_scope_valid is whether a scope is one of the three.
@@ -2769,8 +2783,10 @@ func ical_scope_valid(scope string) bool {
 // form names. With copy, "one" or "all" (True for "all"), the form a copy
 // of the occurrence alone or of the whole series opens on; with form as
 // well, the editor's unsaved form, what that copies as. {"error":
-// "invalid"} for text that does not parse or holds no event, {"error":
-// "unmovable"} for a copy of a series moved where its rule cannot carry it.
+// "invalid"} for text that does not parse or holds no event, or a rule
+// longer than 1,024 characters, {"error": "unmovable"} for a copy of a
+// series moved where its rule cannot carry it. It fails once its call's
+// time is up.
 func api_ical_draft(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var text, zone, calendar, given string
 	var occurrence int64
@@ -2806,14 +2822,22 @@ func api_ical_draft(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 			return sl_encode(ical_answer_invalid), nil
 		}
 	}
-	draft, err := ical_open(event.components, event.recurring, calendar, occurrence, ical_given_of(given), ruling, scope, unsaved, ical_zone_or(t, zone))
+	budget := ical_budget_of(starlark_context(t))
+	draft, err := ical_open(budget, event.components, event.recurring, calendar, occurrence, ical_given_of(given), ruling, scope, unsaved, ical_zone_or(t, zone))
+	if ended := ical_ended(budget); ended != nil {
+		return nil, ended
+	}
 	if err != nil {
 		return ical_answer_refused(err), nil
 	}
 	if draft == nil {
 		return sl_encode(ical_answer_invalid), nil
 	}
-	return sl_encode(draft.tree()), nil
+	tree, ok := draft.tree()
+	if !ok {
+		return sl_encode(ical_answer_invalid), nil
+	}
+	return sl_encode(tree), nil
 }
 
 // mochi.ical.save(ics, draft, zone, scope="all", occurrence=0, given="", governing=None, calendar="") -> dict:
@@ -2832,8 +2856,9 @@ func api_ical_draft(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 // series "draft", the form the editor goes on as. A new event answers
 // {"ics", "start"}. Each text is a whole calendar, each event of it under
 // the event's UID, a new one for a new event, and stamped now.
-// {"error": "invalid"} for input it cannot read, {"error": "unmovable"} for a
-// move of a series its rule cannot carry.
+// {"error": "invalid"} for input it cannot read, a rule longer than 1,024
+// characters among it, {"error": "unmovable"} for a move of a series its
+// rule cannot carry. It fails once its call's time is up.
 func api_ical_save(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var text, zone, scope, given, calendar string
 	var occurrence int64
@@ -2862,7 +2887,11 @@ func api_ical_save(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tupl
 	if !ok {
 		return sl_encode(ical_answer_invalid), nil
 	}
-	saving, err := ical_save(event.components, event.recurring, calendar, draft, scope, occurrence, ical_given_of(given), ruling, ical_zone_or(t, zone))
+	budget := ical_budget_of(starlark_context(t))
+	saving, err := ical_save(budget, event.components, event.recurring, calendar, draft, scope, occurrence, ical_given_of(given), ruling, ical_zone_or(t, zone))
+	if ended := ical_ended(budget); ended != nil {
+		return nil, ended
+	}
 	if err != nil {
 		return ical_answer_refused(err), nil
 	}
@@ -2879,7 +2908,11 @@ func api_ical_save(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tupl
 		out["override"] = *saving.override
 	}
 	if saving.next != nil {
-		out["draft"] = saving.next.tree()
+		next, ok := saving.next.tree()
+		if !ok {
+			return sl_encode(ical_answer_invalid), nil
+		}
+		out["draft"] = next
 	}
 	return sl_encode(out), nil
 }
@@ -2935,7 +2968,8 @@ func ical_texts(event *ical_event, write *ical_write) (map[string]any, bool) {
 // {"series", "single"} for one occurrence taken to another calendar; or
 // {"create"}, the new event a copy is. Texts as for mochi.ical.save.
 // {"error": "invalid"} for input it cannot read or an event with no master,
-// {"error": "unmovable"} for a move of a series its rule cannot carry.
+// {"error": "unmovable"} for a move of a series its rule cannot carry. It
+// fails once its call's time is up.
 func api_ical_move(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var text, zone, scope, calendar string
 	var drop, instance sl.Value
@@ -2956,7 +2990,11 @@ func api_ical_move(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tupl
 	if !ok {
 		return sl_encode(ical_answer_invalid), nil
 	}
-	write, err := ical_move(event.components, event.recurring, dropped, listed, scope, calendar, copied, zones, ical_zone_or(t, zone))
+	budget := ical_budget_of(starlark_context(t))
+	write, err := ical_move(budget, event.components, event.recurring, dropped, listed, scope, calendar, copied, zones, ical_zone_or(t, zone))
+	if ended := ical_ended(budget); ended != nil {
+		return nil, ended
+	}
 	if err != nil {
 		return ical_answer_refused(err), nil
 	}
@@ -2975,7 +3013,8 @@ func api_ical_move(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tupl
 // the series with the occurrence excluded for scope "one", or cut before it
 // for "following"; {"ics": ""} where nothing is left: for "all", an event
 // that does not repeat, or a cut at its first occurrence. zone and given as
-// for mochi.ical.draft. {"error": "invalid"} for input it cannot read.
+// for mochi.ical.draft. {"error": "invalid"} for input it cannot read. It
+// fails once its call's time is up.
 func api_ical_remove(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var text, zone, scope, given string
 	var occurrence int64
@@ -2989,7 +3028,11 @@ func api_ical_remove(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	if !ok {
 		return sl_encode(ical_answer_invalid), nil
 	}
-	components, whole := ical_remove(event.components, event.recurring, scope, occurrence, ical_given_of(given), ical_zone_or(t, zone))
+	budget := ical_budget_of(starlark_context(t))
+	components, whole := ical_remove(budget, event.components, event.recurring, scope, occurrence, ical_given_of(given), ical_zone_or(t, zone))
+	if ended := ical_ended(budget); ended != nil {
+		return nil, ended
+	}
 	if whole {
 		return sl_encode(map[string]any{"ics": ""}), nil
 	}

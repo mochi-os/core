@@ -10,8 +10,10 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/emersion/go-ical"
@@ -217,6 +219,226 @@ func ical_standard(zone *ical.Component) (int, bool) {
 	return ical_seconds(first.Props.Get("TZOFFSETTO").Value)
 }
 
+// ical_ruled maps each daylight-saving rule a zone ical_windows names keeps
+// now (ical_rules) to one of those zones (ical_ruled_build); built the first
+// time a calendar defines a zone the database does not know, and again once
+// it is an hour old, as go-ical reads the zone database afresh.
+var ical_ruled struct {
+	sync.Mutex
+	zones map[string]string
+	built time.Time
+}
+
+// ical_changeover is how a zone keeping a yearly rule changes to standard time
+// (kind STANDARD) or to daylight saving time (DAYLIGHT): the offsets either
+// side, and the month (BYMONTH), weekday (BYDAY, without a plus) and clock
+// time, HHMMSS read before the change, it falls on.
+type ical_changeover struct {
+	kind          string
+	before, after int
+	month, day    string
+	clock         string
+}
+
+// at is the instant a change falls on in year, false where it does not fall
+// in it, or its month, weekday or clock time is not one this reads: a single
+// month, a weekday with its place in the month, the first to the fifth or
+// the last to the fifth from last, and HHMMSS.
+func (c ical_changeover) at(year int) (int64, bool) {
+	month, err := strconv.Atoi(c.month)
+	if err != nil || month < 1 || month > 12 || len(c.clock) != 6 {
+		return 0, false
+	}
+	clock, err := strconv.Atoi(c.clock)
+	if err != nil || clock < 0 {
+		return 0, false
+	}
+	found := ical_byday_signed.FindStringSubmatch(c.day)
+	if found == nil || found[1] == "" {
+		return 0, false
+	}
+	place, err := strconv.Atoi(found[1])
+	if err != nil || place == 0 || place > 5 || place < -5 {
+		return 0, false
+	}
+	weekday := 0
+	for i, name := range ical_weekdays {
+		if name == found[2] {
+			weekday = i
+		}
+	}
+	first := time.Date(year, time.Month(month), 1, 0, 0, 0, 0, time.UTC)
+	last := first.AddDate(0, 1, -1)
+	day := 1 + (weekday-int(first.Weekday())+7)%7 + 7*(place-1)
+	if place < 0 {
+		day = last.Day() - (int(last.Weekday())-weekday+7)%7 + 7*(place+1)
+	}
+	if day < 1 || day > last.Day() {
+		return 0, false
+	}
+	local := time.Date(year, time.Month(month), day, clock/10000, clock/100%100, clock%100, 0, time.UTC)
+	return local.Unix() - int64(c.before), true
+}
+
+// ical_changeovers is the changes a zone keeping a yearly rule makes.
+type ical_changeovers []ical_changeover
+
+// text is changes as text that two zones keeping the same rule give alike.
+func (c ical_changeovers) text() string {
+	words := make([]string, len(c))
+	for i, change := range c {
+		words[i] = fmt.Sprintf("%s %d %d %s %s %s", change.kind, change.before, change.after, change.month, change.day, change.clock)
+	}
+	return strings.Join(words, ";")
+}
+
+// kept is how many years in a row, back from the one before now's, a zone
+// changed as changes do, at their instants and to their offsets, and in no
+// other way; counted until the first year it did not, or 1970.
+func (c ical_changeovers) kept(loc *time.Location, now time.Time) int {
+	kept := 0
+	for year := now.Year() - 1; year >= 1970; year-- {
+		from := time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC)
+		found := ical_transitions(loc, from, from.AddDate(1, 0, 0))
+		if len(found) != len(c) {
+			return kept
+		}
+		want := map[int64][2]int{}
+		for _, change := range c {
+			at, ok := change.at(year)
+			if !ok {
+				return kept
+			}
+			want[at] = [2]int{change.before, change.after}
+		}
+		for _, t := range found {
+			if offsets, ok := want[t.at.Unix()]; !ok || offsets != [2]int{t.from, t.to} {
+				return kept
+			}
+		}
+		kept++
+	}
+	return kept
+}
+
+// ical_rules is the rule a VTIMEZONE keeps now: for its STANDARD and its
+// DAYLIGHT part, the change it makes, read from the part of each kind whose
+// yearly rule is still in force at now, the latest where several are. False
+// for a zone without both, or whose changes no yearly rule describes.
+func ical_rules(zone *ical.Component, now time.Time) (ical_changeovers, bool) {
+	today := now.UTC().Format("20060102")
+	var changes ical_changeovers
+	for _, kind := range []string{ical.CompTimezoneStandard, ical.CompTimezoneDaylight} {
+		var chosen *ical.Component
+		var fields map[string]string
+		begins := ""
+		for _, part := range zone.Children {
+			rule := part.Props.Get(ical.PropRecurrenceRule)
+			start := part.Props.Get(ical.PropDateTimeStart)
+			if part.Name != kind || rule == nil || start == nil {
+				continue
+			}
+			read := map[string]string{}
+			for _, item := range strings.Split(rule.Value, ";") {
+				name, value, _ := strings.Cut(item, "=")
+				read[strings.ToUpper(strings.TrimSpace(name))] = strings.ToUpper(strings.TrimSpace(value))
+			}
+			if until := read["UNTIL"]; until != "" && (len(until) < 8 || until[:8] < today) {
+				continue
+			}
+			if read["FREQ"] != "YEARLY" || read["BYMONTH"] == "" || read["BYDAY"] == "" {
+				continue
+			}
+			if chosen == nil || start.Value > begins {
+				chosen, fields, begins = part, read, start.Value
+			}
+		}
+		if chosen == nil || len(begins) < 15 || begins[8] != 'T' {
+			return nil, false
+		}
+		from := chosen.Props.Get(ical.PropTimezoneOffsetFrom)
+		to := chosen.Props.Get(ical.PropTimezoneOffsetTo)
+		if from == nil || to == nil {
+			return nil, false
+		}
+		before, ok := ical_seconds(from.Value)
+		after, fine := ical_seconds(to.Value)
+		if !ok || !fine {
+			return nil, false
+		}
+		changes = append(changes, ical_changeover{kind: kind, before: before, after: after, month: fields["BYMONTH"], day: strings.TrimPrefix(fields["BYDAY"], "+"), clock: begins[9:15]})
+	}
+	return changes, true
+}
+
+// ical_ruled_build maps each rule a zone ical_windows names keeps at now to
+// the zone that kept it the most years before (ical_changeovers.kept), whose
+// times before then read as the rule's for longest; and where several kept
+// it as long, to the one the first Windows name names, as Windows lists
+// Sydney before Hobart and New York before Indianapolis.
+func ical_ruled_build(now time.Time) map[string]string {
+	windows := map[string]string{}
+	for name, zone := range ical_windows {
+		if first, ok := windows[zone]; !ok || name < first {
+			windows[zone] = name
+		}
+	}
+	type candidate struct {
+		zone, windows string
+		changes       ical_changeovers
+		kept          int
+	}
+	groups := map[string][]candidate{}
+	for zone, name := range windows {
+		block, err := ical_timezone(zone, now)
+		if err != nil {
+			continue
+		}
+		if changes, ok := ical_rules(block, now); ok {
+			key := changes.text()
+			groups[key] = append(groups[key], candidate{zone: zone, windows: name, changes: changes})
+		}
+	}
+	zones := map[string]string{}
+	for key, group := range groups {
+		best := 0
+		for i := range group {
+			if len(group) > 1 {
+				if loc, err := time.LoadLocation(group[i].zone); err == nil {
+					group[i].kept = group[i].changes.kept(loc, now)
+				}
+			}
+			if i > 0 && (group[i].kept > group[best].kept || group[i].kept == group[best].kept && group[i].windows < group[best].windows) {
+				best = i
+			}
+		}
+		zones[key] = group[best].zone
+	}
+	return zones
+}
+
+// ical_matched is the zone the database knows that keeps the daylight-saving
+// rule a VTIMEZONE keeps now, among the zones ical_windows names, which hold
+// every rule Windows offers (ical_ruled); false for one keeping a rule none
+// of them does, or none at all.
+func ical_matched(zone *ical.Component) (string, bool) {
+	now := time.Now()
+	changes, ok := ical_rules(zone, now)
+	if !ok {
+		return "", false
+	}
+	ical_ruled.Lock()
+	defer ical_ruled.Unlock()
+	if ical_ruled.zones == nil || now.Sub(ical_ruled.built) > time.Hour {
+		ical_ruled.zones, ical_ruled.built = ical_ruled_build(now), now
+	}
+	name, found := ical_ruled.zones[changes.text()]
+	return name, found
+}
+
+// ical_matcher is ical_matched, as ical_resolve asks it, which a test counts.
+var ical_matcher = ical_matched
+
 // ical_loadable reports whether the zone database knows a TZID, in whatever
 // case, answered from the zones the times read have loaded, and without a
 // lookup for a name no zone source holds.
@@ -230,8 +452,9 @@ func ical_loadable(name string) bool {
 
 // mochi.ical.resolve(text) -> string | None: The text with every zone name the
 // zone database cannot load replaced as the times are read: a Windows zone name
-// by its IANA zone, any other name the text defines by its times in UTC at that
-// zone's standard offset. The text as given when no name needs replacing; None
+// by its IANA zone, a name the text defines with the daylight-saving rule of a
+// zone the database knows by that zone, any other name the text defines by its
+// times in UTC at that zone's standard offset. The text as given when no name needs replacing; None
 // when it does not parse. For handing a client times it can read: the stored
 // text keeps the names it was written with.
 func api_ical_resolve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
@@ -259,9 +482,11 @@ func api_ical_resolve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 
 // ical_resolve returns the calendar with every TZID the zone database cannot
 // load replaced, for reading its times: a Windows zone name by its IANA zone,
-// and any other name by the fixed offset the calendar's own VTIMEZONE gives
-// it, its local times written in UTC instead, so the event keeps its place
-// with its daylight-saving shifts approximated. A name with neither is left,
+// a name the calendar's own VTIMEZONE defines with a daylight-saving rule a
+// zone the database knows keeps now by that zone (ical_matched), and any
+// other name by the fixed offset that VTIMEZONE gives it, its local times
+// written in UTC instead, so the event keeps its place with its
+// daylight-saving shifts approximated. A name with neither is left,
 // and its event is refused as before. Each name is looked up once, and a name
 // no zone source holds costs no lookup, so every name is judged whatever the
 // count or order of the others. The calendar passed in is not changed: when
@@ -274,6 +499,7 @@ func ical_resolve(cal *ical.Calendar) *ical.Calendar {
 		return cal
 	}
 	offsets := map[string]int{}
+	defined := map[string]*ical.Component{}
 	for _, child := range cal.Children {
 		if child.Name != ical.CompTimezone {
 			continue
@@ -286,8 +512,14 @@ func ical_resolve(cal *ical.Calendar) *ical.Calendar {
 			// The TZID property is text, so a comma in it is escaped; the
 			// parameters naming it carry it quoted instead.
 			offsets[ical_unescape(zone.Value)] = offset
+			defined[ical_unescape(zone.Value)] = child
 		}
 	}
+	// A name the text defines with the daylight-saving rule a zone the
+	// database knows keeps now reads as that zone, which keeps its changes,
+	// where the offset alone would read summer times an hour out; matched
+	// only for a name no zone source loads.
+	matched := map[string]string{}
 	known := map[string]bool{}
 	replace := false
 	var scan func(comp *ical.Component)
@@ -310,8 +542,15 @@ func ical_resolve(cal *ical.Calendar) *ical.Calendar {
 					continue
 				}
 				_, windows := ical_windows[name]
-				_, defined := offsets[name]
-				if windows || defined {
+				_, offset := offsets[name]
+				if child, ok := defined[name]; ok && !windows {
+					if _, done := matched[name]; !done {
+						// Empty where none keeps its rule, so a name is
+						// matched once however many properties name it.
+						matched[name], _ = ical_matcher(child)
+					}
+				}
+				if windows || offset {
 					replace = true
 				}
 			}
@@ -339,6 +578,10 @@ func ical_resolve(cal *ical.Calendar) *ical.Calendar {
 					continue
 				}
 				if zone, ok := ical_windows[name]; ok {
+					prop.Params.Set(ical.ParamTimezoneID, zone)
+					continue
+				}
+				if zone := matched[name]; zone != "" {
 					prop.Params.Set(ical.ParamTimezoneID, zone)
 					continue
 				}

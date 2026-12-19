@@ -388,7 +388,7 @@ func ical_repeating(instance *ical_listed, components []*ical_block, timezone st
 // which keeps the start, has none. The draft moves by as much as the
 // occurrence did, so a whole series shifts rather than jumping onto the
 // occurrence, and takes the new length.
-func ical_to_time(instance *ical_listed, start, finish int64, reading *ical_row, scope, timezone string) ical_change {
+func ical_to_time(budget *ical_budget, instance *ical_listed, start, finish int64, reading *ical_row, scope, timezone string) ical_change {
 	var row *ical_row
 	if reading != nil {
 		within := *reading
@@ -444,7 +444,7 @@ func ical_to_time(instance *ical_listed, start, finish int64, reading *ical_row,
 			if instance.exception {
 				placed = slot
 			}
-			return ical_dropped(draft, opened, start, length, row, placed)
+			return ical_dropped(budget, draft, opened, start, length, row, placed)
 		}
 		// The draft starts at the occurrence dragged, which lands where it
 		// was dropped, or at the first of a series moved whole, which moves
@@ -464,7 +464,7 @@ func ical_to_time(instance *ical_listed, start, finish int64, reading *ical_row,
 			lands := ical_day_in(at, written)
 			days := ical_between(draft.Start, lands)
 			minutes := slot.Minutes
-			carried := ical_carry(draft, slot.Day, ical_add(slot.Day, days), &minutes)
+			carried := ical_carry(budget, draft, slot.Day, ical_add(slot.Day, days), &minutes)
 			if carried.Carried != nil {
 				// The days its rule carries the start further than the drag.
 				further := ical_between(ical_add(draft.Start, days), carried.Start)
@@ -491,7 +491,7 @@ func ical_to_time(instance *ical_listed, start, finish int64, reading *ical_row,
 
 // ical_to_day (toDay) is what a chip dragged onto another day in the month
 // and multiweek views makes of the draft.
-func ical_to_day(instance *ical_listed, day, scope string, components []*ical_block, zones bool, timezone string) ical_change {
+func ical_to_day(budget *ical_budget, instance *ical_listed, day, scope string, components []*ical_block, zones bool, timezone string) ical_change {
 	drawn := func(seconds int64, own string) string { return ical_drawn_day(seconds, own, zones, timezone) }
 	single := ical_alone(instance, scope)
 	// A series' occurrences move on the clock it repeats on, the one dragged
@@ -540,13 +540,13 @@ func ical_to_day(instance *ical_listed, day, scope string, components []*ical_bl
 		// A series moves its start by days, a monthly or yearly one's by the
 		// months and day of the month its rule carries it (carriedDraft).
 		minutes := slot.Minutes
-		return ical_carry(draft, slot.Day, ical_add(slot.Day, shift), &minutes)
+		return ical_carry(budget, draft, slot.Day, ical_add(slot.Day, shift), &minutes)
 	}
 }
 
 // ical_to_allday (toAllday) is what a block dragged into the all-day band
 // makes of the draft: all-day on that day, covering as many days as it did.
-func ical_to_allday(instance *ical_listed, day, scope string, zones bool, timezone string) ical_change {
+func ical_to_allday(budget *ical_budget, instance *ical_listed, day, scope string, zones bool, timezone string) ical_change {
 	drawn := func(seconds int64, own string) string { return ical_drawn_day(seconds, own, zones, timezone) }
 	alone := ical_alone(instance, scope)
 	// An override dragged for its series leaves the series as many days long
@@ -582,7 +582,7 @@ func ical_to_allday(instance *ical_listed, day, scope string, zones bool, timezo
 			lands = ical_add(slot.Day, ical_between(covered, day))
 		}
 		minutes := slot.Minutes
-		carried := ical_carry(draft, slot.Day, lands, &minutes)
+		carried := ical_carry(budget, draft, slot.Day, lands, &minutes)
 		out := draft.copy()
 		if carried.Carried != nil {
 			out.Carried = carried.Carried
@@ -606,27 +606,27 @@ func ical_to_calendar(draft, _ *ical_form, _ *ical_slot) *ical_form {
 // dragged as the listing gave it, calendar the one it was dropped on, ""
 // for its own, and zones whether the views draw each event in its own zone.
 // Nil where nothing is written: an event with no master. ical_unmovable for
-// a move the series' rule cannot carry.
-func ical_move(components []*ical_block, recurring bool, drop *ical_drop, instance *ical_listed, scope, calendar string, copied, zones bool, timezone string) (*ical_write, error) {
+// a move the series' rule cannot carry. Its walks spend budget.
+func ical_move(budget *ical_budget, components []*ical_block, recurring bool, drop *ical_drop, instance *ical_listed, scope, calendar string, copied, zones bool, timezone string) (*ical_write, error) {
 	return ical_guard(func() *ical_write {
 		var change ical_change
 		switch drop.kind {
 		case "time":
-			change = ical_to_time(instance, drop.start, drop.finish, drop.reading, scope, timezone)
+			change = ical_to_time(budget, instance, drop.start, drop.finish, drop.reading, scope, timezone)
 		case "day":
-			change = ical_to_day(instance, drop.day, scope, components, zones, timezone)
+			change = ical_to_day(budget, instance, drop.day, scope, components, zones, timezone)
 		case "allday":
-			change = ical_to_allday(instance, drop.day, scope, zones, timezone)
+			change = ical_to_allday(budget, instance, drop.day, scope, zones, timezone)
 		default:
 			change = ical_to_calendar
 		}
-		return ical_perform(components, recurring, instance, scope, change, calendar, copied, timezone)
+		return ical_perform(budget, components, recurring, instance, scope, change, calendar, copied, timezone)
 	})
 }
 
 // ical_perform (perform) writes a move of instance, of scope, the change
 // making the draft it moves to.
-func ical_perform(components []*ical_block, recurring bool, instance *ical_listed, scope string, change ical_change, calendar string, copied bool, zone string) *ical_write {
+func ical_perform(budget *ical_budget, components []*ical_block, recurring bool, instance *ical_listed, scope string, change ical_change, calendar string, copied bool, zone string) *ical_write {
 	master := ical_master(components)
 	if master == nil {
 		return nil
@@ -692,7 +692,7 @@ func ical_perform(components []*ical_block, recurring bool, instance *ical_liste
 			base = ical_occurrence(master, start, target, zone, given)
 		}
 		draft := change(base, opened, slot)
-		if split := ical_split(components, draft, start, zone, given, ruled); split != nil {
+		if split := ical_split(budget, components, draft, start, zone, given, ruled); split != nil {
 			return &ical_write{kind: "split", before: split.before, after: split.after, calendar: target, start: start}
 		}
 		scope = "all"
@@ -715,18 +715,18 @@ func ical_perform(components []*ical_block, recurring bool, instance *ical_liste
 	if copied {
 		// A copy of this occurrence alone, or of the whole series.
 		if scope == "all" && recurring {
-			return &ical_write{kind: "create", components: ical_edited(components, draft, "all", start, zone, nil, nil), calendar: target}
+			return &ical_write{kind: "create", components: ical_edited(budget, components, draft, "all", start, zone, nil, nil), calendar: target}
 		}
 		return &ical_write{kind: "create", components: []*ical_block{ical_single(draft, own)}, calendar: target}
 	}
 	// One occurrence of a series moved to another calendar leaves the series
 	// behind as an exception and becomes an event of its own there.
 	if ical_leaves(recurring, scope, instance.calendar, calendar) {
-		return ical_taken(components, start, draft, target, zone, given, ruled)
+		return ical_taken(budget, components, start, draft, target, zone, given, ruled)
 	}
 	written := []*ical_block{ical_compose(draft, own)}
 	if recurring {
-		written = ical_edited(components, draft, scope, start, zone, given, ruled)
+		written = ical_edited(budget, components, draft, scope, start, zone, given, ruled)
 	}
 	return &ical_write{kind: "update", components: written, calendar: target}
 }
@@ -737,9 +737,9 @@ func ical_perform(components []*ical_block, recurring bool, instance *ical_liste
 // from the occurrence's own override, else from the override for this and
 // future occurrences governing it, else from the master. Nil without a
 // master.
-func ical_taken(components []*ical_block, start int64, draft *ical_form, target, zone string, given *string, governing *ical_ruler) *ical_write {
+func ical_taken(budget *ical_budget, components []*ical_block, start int64, draft *ical_form, target, zone string, given *string, governing *ical_ruler) *ical_write {
 	master := ical_master(components)
-	series := ical_deleted(components, start, zone, given)
+	series := ical_deleted(budget, components, start, zone, given)
 	if master == nil || series == nil {
 		return nil
 	}
@@ -771,14 +771,15 @@ type ical_saving struct {
 // given is what the listing gives the occurrence, governing the override
 // for this and future occurrences the form was opened from. Nil without an
 // event to write; ical_unmovable for a move the series' rule cannot carry.
-func ical_save(components []*ical_block, recurring bool, calendar string, draft *ical_form, scope string, occurrence int64, given *string, governing *ical_ruler, timezone string) (*ical_saving, error) {
+// Its walks spend budget.
+func ical_save(budget *ical_budget, components []*ical_block, recurring bool, calendar string, draft *ical_form, scope string, occurrence int64, given *string, governing *ical_ruler, timezone string) (*ical_saving, error) {
 	return ical_guard(func() *ical_saving {
 		start := ical_meant(components, recurring, occurrence, timezone)
 		// The form as "All events" leaves the occurrence it is open on, which
 		// the write may put elsewhere than the form did (savedDraft).
 		saved := draft
 		if recurring && scope == "all" {
-			saved = ical_continued(components, draft, start, timezone, given, governing)
+			saved = ical_continued(budget, components, draft, start, timezone, given, governing)
 		}
 		landing := "all"
 		if recurring {
@@ -790,7 +791,7 @@ func ical_save(components []*ical_block, recurring bool, calendar string, draft 
 		// starting where this one now falls. The first occurrence has nothing
 		// before it, so that is the whole series.
 		if recurring && scope == "following" && master != nil {
-			if split := ical_halved(components, draft, start, timezone, given, governing); split != nil {
+			if split := ical_halved(budget, components, draft, start, timezone, given, governing); split != nil {
 				return &ical_saving{write: &ical_write{kind: "split", before: split.before, after: split.after, calendar: draft.Calendar, start: start}, start: moved, opened: moved}
 			}
 			scope = "all"
@@ -798,7 +799,7 @@ func ical_save(components []*ical_block, recurring bool, calendar string, draft 
 		// One occurrence taken to another calendar leaves the series behind
 		// and becomes an event of its own there.
 		if ical_leaves(recurring, scope, calendar, draft.Calendar) {
-			taken := ical_taken(components, start, draft, draft.Calendar, timezone, given, governing)
+			taken := ical_taken(budget, components, start, draft, draft.Calendar, timezone, given, governing)
 			if taken == nil {
 				return nil
 			}
@@ -806,7 +807,7 @@ func ical_save(components []*ical_block, recurring bool, calendar string, draft 
 		}
 		written := []*ical_block{ical_compose(draft, master)}
 		if recurring {
-			written = ical_saved(components, draft, scope, start, timezone, given, governing)
+			written = ical_saved(budget, components, draft, scope, start, timezone, given, governing)
 		}
 		out := &ical_saving{write: &ical_write{kind: "update", components: written, calendar: draft.Calendar}, start: moved, opened: moved}
 		// The form goes on as reading the event again would give it: with
@@ -872,8 +873,9 @@ func ical_join(values []int64) string {
 // writes: the series with an exception for it ("one"), or cut before it
 // ("following"); nil, with whole true, where the whole event goes, as for
 // "all", an event that does not repeat, or a cut at its first occurrence.
-// Nil, with whole false, where there is no master to change.
-func ical_remove(components []*ical_block, recurring bool, scope string, occurrence int64, given *string, timezone string) ([]*ical_block, bool) {
+// Nil, with whole false, where there is no master to change. Its walks spend
+// budget.
+func ical_remove(budget *ical_budget, components []*ical_block, recurring bool, scope string, occurrence int64, given *string, timezone string) ([]*ical_block, bool) {
 	occurrence = ical_meant(components, recurring, occurrence, timezone)
 	var shortened []*ical_block
 	if scope == "following" && recurring {
@@ -885,15 +887,15 @@ func ical_remove(components []*ical_block, recurring bool, scope string, occurre
 	if shortened != nil {
 		return shortened, false
 	}
-	return ical_deleted(components, occurrence, timezone, given), false
+	return ical_deleted(budget, components, occurrence, timezone, given), false
 }
 
 // ical_open is the form an event opens on: the master's for occurrence 0,
 // else the occurrence's (openedDraft); for a copy, of scope "one" or "all",
 // the form the copy opens on, or with form, the editor's unsaved form, what
 // that copies as. Nil without a master; ical_unmovable where a copy of a
-// series moved is one its rule cannot carry.
-func ical_open(components []*ical_block, recurring bool, calendar string, occurrence int64, given *string, governing *ical_ruler, copied string, form *ical_form, timezone string) (*ical_form, error) {
+// series moved is one its rule cannot carry. Its walks spend budget.
+func ical_open(budget *ical_budget, components []*ical_block, recurring bool, calendar string, occurrence int64, given *string, governing *ical_ruler, copied string, form *ical_form, timezone string) (*ical_form, error) {
 	return ical_guard(func() *ical_form {
 		if copied != "" {
 			occurrence = ical_meant(components, recurring, occurrence, timezone)
@@ -901,9 +903,9 @@ func ical_open(components []*ical_block, recurring bool, calendar string, occurr
 				if ical_master(components) == nil {
 					return nil
 				}
-				return ical_duplicate(form, components, occurrence, timezone, copied, recurring, given)
+				return ical_duplicate(budget, form, components, occurrence, timezone, copied, recurring, given)
 			}
-			return ical_copied(components, occurrence, calendar, timezone, copied, given)
+			return ical_copied(components, occurrence, calendar, timezone, copied, given, governing)
 		}
 		if occurrence == 0 {
 			master := ical_master(components)

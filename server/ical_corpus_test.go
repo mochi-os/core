@@ -10,6 +10,7 @@ import (
 	"archive/zip"
 	"bufio"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -124,7 +125,7 @@ func ical_corpus_zone(t *testing.T) {
 	previous, loader := ical_fallback, ical_loader
 	t.Cleanup(func() {
 		ical_fallback, ical_loader = previous, loader
-		ical_locations.Clear()
+		ical_forget()
 	})
 	archive, err := zip.OpenReader(filepath.Join(runtime.GOROOT(), "lib", "time", "zoneinfo.zip"))
 	if err != nil {
@@ -151,7 +152,7 @@ func ical_corpus_zone(t *testing.T) {
 			}
 			return time.LoadLocationFromTZData(name, data)
 		}
-		ical_locations.Clear()
+		ical_forget()
 	}
 	recorded, err := ical_loader("America/Mexico_City")
 	if err != nil {
@@ -267,7 +268,16 @@ func ical_corpus_form(form *ical_form) any {
 	if form == nil {
 		return nil
 	}
-	return form.tree()
+	tree, ok := form.tree()
+	if !ok {
+		panic("a draft that cannot be written")
+	}
+	return tree
+}
+
+// ical_corpus_budget is the budget of one recorded call, as a builtin's.
+func ical_corpus_budget() *ical_budget {
+	return ical_budget_of(context.Background())
 }
 
 func ical_corpus_halves(halves *ical_halves) any {
@@ -280,40 +290,40 @@ func ical_corpus_halves(halves *ical_halves) any {
 // ical_corpus_calls is each lib/ical.ts export the corpus replays, by name.
 var ical_corpus_calls = map[string]func(a ical_corpus_arguments) any{
 	"following": func(a ical_corpus_arguments) any {
-		return ical_following(a.block(0), a.integer(1), a.text(2), a.text(3))
+		return ical_following(ical_corpus_budget(), a.block(0), a.integer(1), a.text(2), a.text(3))
 	},
 	"openedDraft": func(a ical_corpus_arguments) any {
 		return ical_corpus_form(ical_opened(a.blocks(0), a.integer(1), a.text(2), a.text(3), a.boolean(4), a.optional(5), a.governing(6)))
 	},
 	"editedComponents": func(a ical_corpus_arguments) any {
-		return ical_corpus_trees(ical_edited(a.blocks(0), a.form(1), a.text(2), a.integer(3), a.text(4), a.optional(5), a.governing(6)))
+		return ical_corpus_trees(ical_edited(ical_corpus_budget(), a.blocks(0), a.form(1), a.text(2), a.integer(3), a.text(4), a.optional(5), a.governing(6)))
 	},
 	"masterComponent": func(a ical_corpus_arguments) any {
 		return ical_corpus_tree(ical_master(a.blocks(0)))
 	},
 	"savedComponents": func(a ical_corpus_arguments) any {
-		return ical_corpus_trees(ical_saved(a.blocks(0), a.form(1), a.text(2), a.integer(3), a.text(4), a.optional(5), a.governing(6)))
+		return ical_corpus_trees(ical_saved(ical_corpus_budget(), a.blocks(0), a.form(1), a.text(2), a.integer(3), a.text(4), a.optional(5), a.governing(6)))
 	},
 	"savedSplit": func(a ical_corpus_arguments) any {
-		return ical_corpus_halves(ical_halved(a.blocks(0), a.form(1), a.integer(2), a.text(3), a.optional(4), a.governing(5)))
+		return ical_corpus_halves(ical_halved(ical_corpus_budget(), a.blocks(0), a.form(1), a.integer(2), a.text(3), a.optional(4), a.governing(5)))
 	},
 	"savedDraft": func(a ical_corpus_arguments) any {
-		return ical_corpus_form(ical_continued(a.blocks(0), a.form(1), a.integer(2), a.text(3), a.optional(4), a.governing(5)))
+		return ical_corpus_form(ical_continued(ical_corpus_budget(), a.blocks(0), a.form(1), a.integer(2), a.text(3), a.optional(4), a.governing(5)))
 	},
 	"deletedOccurrence": func(a ical_corpus_arguments) any {
-		return ical_corpus_trees(ical_deleted(a.blocks(0), a.integer(1), a.text(2), a.optional(3)))
+		return ical_corpus_trees(ical_deleted(ical_corpus_budget(), a.blocks(0), a.integer(1), a.text(2), a.optional(3)))
 	},
 	"splitSeries": func(a ical_corpus_arguments) any {
-		return ical_corpus_halves(ical_split(a.blocks(0), a.form(1), a.integer(2), a.text(3), a.optional(4), a.governing(5)))
+		return ical_corpus_halves(ical_split(ical_corpus_budget(), a.blocks(0), a.form(1), a.integer(2), a.text(3), a.optional(4), a.governing(5)))
 	},
 	"formCopy": func(a ical_corpus_arguments) any {
-		return ical_corpus_form(ical_duplicate(a.form(0), a.blocks(1), a.integer(2), a.text(3), a.text(4), a.boolean(5), a.optional(6)))
+		return ical_corpus_form(ical_duplicate(ical_corpus_budget(), a.form(0), a.blocks(1), a.integer(2), a.text(3), a.text(4), a.boolean(5), a.optional(6)))
 	},
 	"truncatedSeries": func(a ical_corpus_arguments) any {
 		return ical_corpus_trees(ical_truncated(a.blocks(0), a.integer(1), a.text(2), a.optional(3)))
 	},
 	"copyDraft": func(a ical_corpus_arguments) any {
-		return ical_corpus_form(ical_copied(a.blocks(0), a.integer(1), a.text(2), a.text(3), a.text(4), a.optional(5)))
+		return ical_corpus_form(ical_copied(a.blocks(0), a.integer(1), a.text(2), a.text(3), a.text(4), a.optional(5), nil))
 	},
 	"savedGovernor": func(a ical_corpus_arguments) any {
 		occurrence, override, ok := ical_successor(a.blocks(0), a.blocks(1), a.form(2), a.integer(3), a.integer(4), a.text(5), a.optional(6), a.governing(7))
@@ -369,7 +379,7 @@ var ical_corpus_calls = map[string]func(a ical_corpus_arguments) any{
 		if a.at(3) != nil {
 			minutes = ical_number_of(a.integer(3))
 		}
-		return ical_corpus_form(ical_carry(a.form(0), a.text(1), a.text(2), minutes))
+		return ical_corpus_form(ical_carry(ical_corpus_budget(), a.form(0), a.text(1), a.text(2), minutes))
 	},
 	"repeatRule": func(a ical_corpus_arguments) any {
 		var repeat ical_repeat
@@ -389,7 +399,7 @@ var ical_corpus_calls = map[string]func(a ical_corpus_arguments) any{
 			minutes, _ := ical_integer_of(m["minutes"])
 			slot = &ical_slot{Day: m["day"].(string), Minutes: minutes}
 		}
-		return ical_corpus_form(ical_dropped(a.form(0), a.form(1), a.integer(2), a.integer(3), row, slot))
+		return ical_corpus_form(ical_dropped(ical_corpus_budget(), a.form(0), a.form(1), a.integer(2), a.integer(3), row, slot))
 	},
 	"ruleRepeat": func(a ical_corpus_arguments) any {
 		var start *int64
@@ -675,7 +685,7 @@ func TestIcalCorpusMoves(t *testing.T) {
 		zones, _ := record["zones"].(bool)
 		recorded, _ := record["writes"].([]any)
 		failure, _ := record["error"].(string)
-		write, err := ical_move(event.components, event.recurring, drop, instance, scope, calendar, copy, zones, timezone)
+		write, err := ical_move(ical_corpus_budget(), event.components, event.recurring, drop, instance, scope, calendar, copy, zones, timezone)
 		var problem string
 		switch {
 		case failure == "Unmovable":
@@ -728,7 +738,7 @@ func TestIcalCorpusEditor(t *testing.T) {
 		editing, _ := record["editing"].(map[string]any)
 		placed, _ := ical_integer_of(editing["start"])
 		recorded, _ := record["writes"].([]any)
-		saving, err := ical_save(event.components, event.recurring, event.calendar, draft, scope, occurrence, given, governing, timezone)
+		saving, err := ical_save(ical_corpus_budget(), event.components, event.recurring, event.calendar, draft, scope, occurrence, given, governing, timezone)
 		var problem string
 		switch {
 		case record["outcome"] == "refused":

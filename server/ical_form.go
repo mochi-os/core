@@ -13,6 +13,7 @@ import (
 	"math"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -324,14 +325,20 @@ func ical_form_read(value any) (*ical_form, bool) {
 }
 
 // tree is the draft as the dict ical_form_read reads, a whole number as an
-// integer.
-func (f *ical_form) tree() map[string]any {
-	text, _ := json.Marshal(f)
+// integer; false for one that cannot be written, as with a number that is
+// not finite.
+func (f *ical_form) tree() (map[string]any, bool) {
+	text, err := json.Marshal(f)
+	if err != nil {
+		return nil, false
+	}
 	decoder := json.NewDecoder(bytes.NewReader(text))
 	decoder.UseNumber()
 	var out map[string]any
-	_ = decoder.Decode(&out)
-	return ical_numbered(out).(map[string]any)
+	if err := decoder.Decode(&out); err != nil || out == nil {
+		return nil, false
+	}
+	return ical_numbered(out).(map[string]any), true
 }
 
 // ical_numbered is a decoded value with each number an integer where it is a
@@ -414,10 +421,16 @@ func ical_value(block *ical_block, name string) string {
 
 // ical_pad (pad) writes a number in at least two digits.
 func ical_pad(value int64) string {
-	if value < 10 {
-		return "0" + ical_string(float64(value))
+	// A whole number a float holds exactly is written as the float writes
+	// it, without the float's formatting.
+	written := strconv.FormatInt(value, 10)
+	if value <= -(1<<53) || value >= 1<<53 {
+		written = ical_string(float64(value))
 	}
-	return ical_string(float64(value))
+	if value < 10 {
+		return "0" + written
+	}
+	return written
 }
 
 // ical_date (dateValue) is a DATE value: 20260916.
@@ -740,7 +753,9 @@ func ical_minutes(trigger string) (float64, bool) {
 // ical_lead (alarmMinutes) is the minutes before the start an alarm fires,
 // where the reminder setting can say it: a duration relative to the start,
 // at or before it. An alarm relative to the end, after the start or at a
-// fixed time has none; the editor leaves it as it is.
+// fixed time has none; the editor leaves it as it is. Nor does one too far
+// before it to count, whose minutes are not finite, as a trigger of hundreds
+// of digits reads.
 func ical_lead(alarm *ical_block) (float64, bool) {
 	trigger := ical_property(alarm, "TRIGGER")
 	if trigger == nil {
@@ -752,7 +767,7 @@ func ical_lead(alarm *ical_block) (float64, bool) {
 		return 0, false
 	}
 	minutes, ok := ical_minutes(trigger.value)
-	if !ok || !(minutes >= 0) {
+	if !ok || !(minutes >= 0) || math.IsInf(minutes, 0) {
 		return 0, false
 	}
 	return minutes, true

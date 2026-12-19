@@ -12,7 +12,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/emersion/go-ical"
 )
 
 // The calendar editor's iCalendar work (ical_form.go, ical_series.go,
@@ -27,20 +30,37 @@ import (
 // browser's own.
 var ical_fallback = time.UTC
 
-// ical_locations caches each zone name's location, nil for a name that is
-// not a zone.
+// ical_locations caches the location of each zone name that loads. Names
+// come from drafts, drops, listings and stored events, any user's, so it
+// keeps none that does not load, none spelt otherwise than the zone
+// database spells it, though a name loads however its letters are cased,
+// and at most ical_locations_maximum, where the database holds a few
+// hundred.
 var ical_locations sync.Map
 
-// ical_loader reads a zone from the zone database.
-var ical_loader = time.LoadLocation
+// ical_locations_count is how many names ical_locations holds.
+var ical_locations_count atomic.Int64
+
+const ical_locations_maximum = 4096
+
+// ical_loader reads a zone from the zone database, as the listing reads the
+// zones an event names: go-ical's loader refuses a name no zone source holds
+// without looking for it, rather than reading the zone files, so a walk
+// asking for one at each of its steps is not held by them, and holds no
+// spelling of a name the file system alone finds, as Europe/./London.
+var ical_loader = ical.LoadLocation
 
 // ical_unloaded names the zones the zone database holds that the web's does
 // not, which it reads as no zone.
 var ical_unloaded = map[string]bool{"Factory": true, "Local": true}
 
+// ical_zone_longest is the longest name looked for, twice the zone
+// database's longest.
+const ical_zone_longest = 64
+
 // ical_location is the zone a name names, nil for none.
 func ical_location(zone string) *time.Location {
-	if zone == "" || ical_unloaded[zone] {
+	if zone == "" || len(zone) > ical_zone_longest || ical_unloaded[zone] {
 		return nil
 	}
 	if found, ok := ical_locations.Load(zone); ok {
@@ -48,10 +68,23 @@ func ical_location(zone string) *time.Location {
 	}
 	loc, err := ical_loader(zone)
 	if err != nil {
-		loc = nil
+		return nil
 	}
-	ical_locations.Store(zone, loc)
+	// Kept only as the zone database spells it: the loader reads a name in
+	// any case, and the spellings of one zone would otherwise fill the cache.
+	if loc.String() == zone && ical_locations_count.Load() < ical_locations_maximum {
+		if _, loaded := ical_locations.LoadOrStore(zone, loc); !loaded {
+			ical_locations_count.Add(1)
+		}
+	}
 	return loc
+}
+
+// ical_forget empties the zone cache, as a test does once it changes the
+// zone database read.
+func ical_forget() {
+	ical_locations.Clear()
+	ical_locations_count.Store(0)
 }
 
 // ical_in is the instant at seconds as zone's clock reads it.
@@ -87,6 +120,29 @@ func ical_ahead(seconds int64, zone string) int64 {
 // web's Date.UTC reads it: a month or day out of range carries into the
 // next, and a year from 0 to 99 is the twentieth century's.
 func ical_civil(day string) int64 {
+	// A day written YYYY-MM-DD, as days are written here, read without
+	// splitting it, as the general reading below reads it.
+	if len(day) == 10 && day[4] == '-' && day[7] == '-' {
+		digits := func(text string) (int, bool) {
+			value := 0
+			for i := 0; i < len(text); i++ {
+				if text[i] < '0' || text[i] > '9' {
+					return 0, false
+				}
+				value = value*10 + int(text[i]-'0')
+			}
+			return value, true
+		}
+		year, a := digits(day[:4])
+		month, b := digits(day[5:7])
+		date, c := digits(day[8:])
+		if a && b && c {
+			if year <= 99 {
+				year += 1900
+			}
+			return time.Date(year, time.Month(month), date, 0, 0, 0, 0, time.UTC).Unix()
+		}
+	}
 	parts := strings.Split(day, "-")
 	value := func(index int) int {
 		if index >= len(parts) {
@@ -416,6 +472,23 @@ var ical_radix = regexp.MustCompile(`^0([xX][0-9a-fA-F]+|[oO][0-7]+|[bB][01]+)$`
 // is 0, and text that is not a number is NaN.
 func ical_number(text string) float64 {
 	text = ical_trim(text)
+	// Digits alone, as the days and times a walk reads at each step are,
+	// read without the patterns below: fifteen or fewer are a whole number
+	// a float holds exactly, as ParseFloat reads them.
+	if len(text) > 0 && len(text) <= 15 {
+		whole := int64(0)
+		digits := true
+		for i := 0; i < len(text); i++ {
+			if text[i] < '0' || text[i] > '9' {
+				digits = false
+				break
+			}
+			whole = whole*10 + int64(text[i]-'0')
+		}
+		if digits {
+			return float64(whole)
+		}
+	}
 	switch text {
 	case "":
 		return 0

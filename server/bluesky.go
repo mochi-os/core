@@ -900,14 +900,27 @@ func bluesky_renew_oauth(ctx context.Context, l *linked) error {
 	if status < 200 || status > 299 {
 		return fmt.Errorf("the token refresh failed: %v", linked_failure(status, body))
 	}
+	// An answer that is not kept is ended where it brought a session, which
+	// nothing would use. Where it replaced the refresh token, the one held is
+	// spent and the account cannot renew again: a refusal. Otherwise the next
+	// renewal may be answered better.
+	reject := func(why string, refused bool) error {
+		if token.Access != "" {
+			bluesky_discard(l, map[string]any{"token": token.Access, "refresh": token.Refresh})
+		}
+		if refused || token.Refresh != "" && token.Refresh != refresh {
+			return fmt.Errorf("%w: %s", linked_signed_out, why)
+		}
+		return errors.New(why)
+	}
 	if token.Access == "" {
-		return fmt.Errorf("the token refresh answered no token")
+		return reject("the token refresh answered no token", false)
 	}
 	if token.Subject == "" {
-		return fmt.Errorf("the token refresh named no account")
+		return reject("the token refresh named no account", false)
 	}
 	if token.Subject != l.get("did") {
-		return fmt.Errorf("%w: the token refresh answered tokens for another account", linked_signed_out)
+		return reject("the token refresh answered tokens for another account", true)
 	}
 	return bluesky_keep(l, refresh, map[string]any{"token": token.Access, "refresh": token.Refresh, "expires": now() + token.Expires, "error": nil})
 }
@@ -972,12 +985,23 @@ func bluesky_forget(ctx context.Context, l *linked) {
 
 // === Requests ===
 
-// bluesky_authorize adds the session's credential: the DPoP token with its
-// proof for an OAuth session, the bearer for an app-password one.
+// bluesky_home reports whether an address is on the account's data server,
+// its port included, where every request of the account goes (bluesky_xrpc).
+func bluesky_home(l *linked, address *url.URL) bool {
+	pds, err := url.Parse(l.get("pds"))
+	return err == nil && pds.Host != "" && strings.EqualFold(address.Host, pds.Host)
+}
+
+// bluesky_authorize adds the session's credential to a request to the
+// account's data server: the DPoP token with its proof for an OAuth session,
+// the bearer for an app-password one.
 func bluesky_authorize(l *linked, request *http.Request, body []byte) error {
-	// No token yet, as at the sign-in: the request goes plain.
+	// No token yet, as at the sign-in, or a request to anywhere but the
+	// account's data server: the request goes plain. A copy that took up the
+	// session of a link made since may be sending again a request its old
+	// server was asked, and that server learns nothing of the new session.
 	token := l.get("token")
-	if token == "" {
+	if token == "" || !bluesky_home(l, request.URL) {
 		return nil
 	}
 	if l.data["oauth"] != true {
@@ -1026,7 +1050,14 @@ func bluesky_expired(status int, body []byte) bool {
 
 // bluesky_renew renews whichever session the account has, or takes up the
 // one its row holds where that is not the session of the access token the
-// refused request went with (sent).
+// refused request went with (sent). A session taken up is taken whole, with
+// the server it goes to and the authorization server that granted it: a
+// link since may name others, and the old ones are given nothing of it
+// (bluesky_authorize). A refusal is kept on the account before the slot is
+// let go, so a copy waiting behind the renewal refused reads it rather than
+// spending a refresh token and a sign-in the server has just refused; a
+// refusal kept before the copy read the row is tried again, as the server
+// may take the session now.
 func bluesky_renew(ctx context.Context, l *linked, sent string) error {
 	release, err := linked_hold(ctx, l)
 	if err != nil {
@@ -1037,14 +1068,60 @@ func bluesky_renew(ctx context.Context, l *linked, sent string) error {
 	if err != nil {
 		return err
 	}
-	bluesky_adopt(l, stored)
-	if token, _ := stored["token"].(string); token != "" && token != sent {
+	held, _ := stored["token"].(string)
+	if held != "" && held != sent {
+		bluesky_takeup(l, stored)
 		return nil
 	}
-	if l.value("oauth") == true {
-		return bluesky_renew_oauth(ctx, l)
+	if marked, _ := stored["error"].(string); marked != "" && marked != l.get("error") {
+		l.take(map[string]any{"error": marked})
+		return bluesky_marked(marked)
 	}
-	return bluesky_refresh_session(ctx, l)
+	spent, _ := stored["refresh"].(string)
+	bluesky_adopt(l, stored)
+	if l.value("oauth") == true {
+		err = bluesky_renew_oauth(ctx, l)
+	} else {
+		err = bluesky_refresh_session(ctx, l)
+	}
+	if !errors.Is(err, linked_signed_out) {
+		return err
+	}
+	// A link made while the renewal was under way, which may have ended the
+	// session the server then refused, holds another session: that is taken
+	// up instead, and the account is not marked.
+	if again, failure := linked_stored(l); failure == nil {
+		if token, _ := again["token"].(string); token != "" && token != held {
+			bluesky_takeup(l, again)
+			return nil
+		}
+	}
+	l.refused(held, spent, err)
+	return err
+}
+
+// bluesky_marked is the refusal kept on an account, as an error that is
+// linked_signed_out, saying what the server refused.
+func bluesky_marked(marked string) error {
+	reason := strings.TrimPrefix(strings.TrimPrefix(marked, linked_signed_out.Error()), ": ")
+	if reason == "" {
+		return linked_signed_out
+	}
+	return fmt.Errorf("%w: %s", linked_signed_out, reason)
+}
+
+// bluesky_takeup takes the account's row into the copy whole, the session
+// with the servers it goes to, but for the row's generation: a copy read
+// before the account was linked again keeps its own, so it still writes
+// nothing over the new link (save).
+func bluesky_takeup(l *linked, stored map[string]any) {
+	data := maps.Clone(stored)
+	if generation := l.get("generation"); generation != "" {
+		data["generation"] = generation
+	} else {
+		delete(data, "generation")
+	}
+	l.replace(data)
 }
 
 // bluesky_adopt takes into the copy the session the account's row holds: its
@@ -1057,16 +1134,21 @@ func bluesky_adopt(l *linked, stored map[string]any) {
 // bluesky_keep writes to the account's row what a renewal brought, only
 // where the row still holds the refresh token spent, and takes it into the
 // copy. A row holding another by now, the account linked again meanwhile,
-// keeps it, and the copy takes up that session instead, the one the renewal
-// brought being ended (bluesky_discard). Where the write fails, what the
-// renewal brought stays changed in the copy, for its next save to write.
+// keeps it, and the copy takes up the row whole instead, the session the
+// renewal brought being ended (bluesky_discard). Where the write fails, the
+// copy holds what the renewal brought for the rest of its call, though not
+// as changed: a later save writes without the refresh token's check, and
+// would write it over a session another copy renewed since. The row keeps
+// the token spent. A refresh token the server's answer left out is the one
+// spent, still good, and stays.
 func bluesky_keep(l *linked, spent string, changes map[string]any) error {
+	if changes["refresh"] == "" {
+		delete(changes, "refresh")
+	}
 	kept, err := db_user_brief(l.user, "user").account_data_swap(l.id, "refresh", spent, changes)
 	if err != nil {
 		warn("Linked bluesky account %s: keeping its renewed session failed: %v", l.id, err)
-		for key, value := range changes {
-			l.set(key, value)
-		}
+		l.take(changes)
 		return nil
 	}
 	if !kept {
@@ -1075,7 +1157,7 @@ func bluesky_keep(l *linked, spent string, changes map[string]any) error {
 		if err != nil {
 			return err
 		}
-		bluesky_adopt(l, stored)
+		bluesky_takeup(l, stored)
 		return nil
 	}
 	l.take(changes)

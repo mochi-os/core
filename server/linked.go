@@ -1535,13 +1535,13 @@ func (l *linked) request(ctx context.Context, method string, address string, hea
 			if err == nil {
 				continue
 			}
-			// A Matrix renewal keeps a refused sign-in on the account itself
-			// (matrix_renew). Elsewhere the account is marked here, and only
-			// while it still holds the credential refused: one linked again
-			// since, or renewed by another copy, holds one this copy never
-			// tried, and what the failed renewal left of this copy's is not
-			// written over it.
-			if l.kind != "matrix" && errors.Is(err, linked_signed_out) {
+			// A Matrix or Bluesky renewal keeps a refused sign-in on the
+			// account itself (matrix_renew, bluesky_renew). Elsewhere the
+			// account is marked here, and only while it still holds the
+			// credential refused: one linked again since, or renewed by
+			// another copy, holds one this copy never tried, and what the
+			// failed renewal left of this copy's is not written over it.
+			if l.kind != "matrix" && l.kind != "bluesky" && errors.Is(err, linked_signed_out) {
 				l.refused(token, refresh, err)
 			}
 			// A renewal that failed for a reason that may pass is the

@@ -493,6 +493,33 @@ func encryption_matrix_retry(user *User, account string) *encryption_matrix {
 	return nil
 }
 
+// encryption_relinked hands the open device of a linked Matrix account
+// linked again what the link wrote to the account's row, where the link
+// signed in as that device (matrix_link): the device's copy of the account
+// would otherwise go on with the token the sign-in ended until refused. A
+// device acting as another than the link's keeps its own, and its renewal
+// takes nothing of the row either (matrix_adopt): the account's page asks for
+// it to be linked again (accounts_matrix_split). One still opening read the
+// row before the link, and takes up the new token as its old one is refused
+// (matrix_renew).
+func encryption_relinked(user *User, account string, data map[string]any) {
+	encryption_lock.Lock()
+	d := encryption_matrices[user.UID+"|"+account]
+	encryption_lock.Unlock()
+	if d == nil || d.linked == nil {
+		return
+	}
+	if device, _ := data["device"].(string); device == "" || device != d.device {
+		return
+	}
+	// Only a sign-in at the interface the device has been using: what another
+	// server answered is not handed to it.
+	if base, _ := data["base"].(string); base == "" || base != d.linked.get("base") {
+		return
+	}
+	d.linked.replace(data)
+}
+
 // encryption_miss keeps in the account's backlog what a sync brought a
 // linked account's device that could not be opened, for it to take once it
 // opens (missed), a restart of the server between: the messages sent to it,
@@ -730,11 +757,41 @@ func encryption_open(ctx context.Context, user *User, account string) (*encrypti
 	if err := d.helper.Init(ctx); err != nil {
 		return d, err
 	}
+	if err := encryption_published(ctx, d); err != nil {
+		return d, err
+	}
 	if err := d.machine.ShareKeys(ctx, -1); err != nil {
 		return d, fmt.Errorf("the device's keys were not uploaded: %w", err)
 	}
 	d.restore(ctx)
 	return d, nil
+}
+
+// encryption_published makes sure the homeserver still lists the device's
+// keys. A device signed out in another client or deleted on the homeserver
+// loses its keys there, but keeps its id when the account is linked again
+// (matrix_device), and the store still marks its keys shared, so ShareKeys
+// would put up nothing and no one could encrypt to it. Where the homeserver
+// lists none for the device, or others, the account is marked unshared and
+// ShareKeys puts its keys up again. A query that fails changes nothing: the
+// next opening asks again.
+func encryption_published(ctx context.Context, d *encryption_matrix) error {
+	account := d.machine.GetAccount()
+	if account == nil || !account.Shared {
+		return nil
+	}
+	user, device := d.client.UserID, d.client.DeviceID
+	answer, err := d.client.QueryKeys(ctx, &mautrix.ReqQueryKeys{DeviceKeys: mautrix.DeviceKeysRequest{user: mautrix.DeviceIDList{device}}})
+	if err != nil {
+		info("Matrix %s could not check that %s's keys are published: %v", user, device, err)
+		return nil
+	}
+	if held, ok := answer.DeviceKeys[user][device]; ok && held.Keys.GetEd25519(device) == account.SigningKey() && held.Keys.GetCurve25519(device) == account.IdentityKey() {
+		return nil
+	}
+	info("Matrix %s's device %s has no keys of its own on its server; putting them up again", user, device)
+	account.Shared = false
+	return d.machine.CryptoStore.PutAccount(ctx, account)
 }
 
 // encryption_unquiet reads again, on each of a user's devices open, every

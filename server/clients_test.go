@@ -7543,11 +7543,24 @@ func TestClientsLoginDeviceHeld(t *testing.T) {
 		t.Error("THE POINT: the client's sign-in ended as a password sign-in was refused its device")
 	}
 
-	if code, answer := login("LAPTOP"); code != 200 || answer["device_id"] != "LAPTOP" {
-		t.Fatalf("CONTROL: a password sign-in as a new device: %d %v", code, answer)
+	code, earlier := login("LAPTOP")
+	if code != 200 || earlier["device_id"] != "LAPTOP" {
+		t.Fatalf("CONTROL: a password sign-in as a new device: %d %v", code, earlier)
 	}
-	if code, answer := login("LAPTOP"); code != 200 || answer["device_id"] != "LAPTOP" {
-		t.Errorf("THE POINT: a password sign-in again as a password sign-in's device answered %d %v", code, answer)
+	code, again := login("LAPTOP")
+	if code != 200 || again["device_id"] != "LAPTOP" {
+		t.Errorf("THE POINT: a password sign-in again as a password sign-in's device answered %d %v", code, again)
+	}
+	// The sign-in again ends the device's earlier tokens, as the
+	// specification asks, and keeps its own.
+	if held, _ := validate(earlier["access_token"].(string), "Bearer", ""); held != nil {
+		t.Error("THE POINT: the device's earlier token still opens after a sign-in naming it")
+	}
+	if n := minted("", "LAPTOP"); n != 1 {
+		t.Errorf("THE POINT: the device holds %d tokens after a sign-in naming it, want 1", n)
+	}
+	if held, _ := validate(again["access_token"].(string), "Bearer", ""); held == nil || held.Device != "LAPTOP" {
+		t.Error("CONTROL: the sign-in naming the device does not open")
 	}
 
 	// The client's exchange first, about to mint, and a password sign-in

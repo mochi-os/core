@@ -1054,6 +1054,15 @@ func clients_login(c *gin.Context, domain spec.ServerName) {
 		clients_error(c, http.StatusInternalServerError, "M_UNKNOWN", "No token")
 		return
 	}
+	// A sign-in naming a device it already holds ends the device's earlier
+	// tokens, as the specification asks; the device stays, and its keys with
+	// it. Still under the device's hold, so no other sign-in to it is between.
+	if body.Device != "" {
+		rows, _ := db_open("db/users.db").rows("select hash from tokens where user=? and account=? and kind=? and network='matrix' and device=? and hash!=?", user.UID, h.id, token_signin, m.device, token_hash(m.token))
+		for _, row := range rows {
+			token_delete(row_string(row, "hash"))
+		}
+	}
 	answer := map[string]any{
 		"user_id":      h.address,
 		"access_token": m.token,

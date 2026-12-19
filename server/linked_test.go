@@ -23,6 +23,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"go.mau.fi/util/dbutil"
 	sl "go.starlark.net/starlark"
+	"maunium.net/go/mautrix"
 )
 
 // create_linked_test_env is create_delivery_test_env with the sessions tables
@@ -966,7 +967,7 @@ func TestLinkedEndingFailureNoted(t *testing.T) {
 
 	mastodon_revoke(context.Background(), alice, host, "cid-noted", "secret-mastodon-token")
 	bluesky_forget(context.Background(), &linked{user: alice, kind: "bluesky", data: map[string]any{"pds": server.URL, "server": host, "refresh": "secret-bluesky-refresh"}})
-	bluesky_forget(context.Background(), &linked{user: alice, kind: "bluesky", data: map[string]any{"oauth": true, "pds": server.URL, "server": host, "token": "secret-oauth-access", "refresh": "secret-oauth-refresh", "key": private, "client": "https://example.com/oauth/client-metadata.json"}})
+	bluesky_forget(context.Background(), &linked{user: alice, kind: "bluesky", data: map[string]any{"oauth": true, "pds": server.URL, "server": host, "token": "secret-oauth-access", "refresh": "secret-oauth-refresh", "key": private, "client": "https://example.com/oauth/client-metadata.json", "issuer": server.URL}})
 	lemmy_logout(context.Background(), &linked{user: alice, kind: "lemmy", data: map[string]any{"server": host, "token": "secret-lemmy-token"}})
 
 	lines := captured.copied()
@@ -1353,6 +1354,17 @@ func TestLinkedMatrixAnswered(t *testing.T) {
 	thread := linked_thread(alice)
 	fn := sl.NewBuiltin("test", nil)
 	host := fake_host(fake.server)
+	// A server whose client well-known names the fake as its interface: a
+	// user name signed in on the fake may answer with an account of it.
+	delegating := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.well-known/matrix/client" {
+			answer(w, 200, map[string]any{"m.homeserver": map[string]any{"base_url": fake.server.URL}})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(delegating.Close)
+	delegate := fake_host(delegating)
 	for _, c := range []struct {
 		username string
 		server   string
@@ -1366,7 +1378,12 @@ func TestLinkedMatrixAnswered(t *testing.T) {
 		{"alice", host, "@bob:elsewhere.example", false},
 		{"alice", host, "alice", false},
 		{"@alice:" + host, "", "@ALICE:" + host, true},
-		{"alice", host, "@Alice:elsewhere.example", true},
+		{"alice", host, "@Alice:" + host, true},
+		// THE POINT: a server that answers a user name with another server's
+		// account, which does not delegate to it, would have that account's
+		// link written over.
+		{"alice", host, "@Alice:elsewhere.example", false},
+		{"alice", host, "@Alice:" + delegate, true},
 	} {
 		fake.lock.Lock()
 		fake.answered = c.answered
@@ -1658,7 +1675,11 @@ type matrix_issuer struct {
 	lock     sync.Mutex
 	accepted map[string]bool   // access tokens a request may go with
 	used     map[string]bool   // access tokens a request went with
+	refused  []string          // access tokens a request was refused with
 	issued   map[string]string // each refresh token held: the access token it issued, if any
+	owners   map[string]string // each access token's device
+	asked    []string          // the device each sign-in named, "" for none
+	ignoring bool              // sign-ins make a new device, whatever they name
 	count    int               // refreshes asked for
 	syncs    int               // syncs asked for
 	logouts  int               // sign-ins ended
@@ -1670,7 +1691,7 @@ type matrix_issuer struct {
 
 func create_matrix_issuer(t *testing.T) *matrix_issuer {
 	t.Helper()
-	f := &matrix_issuer{t: t, accepted: map[string]bool{}, used: map[string]bool{}, issued: map[string]string{}, stall: map[string]chan struct{}{}, stalled: make(chan string, 16)}
+	f := &matrix_issuer{t: t, accepted: map[string]bool{}, used: map[string]bool{}, issued: map[string]string{}, owners: map[string]string{}, stall: map[string]chan struct{}{}, stalled: make(chan string, 16)}
 	authorized := func(w http.ResponseWriter, r *http.Request) bool {
 		token, found := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		f.lock.Lock()
@@ -1680,6 +1701,7 @@ func create_matrix_issuer(t *testing.T) *matrix_issuer {
 			return false
 		}
 		if !f.accepted[token] {
+			f.refused = append(f.refused, token)
 			answer(w, 401, map[string]any{"errcode": "M_UNKNOWN_TOKEN", "error": "Access token has expired", "soft_logout": true})
 			return false
 		}
@@ -1693,17 +1715,31 @@ func create_matrix_issuer(t *testing.T) *matrix_issuer {
 	mux.HandleFunc("GET /_matrix/client/v3/login", func(w http.ResponseWriter, r *http.Request) {
 		answer(w, 200, map[string]any{"flows": []any{map[string]any{"type": "m.login.password"}}})
 	})
-	// A sign-in is a new device with tokens of its own.
+	// A sign-in is the device it names, whose earlier tokens it ends, or a
+	// new device, with tokens of its own.
 	mux.HandleFunc("POST /_matrix/client/v3/login", func(w http.ResponseWriter, r *http.Request) {
-		if json_body(r)["password"] != "secret" {
+		body := json_body(r)
+		if body["password"] != "secret" {
 			answer(w, 403, map[string]any{"errcode": "M_FORBIDDEN", "error": "Invalid password"})
 			return
 		}
+		named, _ := body["device_id"].(string)
 		f.lock.Lock()
+		f.asked = append(f.asked, named)
+		device := named
+		if device == "" || f.ignoring {
+			device = "DEV2"
+		}
+		for token, owner := range f.owners {
+			if owner == device {
+				delete(f.accepted, token)
+			}
+		}
 		f.accepted["linked"] = true
+		f.owners["linked"] = device
 		f.issued["relinked"] = ""
 		f.lock.Unlock()
-		answer(w, 200, map[string]any{"user_id": "@alice:" + fake_host(f.server), "access_token": "linked", "device_id": "DEV2", "refresh_token": "relinked", "expires_in_ms": 3600000})
+		answer(w, 200, map[string]any{"user_id": "@alice:" + fake_host(f.server), "access_token": "linked", "device_id": device, "refresh_token": "relinked", "expires_in_ms": 3600000})
 	})
 	mux.HandleFunc("GET /_matrix/client/v3/profile/", func(w http.ResponseWriter, r *http.Request) {
 		answer(w, 200, map[string]any{"displayname": "Alice"})
@@ -1880,6 +1916,11 @@ func matrix_issued(t *testing.T, user *User, f *matrix_issuer, id string, token 
 	}
 	for key, value := range more {
 		data[key] = value
+	}
+	if token != "" {
+		f.lock.Lock()
+		f.owners[token], _ = data["device"].(string)
+		f.lock.Unlock()
 	}
 	db_user(user, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values (?, 'matrix', 'Alice', ?, ?, 1, 1, 1)", id, "@alice:"+host, json_encode(data))
 }
@@ -2309,7 +2350,7 @@ func TestLinkedMatrixRenewalRelinked(t *testing.T) {
 				t.Errorf("the request answered %d, %v", result.status, result.err)
 			}
 			data := matrix_account(t, alice, "m1")
-			if data["token"] != "linked" || data["refresh"] != "relinked" || data["device"] != "DEV2" || data["error"] != nil {
+			if data["token"] != "linked" || data["refresh"] != "relinked" || data["device"] != "DEV1" || data["error"] != nil {
 				t.Errorf("THE POINT: the renewal overwrote the new sign-in: %v", data)
 			}
 			if old.get("token") != "linked" {
@@ -2341,9 +2382,9 @@ func TestLinkedMatrixRenewalOnce(t *testing.T) {
 	}
 	f.held(t, "r0")
 	wait(t, "the second copy to wait", func() bool {
-		matrix_renewals.Lock()
-		defer matrix_renewals.Unlock()
-		slot := matrix_renewals.slots[alice.UID+"\x00m1"]
+		linked_renewals.Lock()
+		defer linked_renewals.Unlock()
+		slot := linked_renewals.slots[alice.UID+"\x00m1"]
 		return slot != nil && slot.count == 2
 	})
 	f.release("r0")
@@ -2403,9 +2444,9 @@ func TestLinkedMatrixRenewalCancelled(t *testing.T) {
 		waited <- err
 	}()
 	wait(t, "the second renewal to wait", func() bool {
-		matrix_renewals.Lock()
-		defer matrix_renewals.Unlock()
-		slot := matrix_renewals.slots[alice.UID+"\x00m1"]
+		linked_renewals.Lock()
+		defer linked_renewals.Unlock()
+		slot := linked_renewals.slots[alice.UID+"\x00m1"]
 		return slot != nil && slot.count == 2
 	})
 	cancel()
@@ -2423,9 +2464,9 @@ func TestLinkedMatrixRenewalCancelled(t *testing.T) {
 		t.Errorf("%d refreshes, want 1", f.refreshes())
 	}
 	wait(t, "the slot to go", func() bool {
-		matrix_renewals.Lock()
-		defer matrix_renewals.Unlock()
-		return len(matrix_renewals.slots) == 0
+		linked_renewals.Lock()
+		defer linked_renewals.Unlock()
+		return len(linked_renewals.slots) == 0
 	})
 }
 
@@ -2452,5 +2493,310 @@ func TestLinkedMatrixRenewalUnkept(t *testing.T) {
 	}
 	if data := matrix_account(t, alice, "m1"); data["token"] != "t2" || data["refresh"] != "r2" || data["error"] != nil {
 		t.Errorf("stored = %v", data)
+	}
+}
+
+// === Matrix linked again ===
+
+// matrix_encryption_held puts in the cache an open device of a linked Matrix
+// account, acting as the device named with the copy of the account its row
+// holds now, and records it as the account's device.
+func matrix_encryption_held(t *testing.T, user *User, account string, device string) *encryption_matrix {
+	t.Helper()
+	d := &encryption_matrix{user: user, account: account, device: device, linked: linked_get(user, account)}
+	memory, _ := mautrix.NewMemoryStateStore().(*mautrix.MemoryStateStore)
+	d.rooms = &encryption_rooms{MemoryStateStore: memory, d: d}
+	d.syncer = mautrix.NewDefaultSyncer()
+	if err := encryption_database(user).exec_e("insert or replace into devices (account, device, created) values (?, ?, ?)", account, device, now()); err != nil {
+		t.Fatal(err)
+	}
+	encryption_lock.Lock()
+	encryption_matrices[user.UID+"|"+account] = d
+	encryption_lock.Unlock()
+	return d
+}
+
+// matrix_relink links the issuer's account m1 again by its address, waits
+// for the ending of what the link replaced, and answers the account's data.
+func matrix_relink(t *testing.T, user *User, f *matrix_issuer) map[string]any {
+	t.Helper()
+	account := decoded(t)(api_account_link(linked_thread(user), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("matrix")}, linked_kwargs("username", "@alice:"+fake_host(f.server), "password", "secret")))
+	if account["id"] != "m1" {
+		t.Fatalf("CONTROL: the link made account %v", account["id"])
+	}
+	linked_endings.Wait()
+	return matrix_account(t, user, "m1")
+}
+
+// TestLinkedMatrixRelinked: a second link of a Matrix account signed in as a
+// new device, while the account's encryption went on as the first, so the
+// room keys sent to the new device were never read, and the first device's
+// tokens stayed good. The link signs in as the device the account's
+// encryption acts as, else the one its link made, whose earlier tokens the
+// server ends; the account's open encryption device takes up the new token
+// at once; and the link continues the account's session, ending nothing. A
+// device the link replaced is ended where it is not the one the encryption
+// acts as, and never where it is.
+func TestLinkedMatrixRelinked(t *testing.T) {
+	start := func(t *testing.T) (*User, *matrix_issuer) {
+		alice := create_linked_test_env(t)
+		(&inbound_log{}).install(t)
+		f := create_matrix_issuer(t)
+		linked_test_set(t, &matrix_sync_timeout, 200*time.Millisecond)
+		return alice, f
+	}
+	asked := func(f *matrix_issuer) string {
+		f.lock.Lock()
+		defer f.lock.Unlock()
+		return strings.Join(f.asked, ",")
+	}
+	accepted := func(f *matrix_issuer, token string) bool {
+		f.lock.Lock()
+		defer f.lock.Unlock()
+		return f.accepted[token]
+	}
+	refused := func(f *matrix_issuer, token string) bool {
+		f.lock.Lock()
+		defer f.lock.Unlock()
+		for _, sent := range f.refused {
+			if sent == token {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("same device", func(t *testing.T) {
+		alice, f := start(t)
+		matrix_issued(t, alice, f, "m1", "t0", "r0", map[string]any{"generation": "g0"})
+		f.accept("t0")
+		d := matrix_encryption_held(t, alice, "m1", "DEV1")
+		data := matrix_relink(t, alice, f)
+		if named := asked(f); named != "DEV1" {
+			t.Errorf("THE POINT (asked): the sign-in named %q, want the account's device", named)
+		}
+		if data["device"] != "DEV1" || data["token"] != "linked" || data["refresh"] != "relinked" {
+			t.Errorf("THE POINT (kept): the account holds %v, want its device with the new tokens", data)
+		}
+		if accepted(f, "t0") {
+			t.Error("CONTROL: the server kept the token the device held before")
+		}
+		if token := d.linked.get("token"); token != "linked" || d.linked.get("refresh") != "relinked" {
+			t.Errorf("THE POINT (handed): the encryption device holds %q, want the new sign-in's token", token)
+		}
+		if status, _, err := d.request(context.Background(), "GET", &url.URL{Path: "/_matrix/client/v3/account/whoami"}, nil); err != nil || status != 200 {
+			t.Errorf("the encryption device's request answered %d, %v", status, err)
+		}
+		if refused(f, "t0") {
+			t.Error("THE POINT (handed): a request went with the token the sign-in ended")
+		}
+		if data["generation"] != "g0" || f.ended() != 0 {
+			t.Errorf("THE POINT (continued): the link of the same device made generation %v and ended %d sign-ins", data["generation"], f.ended())
+		}
+	})
+
+	// Linked again before links signed in as the device the account was: its
+	// encryption acts as the first device, its row holds a second. The link
+	// signs in as the first, and ends the second.
+	t.Run("linked again before", func(t *testing.T) {
+		alice, f := start(t)
+		matrix_issued(t, alice, f, "m1", "t0", "r0", map[string]any{"device": "DEV2"})
+		f.accept("t0")
+		d := matrix_encryption_held(t, alice, "m1", "DEV1")
+		data := matrix_relink(t, alice, f)
+		if named := asked(f); named != "DEV1" {
+			t.Errorf("THE POINT (asked): the sign-in named %q, want the device the encryption acts as", named)
+		}
+		if data["device"] != "DEV1" {
+			t.Errorf("THE POINT (kept): the account holds device %v", data["device"])
+		}
+		if f.ended() != 1 || accepted(f, "t0") {
+			t.Errorf("THE POINT (ended): %d sign-ins ended, and the second device's token accepted %v", f.ended(), accepted(f, "t0"))
+		}
+		if d.linked.get("token") != "linked" {
+			t.Errorf("THE POINT (handed): the encryption device holds %q", d.linked.get("token"))
+		}
+	})
+
+	// A server that makes a new device whatever the sign-in names keeps the
+	// device the encryption acts as signed in, and the encryption acting as
+	// it with its own token.
+	t.Run("new device", func(t *testing.T) {
+		alice, f := start(t)
+		f.ignoring = true
+		matrix_issued(t, alice, f, "m1", "t0", "r0", nil)
+		f.accept("t0")
+		d := matrix_encryption_held(t, alice, "m1", "DEV1")
+		data := matrix_relink(t, alice, f)
+		if named := asked(f); named != "DEV1" || data["device"] != "DEV2" {
+			t.Fatalf("CONTROL: the sign-in named %q and the server made %v", named, data["device"])
+		}
+		if f.ended() != 0 || !accepted(f, "t0") {
+			t.Errorf("THE POINT (kept): the device the encryption acts as was ended: %d sign-ins ended", f.ended())
+		}
+		if d.linked.get("token") != "t0" {
+			t.Errorf("THE POINT (own): the encryption device acting as DEV1 took up DEV2's token %q", d.linked.get("token"))
+		}
+		// Its renewal does not take up DEV2's token from the row either.
+		if err := matrix_renew(context.Background(), d.linked, "t0"); !errors.Is(err, matrix_elsewhere) || d.linked.get("token") != "t0" {
+			t.Errorf("THE POINT (renewal): the encryption device's renewal answered %v and holds %q, want matrix_elsewhere and its own token", err, d.linked.get("token"))
+		}
+		// The account's page asks for it to be linked again.
+		row, _ := db_user(alice, "user").row("select * from accounts where id='m1'")
+		failure, _ := account_present(alice, row)["failure"].(map[string]any)
+		if failure["reason"] != "encryption" {
+			t.Errorf("THE POINT (told): the account's failure is %v, want the encryption reason", failure)
+		}
+	})
+}
+
+// TestLinkedMatrixRelinkHolds: a link of an account linked already holds
+// the account's renewal slot from before its sign-in, which ends the
+// device's old tokens, until the caller has written the new ones, so a
+// renewal waits for them rather than being refused with the old one; a
+// first link holds nothing.
+func TestLinkedMatrixRelinkHolds(t *testing.T) {
+	alice := create_linked_test_env(t)
+	(&inbound_log{}).install(t)
+	f := create_matrix_issuer(t)
+	fields := map[string]string{"username": "@alice:" + fake_host(f.server), "password": "secret"}
+	free := func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		release, err := linked_hold(ctx, &linked{user: alice, id: "m1"})
+		if err != nil {
+			return false
+		}
+		release()
+		return true
+	}
+	_, _, release, err := matrix_link(context.Background(), alice, fields)
+	if err != nil {
+		t.Fatalf("CONTROL: a first link failed: %v", err)
+	}
+	release()
+	if !free() {
+		t.Fatal("CONTROL: a first link held a slot")
+	}
+	matrix_issued(t, alice, f, "m1", "t0", "r0", nil)
+	_, _, release, err = matrix_link(context.Background(), alice, fields)
+	if err != nil {
+		t.Fatalf("CONTROL: the link again failed: %v", err)
+	}
+	if free() {
+		t.Error("THE POINT: the link again answered with the account's renewal slot free before its row was written")
+	}
+	release()
+	if !free() {
+		t.Error("CONTROL: the slot stayed held after its release")
+	}
+}
+
+// TestLinkedMatrixRelinkedAccount: the device a sign-in names is that of the
+// account asked for on the server the sign-in goes to - the address typed
+// whole, case aside, or the user name linked through the same server or
+// client base - the device its encryption acts as before the one its link
+// made; and none for another account, a hosted one, or where two fit.
+func TestLinkedMatrixRelinkedAccount(t *testing.T) {
+	alice := create_linked_test_env(t)
+	add := func(id string, address string, data map[string]any) {
+		data["id"] = address
+		db_user(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values (?, 'matrix', 'Account', ?, ?, 1, 1, 1)", id, address, json_encode(data))
+	}
+	add("a", "@alice:example.org", map[string]any{"server": "example.org", "base": "https://matrix.example.org", "device": "A"})
+	add("b", "@bob:example.org", map[string]any{"server": "example.org", "base": "https://matrix.example.org", "device": "B"})
+	add("c", "@carol:example.org", map[string]any{"hosted": true, "device": "C"})
+	add("e1", "@erin:one.example", map[string]any{"server": "one.example", "base": "https://shared.example", "device": "E1"})
+	add("e2", "@erin:two.example", map[string]any{"server": "two.example", "base": "https://shared.example", "device": "E2"})
+	if err := encryption_database(alice).exec_e("insert into devices (account, device, created) values ('b', 'BE', 1)"); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		address string
+		whole   bool
+		server  string
+		base    string
+		want    string
+	}{
+		{"@alice:example.org", true, "example.org", "https://matrix.example.org", "A"},
+		{"@ALICE:example.org", true, "example.org", "https://matrix.example.org", "A"},
+		{"@alice:example.org", false, "example.org", "https://elsewhere.example", "A"},
+		{"@alice:matrix.example.org", false, "matrix.example.org", "https://matrix.example.org", "A"},
+		{"@alice:other.example", false, "other.example", "https://other.example", ""},
+		{"@dave:example.org", true, "example.org", "https://matrix.example.org", ""},
+		{"@bob:example.org", true, "example.org", "https://matrix.example.org", "BE"},
+		{"@carol:example.org", true, "example.org", "https://matrix.example.org", ""},
+		{"@erin:three.example", false, "three.example", "https://shared.example", ""},
+		{"@erin:one.example", true, "one.example", "https://shared.example", "E1"},
+	} {
+		if got := matrix_device(alice, c.address, c.whole, c.server, c.base); got != c.want {
+			t.Errorf("THE POINT: %s (whole %v) on %s by %s names device %q, want %q", c.address, c.whole, c.server, c.base, got, c.want)
+		}
+	}
+}
+
+// TestLinkedReplaceCarriesState: linking an account again keeps the state its
+// data held beside the credential - the conversations hidden, the XMPP rooms
+// and archive position, the Mastodon notifications read - and the Matrix sync
+// position only where the same device goes on.
+func TestLinkedReplaceCarriesState(t *testing.T) {
+	alice := create_linked_test_env(t)
+	db := db_user(alice, "user")
+	defer db.close()
+	held := map[string]any{"base": "https://example.org", "device": "DEV1", "token": "t0", "since": "s42", "hidden": []any{"room1"}, "rooms": []any{"room@muc.example.org"}, "archive": "a7", "position": float64(9)}
+	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('m1', 'matrix', 'Alice', '@alice:example.org', ?, 1, 1)", json_encode(held))
+	replace := func(device string, base string) map[string]any {
+		t.Helper()
+		data := map[string]any{"base": base, "device": device, "token": "t1"}
+		if _, err := linked_replace(db, "m1", "matrix", "Alice", "@alice:example.org", data, func(map[string]any) {}); err != nil {
+			t.Fatal(err)
+		}
+		row, _ := db.row("select data from accounts where id='m1'")
+		stored := account_data(row)
+		db.exec("update accounts set data=? where id='m1'", json_encode(held))
+		return stored
+	}
+	same := replace("DEV1", "https://example.org")
+	for _, key := range []string{"hidden", "rooms", "archive", "position"} {
+		if same[key] == nil {
+			t.Errorf("THE POINT: linking again dropped %s: %v", key, same)
+		}
+	}
+	if same["since"] != "s42" {
+		t.Errorf("THE POINT: linking again as the same device dropped the sync position: %v", same)
+	}
+	if same["token"] != "t1" {
+		t.Errorf("CONTROL: the new credential was not stored: %v", same)
+	}
+	other := replace("DEV2", "https://example.org")
+	if other["since"] != nil {
+		t.Errorf("THE POINT: another device took the old device's sync position: %v", other)
+	}
+	if other["hidden"] == nil {
+		t.Errorf("THE POINT: linking again as another device dropped the hidden conversations: %v", other)
+	}
+	moved := replace("DEV1", "https://elsewhere.example.org")
+	if moved["since"] != nil {
+		t.Errorf("THE POINT: a sign-in at another interface took the device's sync position there: %v", moved)
+	}
+}
+
+// TestLinkedReplaceUnlinkedMeanwhile: an account unlinked between being found
+// and being written is linked afresh under the same id, with nothing replaced.
+func TestLinkedReplaceUnlinkedMeanwhile(t *testing.T) {
+	alice := create_linked_test_env(t)
+	db := db_user(alice, "user")
+	defer db.close()
+	settled := map[string]any{"unset": true}
+	previous, err := linked_replace(db, "gone", "matrix", "Alice", "@alice:example.org", map[string]any{"base": "https://example.org", "device": "DEV1", "token": "t1"}, func(held map[string]any) { settled = held })
+	if err != nil {
+		t.Fatalf("THE POINT: linking again over an account unlinked meanwhile failed: %v", err)
+	}
+	if previous != nil || settled != nil {
+		t.Errorf("THE POINT: an account unlinked meanwhile was taken to hold data: replaced %v, generation settled from %v", previous, settled)
+	}
+	row, _ := db.row("select data from accounts where id='gone'")
+	if row == nil || account_data(row)["token"] != "t1" {
+		t.Errorf("THE POINT: the account was not linked afresh: %v", row)
 	}
 }

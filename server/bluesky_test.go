@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -37,9 +38,13 @@ type bluesky_fake struct {
 	pushes     int
 	expired    bool
 	refused    bool           // a refresh is refused, so the app password is used again
+	once       bool           // an app-password refresh token renews once, the server keeping no grace for one used twice
+	stall      chan struct{}  // when set, each app-password refresh, once counted, waits for it to close before answering
+	grant      map[string]any // what an OAuth refresh answers, when set, in place of at2 and rt2 for the fake's own account
 	failing    map[string]int // what fails for a while ("refresh", "signin"), by the status it answers, or 0 to drop the connection
 	signins    int            // the password sign-ins asked for
 	revokes    int
+	refreshes  int // the refreshes asked for, by OAuth grant or app-password session
 	records    []map[string]any
 	put        map[string]any       // the record the last putRecord wrote
 	issue      bluesky_fake_session // what the next sign-in issues, when it names a token, in place of at1 and rt1 by OAuth or a1 and r1 by app password
@@ -62,8 +67,10 @@ func bluesky_fake_fail(w http.ResponseWriter, status int) {
 
 // A bluesky_fake_session is the tokens a bluesky_fake signs a session in with.
 type bluesky_fake_session struct {
-	access  string
-	refresh string
+	access    string
+	refresh   string
+	did       string // the account an app-password session is for, when not the fake's own
+	anonymous bool   // an app-password session that names no account
 }
 
 // dpop_check verifies a DPoP proof against the request and returns its claims
@@ -189,8 +196,17 @@ func create_bluesky_fake(t *testing.T) *bluesky_fake {
 			}
 			answer(w, 200, map[string]any{"access_token": session.access, "refresh_token": session.refresh, "token_type": "DPoP", "sub": f.did, "scope": bluesky_scope, "expires_in": 3600})
 		case "refresh_token":
+			f.refreshes++
+			if status, failing := f.failing["refresh"]; failing {
+				bluesky_fake_fail(w, status)
+				return
+			}
 			if r.Form.Get("refresh_token") != "rt1" || thumbprint != f.thumbprint {
 				answer(w, 400, map[string]any{"error": "invalid_grant"})
+				return
+			}
+			if f.grant != nil {
+				answer(w, 200, f.grant)
 				return
 			}
 			answer(w, 200, map[string]any{"access_token": "at2", "refresh_token": "rt2", "token_type": "DPoP", "sub": f.did, "scope": bluesky_scope, "expires_in": 3600})
@@ -275,8 +291,15 @@ func create_bluesky_fake(t *testing.T) *bluesky_fake {
 		if f.issue.access != "" {
 			session = f.issue
 		}
+		did := f.did
+		if session.did != "" {
+			did = session.did
+		}
+		if session.anonymous {
+			did = ""
+		}
 		f.lock.Unlock()
-		answer(w, 200, map[string]any{"accessJwt": session.access, "refreshJwt": session.refresh, "did": f.did, "handle": f.handle})
+		answer(w, 200, map[string]any{"accessJwt": session.access, "refreshJwt": session.refresh, "did": did, "handle": f.handle})
 	})
 	mux.HandleFunc("POST /xrpc/com.atproto.server.deleteSession", func(w http.ResponseWriter, r *http.Request) {
 		f.lock.Lock()
@@ -286,20 +309,30 @@ func create_bluesky_fake(t *testing.T) *bluesky_fake {
 	})
 	mux.HandleFunc("POST /xrpc/com.atproto.server.refreshSession", func(w http.ResponseWriter, r *http.Request) {
 		f.lock.Lock()
-		refused := f.refused
+		f.refreshes++
+		stall := f.stall
+		f.lock.Unlock()
+		if stall != nil {
+			<-stall
+		}
+		f.lock.Lock()
 		status, failing := f.failing["refresh"]
 		f.lock.Unlock()
 		if failing {
 			bluesky_fake_fail(w, status)
 			return
 		}
-		if r.Header.Get("Authorization") != "Bearer r1" || refused {
+		f.lock.Lock()
+		renewed := r.Header.Get("Authorization") == "Bearer r1" && !f.refused
+		if renewed {
+			f.expired = false
+			f.refused = f.once
+		}
+		f.lock.Unlock()
+		if !renewed {
 			answer(w, 400, map[string]any{"error": "ExpiredToken"})
 			return
 		}
-		f.lock.Lock()
-		f.expired = false
-		f.lock.Unlock()
 		answer(w, 200, map[string]any{"accessJwt": "a2", "refreshJwt": "r2", "did": f.did, "handle": f.handle})
 	})
 	mux.HandleFunc("GET /xrpc/com.atproto.server.getSession", func(w http.ResponseWriter, r *http.Request) {
@@ -1046,18 +1079,23 @@ func TestBlueskyStaleRenewalSavesNothing(t *testing.T) {
 	}
 
 	// Linked again with another session, then the copy read before finds
-	// its token expired and renews the session it holds.
+	// its token expired, and takes up the new link's session rather than
+	// renewing its own.
 	if again := link(bluesky_fake_session{access: "a3", refresh: "r3"}); again != id {
 		t.Fatalf("CONTROL: linking again made account %q, want %q", again, id)
 	}
 	fake.lock.Lock()
 	fake.expired = true
+	refreshes := fake.refreshes
 	fake.lock.Unlock()
 	if _, _, err := bluesky_xrpc(context.Background(), stale, "GET", "com.atproto.server.getSession", nil, nil, "", nil); err != nil {
 		t.Fatalf("CONTROL: the stale copy's request: %v", err)
 	}
-	if stale.get("token") != "a2" || stale.get("refresh") != "r2" {
-		t.Fatalf("CONTROL: the stale copy renewed to %q and %q, want a2 and r2", stale.get("token"), stale.get("refresh"))
+	fake.lock.Lock()
+	refreshed := fake.refreshes - refreshes
+	fake.lock.Unlock()
+	if stale.get("token") != "a3" || stale.get("refresh") != "r3" || refreshed != 0 {
+		t.Fatalf("CONTROL: the stale copy went on with %q and %q after %d refreshes, want the new link's a3 and r3 and none", stale.get("token"), stale.get("refresh"), refreshed)
 	}
 	if l := held(id); l.get("token") != "a3" || l.get("refresh") != "r3" {
 		t.Errorf("THE POINT (renewal): the stale copy's renewal left the account holding %q and %q, want the new link's a3 and r3", l.get("token"), l.get("refresh"))
@@ -1089,7 +1127,8 @@ func TestBlueskyStaleRenewalSavesNothing(t *testing.T) {
 // account was linked again took the server's refusal of the session it held,
 // which the link had since ended, for the account being signed out, and
 // marked the account, holding its new session by then, for linking again. The
-// account is marked only while it still holds the credential refused.
+// account is marked only while it still holds the credential refused, and a
+// copy whose session the account no longer holds takes up the one it does.
 func TestBlueskyStaleCopyMarksNothing(t *testing.T) {
 	alice, fake := bluesky_test_setup(t)
 	db := db_user(alice, "user")
@@ -1101,14 +1140,15 @@ func TestBlueskyStaleCopyMarksNothing(t *testing.T) {
 	}
 
 	// A copy from before the account was linked again: the server knows
-	// neither its token nor its refresh token any more.
+	// neither its token nor its refresh token any more, and the copy takes
+	// up the session the account holds.
 	stale := linked_get(alice, "relinked")
 	if stale == nil {
 		t.Fatal("CONTROL: the account is linked")
 	}
 	stale.data["token"], stale.data["refresh"] = "a0", "r0"
-	if err := ask(stale); err != linked_signed_out {
-		t.Fatalf("CONTROL: the stale copy's request answered %v, want its session refused", err)
+	if err := ask(stale); err != nil || stale.get("token") != "a1" {
+		t.Fatalf("CONTROL: the stale copy's request answered %v, holding %q, want the account's session a1 taken up", err, stale.get("token"))
 	}
 	if l := linked_get(alice, "relinked"); l == nil || l.get("error") != "" || l.get("token") != "a1" || l.get("refresh") != "r1" {
 		t.Errorf("THE POINT: a stale copy's refusal left the account %+v, want the session it holds and no failure marked", l)
@@ -1126,6 +1166,60 @@ func TestBlueskyStaleCopyMarksNothing(t *testing.T) {
 	}
 	if l := linked_get(alice, "relinked"); l == nil || l.get("error") == "" {
 		t.Error("CONTROL: the account's own session refused left it unmarked")
+	}
+}
+
+// TestLinkedRefusedMarksOnlyItsCredential: a copy whose renewal was refused
+// read the row, found the credential it tried, and then wrote the mark; a
+// copy that renewed in between had its working credential marked signed out.
+// The mark is one write that holds only while the row still has the
+// credential refused: the refresh token, or with none the access token.
+func TestLinkedRefusedMarksOnlyItsCredential(t *testing.T) {
+	alice, fake := bluesky_test_setup(t)
+	db := db_user(alice, "user")
+	held := map[string]any{"id": fake.did, "did": fake.did, "handle": fake.handle, "pds": fake.server.URL, "server": fake.handle, "token": "a2", "refresh": "r2"}
+	db.exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('renewed', 'bluesky', 'Alice', ?, ?, 1, 1, 1)", fake.handle, json_encode(held))
+	mark := func() string {
+		l := linked_get(alice, "renewed")
+		if l == nil {
+			t.Fatal("CONTROL: the account is linked")
+		}
+		return l.get("error")
+	}
+
+	// A copy that tried r1 while another copy renewed to r2.
+	stale := linked_get(alice, "renewed")
+	if stale == nil {
+		t.Fatal("CONTROL: the account is linked")
+	}
+	if kept, err := stale.refused("a1", "r1", linked_signed_out); kept || err != nil {
+		t.Errorf("THE POINT: the refusal of r1 was kept on an account holding r2: kept %v, %v", kept, err)
+	}
+	if marked := mark(); marked != "" {
+		t.Errorf("THE POINT: the account holding r2 is marked %q", marked)
+	}
+	if stale.get("error") != "" {
+		t.Errorf("THE POINT: the copy took a mark the row does not hold: %q", stale.get("error"))
+	}
+
+	// The refusal of the credential the row holds is kept, in the row and
+	// in the copy.
+	if kept, err := stale.refused("a2", "r2", linked_signed_out); !kept || err != nil {
+		t.Errorf("CONTROL: the refusal of r2 was not kept: kept %v, %v", kept, err)
+	}
+	if mark() == "" || stale.get("error") == "" {
+		t.Errorf("CONTROL: the refusal of the row's own credential left it unmarked: row %q, copy %q", mark(), stale.get("error"))
+	}
+
+	// With no refresh token, the access token tells the sign-in.
+	if err := db.account_data_set("renewed", map[string]any{"error": nil, "refresh": nil, "token": "a3"}); err != nil {
+		t.Fatal(err)
+	}
+	if kept, _ := stale.refused("a2", "", linked_signed_out); kept || mark() != "" {
+		t.Errorf("THE POINT: the refusal of access token a2 was kept on an account holding a3: kept %v, %q", kept, mark())
+	}
+	if kept, _ := stale.refused("a3", "", linked_signed_out); !kept || mark() == "" {
+		t.Errorf("CONTROL: the refusal of the row's own access token was not kept: kept %v", kept)
 	}
 }
 
@@ -1160,9 +1254,10 @@ func TestBlueskySignInFailureKeepsTheAccount(t *testing.T) {
 	}
 
 	// The session expires and the refresh fails, its connection dropped or
-	// answered with a server error: nothing more is asked, and nothing
-	// changes.
-	for _, status := range []int{0, 502} {
+	// answered with a server error, a timeout, a limit or an answer with no
+	// session in it: nothing more is asked, nothing changes, and the request
+	// fails with the refresh's own failure.
+	for _, status := range []int{0, 502, 408, 429, 200} {
 		fake.lock.Lock()
 		fake.expired = true
 		fake.failing = map[string]int{"refresh": status}
@@ -1176,10 +1271,43 @@ func TestBlueskySignInFailureKeepsTheAccount(t *testing.T) {
 			t.Fatalf("CONTROL: the request went through with its session expired and the refresh failing (%d)", status)
 		}
 		kept(fmt.Sprintf("a refresh that failed (%d)", status))
+		if err := bluesky_verify(context.Background(), linked_get(alice, id)); err == nil || strings.Contains(err.Error(), "Token has expired") {
+			t.Errorf("THE POINT: a request whose refresh failed (%d) answered %v, not the refresh's failure", status, err)
+		}
+	}
+
+	// A refresh refused by any other answer of the 400s goes on to the
+	// password, which signs in again.
+	for _, status := range []int{401, 403, 404} {
+		if err := db_user(alice, "user").account_data_set(id, map[string]any{"token": "a1", "refresh": "r1"}); err != nil {
+			t.Fatal(err)
+		}
+		fake.lock.Lock()
+		fake.expired = true
+		fake.failing = map[string]int{"refresh": status}
+		fake.issue = bluesky_fake_session{access: "a6", refresh: "r6"}
+		fake.lock.Unlock()
+		before := signins()
+		if !test() {
+			t.Fatalf("THE POINT: a refresh refused (%d) did not go on to the password", status)
+		}
+		if signins() != before+1 {
+			t.Fatalf("CONTROL: %d sign-ins after a refresh refused (%d), want 1", signins()-before, status)
+		}
+		if l := linked_get(alice, id); l.get("error") != "" || l.get("token") != "a6" || l.get("refresh") != "r6" {
+			t.Errorf("THE POINT: the sign-in after a refresh refused (%d) left %v", status, l.data)
+		}
+	}
+	fake.lock.Lock()
+	fake.issue = bluesky_fake_session{}
+	fake.lock.Unlock()
+	if err := db_user(alice, "user").account_data_set(id, map[string]any{"token": "a1", "refresh": "r1"}); err != nil {
+		t.Fatal(err)
 	}
 
 	// The refresh is refused and the sign-in with the password fails.
 	fake.lock.Lock()
+	fake.expired = true
 	fake.refused = true
 	fake.failing = map[string]int{"signin": 503}
 	fake.lock.Unlock()
@@ -1194,7 +1322,7 @@ func TestBlueskySignInFailureKeepsTheAccount(t *testing.T) {
 	// The copy the renewal failed on keeps its session too, for its next
 	// request or any later save of it.
 	held := linked_get(alice, id)
-	if err := bluesky_renew(context.Background(), held); err == nil || err == linked_signed_out {
+	if err := bluesky_renew(context.Background(), held, "a1"); err == nil || errors.Is(err, linked_signed_out) {
 		t.Fatalf("CONTROL: the renewal with the sign-in failing answered %v", err)
 	}
 	if held.get("token") != "a1" {
@@ -1213,6 +1341,43 @@ func TestBlueskySignInFailureKeepsTheAccount(t *testing.T) {
 		t.Errorf("THE POINT: the renewal once the server answered again left %v", l.data)
 	}
 
+	// A sign-in answered with a session for another account signs the
+	// account out, and keeps none of that session.
+	fake.lock.Lock()
+	fake.refused = true
+	fake.issue = bluesky_fake_session{access: "a4", refresh: "r4", did: "did:plc:someoneelse"}
+	fake.lock.Unlock()
+	if err := db_user(alice, "user").account_data_set(id, map[string]any{"token": "a0"}); err != nil {
+		t.Fatal(err)
+	}
+	if test() {
+		t.Fatal("CONTROL: the request went through with a session for another account")
+	}
+	if l := linked_get(alice, id); l.get("error") == "" || l.get("token") == "a4" || l.get("refresh") == "r4" {
+		t.Errorf("THE POINT: a session for another account left the account %v", l.data)
+	}
+	fake.lock.Lock()
+	fake.issue = bluesky_fake_session{}
+	fake.lock.Unlock()
+	if err := db_user(alice, "user").account_data_set(id, map[string]any{"error": nil}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A sign-in answered with a session that names no account is a failure
+	// that may pass: the account is kept, and none of that session.
+	fake.lock.Lock()
+	fake.issue = bluesky_fake_session{access: "a5", refresh: "r5", anonymous: true}
+	fake.lock.Unlock()
+	if test() {
+		t.Fatal("CONTROL: the request went through with a session that names no account")
+	}
+	if l := linked_get(alice, id); l.get("error") != "" || l.get("token") == "a5" || l.get("refresh") == "r5" {
+		t.Errorf("THE POINT: a session that names no account left the account %v", l.data)
+	}
+	fake.lock.Lock()
+	fake.issue = bluesky_fake_session{}
+	fake.lock.Unlock()
+
 	// A sign-in the server refuses still signs the account out.
 	if err := db_user(alice, "user").account_data_set(id, map[string]any{"token": "a0", "password": "wrong"}); err != nil {
 		t.Fatal(err)
@@ -1222,6 +1387,247 @@ func TestBlueskySignInFailureKeepsTheAccount(t *testing.T) {
 	}
 	if l := linked_get(alice, id); l.get("error") == "" {
 		t.Error("THE POINT: a refused sign-in left the account unmarked")
+	}
+}
+
+// TestBlueskyRenewalsOneAtATime: an account's copies renewed its session at
+// once, each with the refresh token it held. On a server that keeps no grace
+// for a refresh token used twice, the second refresh was refused and spent a
+// password sign-in, whose session was written over the one just renewed,
+// leaving that standing. The copies renew one at a time, and one whose
+// refused token the account no longer holds takes up the session it does. A
+// renewal is kept only where the account still holds the refresh token it
+// spent: an account linked again meanwhile keeps the new link's session,
+// which the copy takes up.
+func TestBlueskyRenewalsOneAtATime(t *testing.T) {
+	alice, fake := bluesky_test_setup(t)
+	thread := linked_thread_plain(alice)
+	fn := sl.NewBuiltin("test", nil)
+	link := func(issue bluesky_fake_session) string {
+		t.Helper()
+		fake.lock.Lock()
+		fake.issue = issue
+		fake.lock.Unlock()
+		account := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("bluesky")}, linked_kwargs("handle", fake.handle, "password", "app-pass")))
+		linked_endings.Wait()
+		id, _ := account["id"].(string)
+		return id
+	}
+	id := link(bluesky_fake_session{})
+	stored := func() *linked {
+		t.Helper()
+		l := linked_get(alice, id)
+		if l == nil {
+			t.Fatal("CONTROL: the account is gone")
+		}
+		return l
+	}
+	counts := func() (int, int) {
+		fake.lock.Lock()
+		defer fake.lock.Unlock()
+		return fake.refreshes, fake.signins
+	}
+	// renewing counts the account's renewals under way or waiting their turn.
+	renewing := func() int {
+		linked_renewals.Lock()
+		defer linked_renewals.Unlock()
+		if slot := linked_renewals.slots[alice.UID+"\x00"+id]; slot != nil {
+			return slot.count
+		}
+		return 0
+	}
+	ask := func(l *linked) chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := bluesky_xrpc(context.Background(), l, "GET", "com.atproto.server.getSession", nil, nil, "", nil)
+			done <- err
+		}()
+		return done
+	}
+	// stall holds each refresh until the function it answers is called.
+	stall := func() func() {
+		channel := make(chan struct{})
+		fake.lock.Lock()
+		fake.stall = channel
+		fake.lock.Unlock()
+		var once sync.Once
+		release := func() { once.Do(func() { close(channel) }) }
+		t.Cleanup(release)
+		return release
+	}
+
+	// Two copies read before their session expires, on a server whose
+	// refresh token renews once, the account still marked by an earlier
+	// refusal. The first renews, and while its refresh is under way the
+	// second meets the expiry too and waits its turn; without one, its
+	// refresh would be the server's second, and it is let go after a while.
+	if err := db_user(alice, "user").account_data_set(id, map[string]any{"error": "refused before"}); err != nil {
+		t.Fatal(err)
+	}
+	first, second := stored(), stored()
+	fake.lock.Lock()
+	fake.expired, fake.once = true, true
+	fake.lock.Unlock()
+	refreshes, signins := counts()
+	release := stall()
+	one := ask(first)
+	wait(t, "CONTROL: the first copy's refresh", func() bool { r, _ := counts(); return r == refreshes+1 })
+	two := ask(second)
+	for deadline := time.Now().Add(2 * time.Second); renewing() < 2 && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	release()
+	if err := <-one; err != nil {
+		t.Errorf("THE POINT: the first copy's request answered %v", err)
+	}
+	if err := <-two; err != nil {
+		t.Errorf("THE POINT: the second copy's request answered %v", err)
+	}
+	if r, s := counts(); r-refreshes != 1 || s != signins {
+		t.Errorf("THE POINT: the two copies' renewals asked for %d refreshes and %d sign-ins, want one refresh and no sign-in", r-refreshes, s-signins)
+	}
+	if l := stored(); l.get("token") != "a2" || l.get("refresh") != "r2" || l.get("error") != "" {
+		t.Errorf("THE POINT: the account holds %q / %q, marked %q, want the session renewed, a2 / r2, and no mark", l.get("token"), l.get("refresh"), l.get("error"))
+	}
+	if second.get("token") != "a2" || second.get("refresh") != "r2" || second.get("error") != "" {
+		t.Errorf("THE POINT: the second copy holds %q / %q, marked %q, want the session the first renewed", second.get("token"), second.get("refresh"), second.get("error"))
+	}
+
+	// A copy renewing while the account is linked again with another
+	// session, its refresh answered after the link.
+	if err := db_user(alice, "user").account_data_set(id, map[string]any{"token": "a1", "refresh": "r1"}); err != nil {
+		t.Fatal(err)
+	}
+	third := stored()
+	fake.lock.Lock()
+	fake.expired, fake.refused = true, false
+	fake.lock.Unlock()
+	refreshes, _ = counts()
+	release = stall()
+	done := ask(third)
+	wait(t, "CONTROL: the third copy's refresh", func() bool { r, _ := counts(); return r == refreshes+1 })
+	if again := link(bluesky_fake_session{access: "a3", refresh: "r3"}); again != id {
+		t.Fatalf("CONTROL: linking again made account %q, want %q", again, id)
+	}
+	release()
+	if err := <-done; err != nil {
+		t.Errorf("THE POINT: the request of the copy renewing across the link answered %v", err)
+	}
+	if l := stored(); l.get("token") != "a3" || l.get("refresh") != "r3" {
+		t.Errorf("THE POINT: the renewal under way left the account %q / %q, want the new link's a3 / r3", l.get("token"), l.get("refresh"))
+	}
+	if third.get("token") != "a3" || third.get("refresh") != "r3" {
+		t.Errorf("THE POINT: the copy renewing across the link went on with %q / %q, want the new link's a3 / r3", third.get("token"), third.get("refresh"))
+	}
+	// The session the renewal brought, which no row holds, is ended on the
+	// server, as the link ended the one it replaced.
+	linked_endings.Wait()
+	fake.lock.Lock()
+	deleted := strings.Join(fake.deleted, ", ")
+	fake.lock.Unlock()
+	if !strings.Contains(deleted, "r1") || !strings.Contains(deleted, "r2") {
+		t.Errorf("THE POINT: the sessions deleted were %q, want the one the link replaced, r1, and the one the renewal brought, r2", deleted)
+	}
+}
+
+// TestBlueskyOAuthRenewalAnswers: an OAuth refresh answered with tokens for
+// another account failed as one that may pass, renewed again by every
+// request, where a password sign-in for another account signs the account
+// out; and an answer with no token, tokens for another account or a failure
+// of the server all failed as "the token refresh failed with status N",
+// hiding what was wrong. Tokens for another account are a refusal, which
+// marks the account; an answer that names no account, holds no token or
+// fails at the server may pass, each saying so, with what the server said; a
+// renewal that goes through ends any mark of the account refused.
+func TestBlueskyOAuthRenewalAnswers(t *testing.T) {
+	alice, fake := bluesky_test_setup(t)
+	_, private, err := key_generate(key_p256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := bluesky_session_key(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwk := bluesky_jwk(&key.PublicKey)
+	fake.lock.Lock()
+	fake.thumbprint = fmt.Sprint(jwk["x"], jwk["y"])
+	fake.lock.Unlock()
+	db := db_user(alice, "user")
+	held := map[string]any{"id": fake.did, "did": fake.did, "handle": fake.handle, "pds": fake.server.URL, "server": fake.handle, "oauth": true, "token": "at1", "refresh": "rt1", "key": private, "client": "https://example.com/oauth/client-metadata.json", "issuer": fake.server.URL}
+	db.exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('oauth', 'bluesky', 'Alice', ?, ?, 1, 1, 1)", fake.handle, json_encode(held))
+	grant := func(changes map[string]any) map[string]any {
+		answer := map[string]any{"access_token": "at2", "refresh_token": "rt2", "token_type": "DPoP", "sub": fake.did, "scope": bluesky_scope, "expires_in": 3600}
+		for key, value := range changes {
+			if value == nil {
+				delete(answer, key)
+			} else {
+				answer[key] = value
+			}
+		}
+		return answer
+	}
+	// renew asks with the account's expired token, the server answering its
+	// refresh as given, and answers the account as its row holds it after.
+	renew := func(failing map[string]int, answer map[string]any) (*linked, error) {
+		t.Helper()
+		fake.lock.Lock()
+		fake.expired, fake.failing, fake.grant = true, failing, answer
+		fake.lock.Unlock()
+		l := linked_get(alice, "oauth")
+		if l == nil {
+			t.Fatal("CONTROL: the account is linked")
+		}
+		err := bluesky_verify(context.Background(), l)
+		return linked_get(alice, "oauth"), err
+	}
+
+	for _, c := range []struct {
+		name    string
+		failing map[string]int
+		answer  map[string]any
+		refused bool
+		cause   string
+	}{
+		{"a server error", map[string]int{"refresh": 502}, nil, false, "UpstreamFailure"},
+		{"a refusal", map[string]int{"refresh": 400}, nil, true, "UpstreamFailure"},
+		{"no token", nil, grant(map[string]any{"access_token": nil}), false, "answered no token"},
+		{"no account", nil, grant(map[string]any{"sub": nil}), false, "named no account"},
+		{"another account", nil, grant(map[string]any{"sub": "did:plc:someoneelse"}), true, "another account"},
+	} {
+		if err := db.account_data_set("oauth", map[string]any{"token": "at1", "refresh": "rt1", "error": nil}); err != nil {
+			t.Fatal(err)
+		}
+		l, err := renew(c.failing, c.answer)
+		if err == nil {
+			t.Errorf("CONTROL (%s): the renewal went through", c.name)
+			continue
+		}
+		if errors.Is(err, linked_signed_out) != c.refused || (l.get("error") != "") != c.refused {
+			t.Errorf("THE POINT (%s): answered %v and marked %q, want refused %v", c.name, err, l.get("error"), c.refused)
+		}
+		if !strings.Contains(err.Error(), c.cause) {
+			t.Errorf("THE POINT (%s): answered %q, which does not say %q", c.name, err, c.cause)
+		}
+		if l.get("token") != "at1" || l.get("refresh") != "rt1" {
+			t.Errorf("THE POINT (%s): the account went on with %q / %q, want at1 / rt1 kept", c.name, l.get("token"), l.get("refresh"))
+		}
+	}
+
+	// The account marked by the last refusal, a renewal that goes through
+	// ends the mark. The fake's resource and authorization servers share its
+	// host, each with a nonce of its own, and a request takes up one nonce:
+	// the resource server's is held again, as a request before would leave
+	// it, where the last refresh left the authorization server's.
+	if u, err := url.Parse(fake.server.URL); err == nil {
+		bluesky_nonce_set(u.Host, "p1")
+	}
+	l, err := renew(nil, nil)
+	if err != nil || l.get("token") != "at2" || l.get("refresh") != "rt2" {
+		t.Fatalf("CONTROL: the renewal answered %v and left %q / %q, want at2 / rt2", err, l.get("token"), l.get("refresh"))
+	}
+	if l.get("error") != "" {
+		t.Errorf("THE POINT: a renewal that went through left the account marked %q", l.get("error"))
 	}
 }
 
@@ -1340,7 +1746,8 @@ func TestBlueskyClientPublicURL(t *testing.T) {
 // to renew or end it as: its renewal asks the user to link the account again
 // (linked_signed_out) rather than failing with an error that says nothing,
 // and no revocation is sent; with its client id it is revoked, its refresh
-// token and its access token.
+// token and its access token, at the authorization server that granted them
+// alone, and renewed there alone.
 func TestBlueskySessionWithoutClient(t *testing.T) {
 	alice, fake := bluesky_test_setup(t)
 	_, private, err := key_generate(key_p256)
@@ -1361,9 +1768,31 @@ func TestBlueskySessionWithoutClient(t *testing.T) {
 		t.Errorf("THE POINT: a session with no client id was revoked as some client: %d", n)
 	}
 	l.data["client"] = "https://example.com/oauth/client-metadata.json"
+	l.data["issuer"] = "https://elsewhere.example"
+	bluesky_forget(context.Background(), l)
+	if n := revoked(); n != 0 {
+		t.Errorf("THE POINT: a session's tokens went to an authorization server other than the one that granted them: %d revocations", n)
+	}
+	l.data["issuer"] = fake.server.URL
 	bluesky_forget(context.Background(), l)
 	if n := revoked(); n != 2 {
 		t.Errorf("CONTROL: a session with its client id was revoked %d times, want 2: its refresh token and its access token", n)
+	}
+
+	// Its refresh token is renewed only at the server that granted it.
+	refreshes := func() int {
+		fake.lock.Lock()
+		defer fake.lock.Unlock()
+		return fake.refreshes
+	}
+	l.data["issuer"] = "https://elsewhere.example"
+	if err := bluesky_renew_oauth(context.Background(), l); !errors.Is(err, linked_signed_out) || !strings.Contains(fmt.Sprint(err), "elsewhere.example") || refreshes() != 0 {
+		t.Errorf("THE POINT: renewing a session granted elsewhere = %v with %d refreshes sent, want linked_signed_out naming the server it was granted at, and none", err, refreshes())
+	}
+	l.data["issuer"] = fake.server.URL
+	bluesky_renew_oauth(context.Background(), l)
+	if n := refreshes(); n != 1 {
+		t.Errorf("CONTROL: renewing at the server that granted the session sent %d refreshes, want 1", n)
 	}
 }
 

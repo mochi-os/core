@@ -3221,10 +3221,11 @@ func rooms_leave(ctx context.Context, user string, room string) error {
 		return nil
 	}
 	// An invitation is declined through the server it came from, each
-	// sender's through their own, a knock withdrawn through the server it
-	// went through.
+	// sender's through their own, first seen first as sync_invited and
+	// rooms_outofband read them, a knock withdrawn through the server it went
+	// through.
 	var servers []spec.ServerName
-	if rows, _ := networks_database().rows("select sender from invites where room=? and user=? order by created desc", room, user); len(rows) > 0 {
+	if rows, _ := networks_database().rows("select sender from invites where room=? and user=? order by created, sender", room, user); len(rows) > 0 {
 		for _, row := range rows {
 			if inviter, err := spec.NewUserID(row_string(row, "sender"), true); err == nil && !slices.Contains(servers, inviter.Domain()) {
 				servers = append(servers, inviter.Domain())

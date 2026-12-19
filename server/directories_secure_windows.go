@@ -13,6 +13,8 @@
 package main
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1512,7 +1514,9 @@ func ini_returned(name, absolute, setting string, own bool, trust *directories_t
 // checks and copies back. What was moved is opened sharing reading alone, so
 // no process writes to it while it is copied, and one still holding it open
 // for writing refuses the open: no copy is made then, and held says so, for
-// the way back to tell the operator (directories_uncopied).
+// the way back to tell the operator (directories_uncopied). A copy that fails
+// is deleted, and one that saw what was moved change while it was read (a
+// writer holding a view it mapped before) is told as held too.
 func ini_frozen(handle windows.Handle, place, name string, trust *directories_trust) (string, bool) {
 	source, err := directories_create(handle, name, directories_reading|windows.FILE_READ_DATA, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, windows.FILE_SHARE_READ, nil)
 	if err != nil {
@@ -1531,8 +1535,13 @@ func ini_frozen(handle windows.Handle, place, name string, trust *directories_tr
 	}
 	frozen := name + "-checked"
 	destination := directories_join(place, frozen)
-	if err := directories_copy(source, directories_join(place, name), handle, frozen, destination, trust); err != nil {
-		return "", false
+	if err := directories_copy(source, directories_join(place, name), handle, frozen, destination, trust, true); err != nil {
+		// Part of a copy is not what was moved, and nothing may name it.
+		if partial, err := directories_relative(handle, frozen, directories_relocating, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE); err == nil {
+			directories_remove(partial)
+			windows.CloseHandle(partial)
+		}
+		return "", errors.Is(err, windows.ERROR_SHARING_VIOLATION)
 	}
 	return destination, false
 }
@@ -2262,7 +2271,7 @@ func directories_move(from windows.Handle, name, path string, into windows.Handl
 				return err
 			}
 		}
-	} else if err := directories_copy(old, path, into, again, destination, trust); err != nil {
+	} else if err := directories_copy(old, path, into, again, destination, trust, false); err != nil {
 		return err
 	}
 	if err := directories_remove(old); err != nil {
@@ -2318,8 +2327,13 @@ func directories_fresh(into windows.Handle, name, path string, trust *directorie
 // directories_copy copies old, the file at path, to a new file named name in
 // into, at destination, with old's times and attributes, and flushes it. A
 // file there already is a copy an interrupted replacement made, not known to
-// be whole: it is deleted and copied again.
-func directories_copy(old windows.Handle, path string, into windows.Handle, name, destination string, trust *directories_trust) error {
+// be whole: it is deleted and copied again. Where check is set (a frozen copy
+// the operator is to judge), old is read again once copied, and a copy of what
+// changed while it was read fails as a sharing violation: whatever the volume
+// makes of a handle sharing only reading, a process still writing to old
+// through a view it mapped before leaves no torn copy. A move's copy, whose
+// original is deleted once it is made, is not read twice.
+func directories_copy(old windows.Handle, path string, into windows.Handle, name, destination string, trust *directories_trust, check bool) error {
 	fresh, err := directories_relative(into, name, windows.GENERIC_WRITE|directories_reading, windows.FILE_CREATE, windows.FILE_NON_DIRECTORY_FILE)
 	if errors.Is(err, fs.ErrExist) {
 		if err := directories_stale(into, name, destination, trust); err != nil {
@@ -2332,6 +2346,7 @@ func directories_copy(old windows.Handle, path string, into windows.Handle, name
 	}
 	defer windows.CloseHandle(fresh)
 	buffer := make([]byte, 1<<16)
+	copied := sha256.New()
 	for {
 		// A stop is taken between chunks: the copy left is deleted and made
 		// again by the next start, since it is not known to be whole.
@@ -2345,6 +2360,7 @@ func directories_copy(old windows.Handle, path string, into windows.Handle, name
 		if read == 0 {
 			break
 		}
+		copied.Write(buffer[:read])
 		for written := uint32(0); written < read; {
 			var count uint32
 			if err := windows.WriteFile(fresh, buffer[written:read], &count, nil); err != nil {
@@ -2362,6 +2378,28 @@ func directories_copy(old windows.Handle, path string, into windows.Handle, name
 				return fmt.Errorf("write %s: %w", destination, io.ErrShortWrite)
 			}
 			written += count
+		}
+	}
+	if check {
+		if _, err := windows.Seek(old, 0, 0); err != nil {
+			return directories_failure(0, "", path, "read", err, trust)
+		}
+		again := sha256.New()
+		for {
+			if err := directories_step(); err != nil {
+				return err
+			}
+			var read uint32
+			if err := windows.ReadFile(old, buffer, &read, nil); err != nil {
+				return directories_failure(0, "", path, "read", err, trust)
+			}
+			if read == 0 {
+				break
+			}
+			again.Write(buffer[:read])
+		}
+		if !bytes.Equal(copied.Sum(nil), again.Sum(nil)) {
+			return fmt.Errorf("%s changed while it was copied to %s; start Mochi again: %w", path, destination, windows.ERROR_SHARING_VIOLATION)
 		}
 	}
 	var basic directories_basic
@@ -3328,7 +3366,8 @@ func directories_frozen_tree(source windows.Handle, path string, duplicate windo
 // a regular file is not copied, nor one costing more than paid, what its
 // directory's copy charged for it already, and what is left of the start's
 // directories_frozen_maximum (directories_frozen_charge), and a copy cut short
-// is deleted, never left to be taken for whole. True once it is copied.
+// is deleted, never left to be taken for whole; one that saw the file change
+// while it was read is deleted too, and held. True once it is copied.
 func directories_frozen(parent windows.Handle, name, path string, into windows.Handle, frozen, destination string, paid int64, trust *directories_trust) (bool, bool) {
 	source, err := directories_create(parent, name, directories_reading|windows.FILE_READ_DATA, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE, nil)
 	if err != nil {
@@ -3346,12 +3385,12 @@ func directories_frozen(parent windows.Handle, name, path string, into windows.H
 	if !directories_frozen_charge(trust, int64(information.FileSizeHigh)<<32|int64(information.FileSizeLow), paid) {
 		return false, false
 	}
-	if err := directories_copy(source, path, into, frozen, destination, trust); err != nil {
+	if err := directories_copy(source, path, into, frozen, destination, trust, true); err != nil {
 		if partial, err := directories_relative(into, frozen, directories_relocating, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE); err == nil {
 			directories_remove(partial)
 			windows.CloseHandle(partial)
 		}
-		return false, false
+		return false, errors.Is(err, windows.ERROR_SHARING_VIOLATION)
 	}
 	return true, false
 }

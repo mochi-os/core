@@ -37,7 +37,8 @@ type SignedRecord struct {
 	// refreshes the record only with a later one (peer_record_refresh), so a
 	// replay of the last one refreshes nothing.
 	Expires int64
-	// Saved is when peers.db's row was last written.
+	// Saved is when this run of the server last wrote peers.db's row, 0 for
+	// a record loaded at start.
 	Saved int64
 }
 
@@ -362,7 +363,9 @@ func peer_record_save(id string, data []byte, sequence uint64, updated int64, ex
 // announcement must pass is taken as twice that past the row's. A replay of
 // one of them then refreshes nothing, and the subject's next routine
 // announcement, peers_publish_interval after its last, still passes before
-// the record goes stale.
+// the record goes stale. A record loaded counts as never saved, so its first
+// refresh after the start writes its row: a server restarting more often
+// than the refresh interval still keeps its rows fresh for the sweep.
 func peer_records_load() {
 	var rows []peer_record_row
 	db := db_open("db/peers.db")
@@ -372,7 +375,7 @@ func peer_records_load() {
 	}
 	peer_records_lock.Lock()
 	for _, r := range rows {
-		peer_records[r.ID] = SignedRecord{Envelope: r.Record, Sequence: uint64(r.Sequence), Updated: r.Updated, Expires: r.Expires + 2*peer_record_refresh_interval, Saved: r.Updated}
+		peer_records[r.ID] = SignedRecord{Envelope: r.Record, Sequence: uint64(r.Sequence), Updated: r.Updated, Expires: r.Expires + 2*peer_record_refresh_interval}
 	}
 	peer_records_lock.Unlock()
 }

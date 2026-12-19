@@ -353,11 +353,10 @@ func api_user_code_verify(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 // spend a step-up proof, returning True if valid (and consuming it), and mark
 // the request as having passed one (reauthentication_mark). The proof is
 // earned through mochi.user.code.verify / totp.verify / passkey.verify.
-// Requires user/reauthentication/write; user/sessions/write, which gated it
-// before and also revokes the user's sessions, is accepted for one release,
-// for an app deployed before it holds the new one.
+// Requires user/reauthentication/write, which core grants the apps that ask
+// for a step-up by default (apps_seed_default_permissions at every start).
 func api_user_session_reauthenticate(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	if err := require_permission(t, fn, "user/reauthentication/write"); err != nil && require_permission(t, fn, "user/sessions/write") != nil {
+	if err := require_permission(t, fn, "user/reauthentication/write"); err != nil {
 		return sl_error(fn, "%v", err)
 	}
 	user := principal_caller(t)

@@ -1531,7 +1531,7 @@ func TestDirectoriesStepStopsWhenTheServiceStops(t *testing.T) {
 		"func directories_swap(":     1,
 		"func directories_emptied(":  1,
 		"func directories_move(":     1,
-		"func directories_copy(":     1,
+		"func directories_copy(":     2, // the copy's chunks, and a frozen copy's second reading
 		"func directories_purge(":    1,
 		"func directories_discard(":  1,
 		"func directories_tree(":     1,
@@ -3298,7 +3298,7 @@ func TestDirectoriesReplacementWorksThroughHandles(t *testing.T) {
 	fresh := strings.Index(body, "fresh, err := directories_fresh(into, again, destination, trust)")
 	list := strings.LastIndex(body, "listed, err := directories_list(old, path)")
 	recurse := strings.Index(body, "if err := directories_dispose(old, entry.name, inner, directories_move(old, entry.name, inner, fresh, entry.name, directories_join(destination, entry.name), trust), trust); err != nil {")
-	copied := strings.Index(body, "} else if err := directories_copy(old, path, into, again, destination, trust); err != nil {")
+	copied := strings.Index(body, "} else if err := directories_copy(old, path, into, again, destination, trust, false); err != nil {")
 	removed := strings.LastIndex(body, "if err := directories_remove(old); err != nil {")
 	if open < 0 || examine < open || reparse < examine || empty < reparse || entry < empty || strings.LastIndex(body, "fresh, err := directories_fresh(into, again, destination, trust)") < entry || list < fresh || recurse < list || copied < recurse || removed < copied {
 		t.Errorf("directories_move does not judge, then make again or copy, then delete: open@%d examine@%d reparse@%d empty@%d entry@%d fresh@%d list@%d recurse@%d copied@%d removed@%d", open, examine, reparse, empty, entry, fresh, list, recurse, copied, removed)
@@ -3312,6 +3312,20 @@ func TestDirectoriesReplacementWorksThroughHandles(t *testing.T) {
 	flush := strings.Index(body, "windows.FlushFileBuffers(fresh)")
 	if create < 0 || stale < create || read < stale || write < read || times < write || flush < times || !strings.Contains(body, "basic.attributes = directories_settable(basic.attributes)") {
 		t.Errorf("directories_copy does not create a new file, replacing an interrupted copy, and copy the data, the times and the attributes before flushing it: create@%d stale@%d read@%d write@%d times@%d flush@%d", create, stale, read, write, times, flush)
+	}
+	// What was copied is read again, and a copy of what changed while it was
+	// read fails as a sharing violation, held, whatever the volume made of
+	// the handle sharing only reading.
+	hashed := strings.Index(body, "copied.Write(buffer[:read])")
+	again := strings.Index(body, "if check {\n\t\tif _, err := windows.Seek(old, 0, 0); err != nil {")
+	compared := strings.Index(body, "if !bytes.Equal(copied.Sum(nil), again.Sum(nil)) {")
+	refused := strings.Index(body, "windows.ERROR_SHARING_VIOLATION)")
+	if hashed < read || write < hashed || again < write || compared < again || refused < compared || times < refused {
+		t.Errorf("THE POINT: directories_copy keeps a copy of a file that changed while it was read: hashed@%d again@%d compared@%d refused@%d times@%d", hashed, again, compared, refused, times)
+	}
+	// The second reading stops when the server is told to, as the first does.
+	if reread := body[max(again, 0):max(compared, 0)]; !strings.Contains(reread, "if err := directories_step(); err != nil {") {
+		t.Errorf("THE POINT: directories_copy's second reading of a large file never stops for a stop the server is told of:\n%s", reread)
 	}
 	body = static_function_source(t, text, "func directories_rename(")
 	if !strings.Contains(body, "renaming.root = parent") || !strings.Contains(body, "windows.NtSetInformationFile(handle, &block, (*byte)(unsafe.Pointer(renaming)), uint32(size), windows.FileRenameInformation)") || strings.Contains(body, "renaming.flags =") {
@@ -3584,8 +3598,14 @@ func TestServerCreatesTheWindowsConfigurationBeforeReadingIt(t *testing.T) {
 	// reading alone, so no process writes to what was moved while it is
 	// copied, and one holding it open for writing is told as held.
 	frozen := static_function_source(t, text, "func ini_frozen(")
-	if !strings.Contains(frozen, "source, err := directories_create(handle, name, directories_reading|windows.FILE_READ_DATA, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, windows.FILE_SHARE_READ, nil)") || !strings.Contains(frozen, "return \"\", errors.Is(err, windows.ERROR_SHARING_VIOLATION)") || !strings.Contains(frozen, "if err != nil || object.reparse() || object.directory() || object.attributes&ini_device != 0 {\n\t\treturn \"\", false\n\t}") || !strings.Contains(frozen, "if err := directories_copy(source, directories_join(place, name), handle, frozen, destination, trust); err != nil {") {
+	if !strings.Contains(frozen, "source, err := directories_create(handle, name, directories_reading|windows.FILE_READ_DATA, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, windows.FILE_SHARE_READ, nil)") || !strings.Contains(frozen, "return \"\", errors.Is(err, windows.ERROR_SHARING_VIOLATION)") || !strings.Contains(frozen, "if err != nil || object.reparse() || object.directory() || object.attributes&ini_device != 0 {\n\t\treturn \"\", false\n\t}") || !strings.Contains(frozen, "if err := directories_copy(source, directories_join(place, name), handle, frozen, destination, trust, true); err != nil {") {
 		t.Errorf("THE POINT: ini_frozen copies what is not a regular file, elsewhere than its place, or while another process may write to it:\n%s", frozen)
+	}
+	// A copy that failed, or saw what was moved change, is deleted, and a
+	// change is told as held.
+	failed := frozen[strings.Index(frozen, "if err := directories_copy("):]
+	if !strings.Contains(failed, "if partial, err := directories_relative(handle, frozen, directories_relocating, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE); err == nil {\n\t\t\tdirectories_remove(partial)") || !strings.Contains(failed, "return \"\", errors.Is(err, windows.ERROR_SHARING_VIOLATION)") {
+		t.Errorf("THE POINT: ini_frozen leaves a copy that failed, or does not tell a change as held:\n%s", frozen)
 	}
 	// mochi.conf another account may keep as its own is replaced by renaming
 	// it aside and copying it back elevated, never by a configuration named
@@ -3682,11 +3702,14 @@ func TestDirectoriesFreezeWhatMayBePutBack(t *testing.T) {
 		t.Errorf("THE POINT: directories_expel does not copy what may be put back once it is moved, recorded, before the move is named: moved@%d frozen@%d recorded@%d\n%s", moved, frozen, recorded, expel)
 	}
 	file := static_function_source(t, text, "func directories_frozen(")
-	if !strings.Contains(file, "source, err := directories_create(parent, name, directories_reading|windows.FILE_READ_DATA, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE, nil)") || !strings.Contains(file, "return false, errors.Is(err, windows.ERROR_SHARING_VIOLATION)") || !strings.Contains(file, "if err != nil || object.reparse() || object.directory() || object.attributes&ini_device != 0 {") || !strings.Contains(file, "if err := directories_copy(source, path, into, frozen, destination, trust); err != nil {\n\t\tif partial, err := directories_relative(into, frozen, directories_relocating, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE); err == nil {\n\t\t\tdirectories_remove(partial)") {
+	if !strings.Contains(file, "source, err := directories_create(parent, name, directories_reading|windows.FILE_READ_DATA, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE, nil)") || !strings.Contains(file, "return false, errors.Is(err, windows.ERROR_SHARING_VIOLATION)") || !strings.Contains(file, "if err != nil || object.reparse() || object.directory() || object.attributes&ini_device != 0 {") || !strings.Contains(file, "if err := directories_copy(source, path, into, frozen, destination, trust, true); err != nil {\n\t\tif partial, err := directories_relative(into, frozen, directories_relocating, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE); err == nil {\n\t\t\tdirectories_remove(partial)") {
 		t.Errorf("THE POINT: directories_frozen copies a file another process may write to, what is not a regular file, or leaves a copy cut short:\n%s", file)
 	}
+	if failed := file[strings.Index(file, "if err := directories_copy("):]; !strings.Contains(failed, "return false, errors.Is(err, windows.ERROR_SHARING_VIOLATION)") {
+		t.Errorf("THE POINT: directories_frozen does not tell a copy that saw what was moved change as held:\n%s", file)
+	}
 	bounded := strings.Index(file, "if !directories_frozen_charge(trust, int64(information.FileSizeHigh)<<32|int64(information.FileSizeLow), paid) {\n\t\treturn false, false\n\t}")
-	copying := strings.Index(file, "if err := directories_copy(source, path, into, frozen, destination, trust); err != nil {")
+	copying := strings.Index(file, "if err := directories_copy(source, path, into, frozen, destination, trust, true); err != nil {")
 	if bounded < 0 || copying < bounded {
 		t.Errorf("THE POINT: directories_frozen copies a file without holding the start's copies within directories_frozen_maximum:\n%s", file)
 	}

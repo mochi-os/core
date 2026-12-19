@@ -27,6 +27,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -234,7 +235,7 @@ func bluesky_session(ctx context.Context, l *linked) error {
 	if status == 400 || status == 401 {
 		return fmt.Errorf("%w: %v", bluesky_refused, linked_failure(status, body))
 	}
-	if status < 200 || status > 299 || session.Access == "" {
+	if status < 200 || status > 299 || session.Access == "" || session.DID == "" {
 		return fmt.Errorf("the sign-in failed: %v", linked_failure(status, body))
 	}
 	if session.DID != l.get("did") {
@@ -255,13 +256,15 @@ func bluesky_session(ctx context.Context, l *linked) error {
 // bluesky_refresh_session renews an app-password session, or signs in again
 // when the server refuses the refresh. The account is signed out only by a
 // refusal: a failure that may pass, of the refresh or the sign-in, is the
-// request's own, and the next request renews again.
+// request's own, and the next request renews again. What either brings is
+// kept as bluesky_keep keeps it.
 func bluesky_refresh_session(ctx context.Context, l *linked) error {
 	var session struct {
 		Access  string `json:"accessJwt"`
 		Refresh string `json:"refreshJwt"`
 	}
-	if refresh := l.get("refresh"); refresh != "" {
+	refresh := l.get("refresh")
+	if refresh != "" {
 		request, err := http.NewRequestWithContext(ctx, "POST", l.get("pds")+"/xrpc/com.atproto.server.refreshSession", nil)
 		if err != nil {
 			return err
@@ -275,13 +278,13 @@ func bluesky_refresh_session(ctx context.Context, l *linked) error {
 		body, _ := read_limited(response.Body, linked_body_maximum)
 		response.Body.Close()
 		if response.StatusCode == 200 && json.Unmarshal(body, &session) == nil && session.Access != "" {
-			l.set("token", session.Access)
-			l.set("refresh", session.Refresh)
-			l.save()
-			return nil
+			return bluesky_keep(l, refresh, map[string]any{"token": session.Access, "refresh": session.Refresh, "error": nil})
 		}
-		if response.StatusCode != 400 && response.StatusCode != 401 {
-			return fmt.Errorf("the session refresh failed: %v", linked_failure(response.StatusCode, body))
+		// A refresh the server refuses, by any answer of the 400s but a
+		// timeout or a limit, goes on to the password, whose sign-in judges
+		// the account more narrowly; any other failure may pass.
+		if status := response.StatusCode; status < 400 || status > 499 || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests {
+			return fmt.Errorf("the session refresh failed: %v", linked_failure(status, body))
 		}
 	}
 	if l.get("password") == "" {
@@ -292,8 +295,7 @@ func bluesky_refresh_session(ctx context.Context, l *linked) error {
 	} else if err != nil {
 		return err
 	}
-	l.save()
-	return nil
+	return bluesky_keep(l, refresh, map[string]any{"token": l.get("token"), "refresh": l.get("refresh"), "handle": l.get("handle"), "error": nil})
 }
 
 // bluesky_session_delete ends an app-password session on its hosting server,
@@ -856,7 +858,11 @@ func bluesky_callback(ctx context.Context, user *User, st *oauth_state, code str
 // bluesky_renew_oauth renews the tokens with the refresh token. A session
 // whose client id is not known - one from before each kept its own, on a
 // server with no public URL set for OAuth (bluesky_client_of) - cannot be
-// renewed, and asks its user to link the account again.
+// renewed, and asks its user to link the account again. The server's
+// answer is judged as a password sign-in's is (bluesky_session): tokens for
+// another account are a refusal, which signs the account out, and an answer
+// that names no account, or holds no token, may pass. What it brings is kept
+// as bluesky_keep keeps it.
 func bluesky_renew_oauth(ctx context.Context, l *linked) error {
 	refresh := l.get("refresh")
 	if refresh == "" || bluesky_client_of(l) == "" {
@@ -865,6 +871,11 @@ func bluesky_renew_oauth(ctx context.Context, l *linked) error {
 	server, err := bluesky_authorization(ctx, l.user, l.get("pds"))
 	if err != nil {
 		return err
+	}
+	// The refresh token goes only to the server that granted it: the data
+	// server's metadata may name another one now.
+	if issuer := l.get("issuer"); issuer == "" || server.Issuer != issuer {
+		return fmt.Errorf("%w: its data server now names %q, not the authorization server %q that granted it", linked_signed_out, server.Issuer, issuer)
 	}
 	key, err := bluesky_session_key(l.get("key"))
 	if err != nil {
@@ -876,7 +887,7 @@ func bluesky_renew_oauth(ctx context.Context, l *linked) error {
 		Subject string `json:"sub"`
 		Expires int64  `json:"expires_in"`
 	}
-	status, _, err := bluesky_post_signed(ctx, l.user, l.get("server")+"|"+l.id, server, server.Token, bluesky_client_of(l), key, url.Values{
+	status, body, err := bluesky_post_signed(ctx, l.user, l.get("server")+"|"+l.id, server, server.Token, bluesky_client_of(l), key, url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {refresh},
 	}, &token)
@@ -884,16 +895,21 @@ func bluesky_renew_oauth(ctx context.Context, l *linked) error {
 		return err
 	}
 	if status == 400 || status == 401 {
-		return linked_signed_out
+		return fmt.Errorf("%w: %v", linked_signed_out, linked_failure(status, body))
 	}
-	if status < 200 || status > 299 || token.Access == "" || token.Subject != l.get("did") {
-		return fmt.Errorf("the token refresh failed with status %d", status)
+	if status < 200 || status > 299 {
+		return fmt.Errorf("the token refresh failed: %v", linked_failure(status, body))
 	}
-	l.set("token", token.Access)
-	l.set("refresh", token.Refresh)
-	l.set("expires", now()+token.Expires)
-	l.save()
-	return nil
+	if token.Access == "" {
+		return fmt.Errorf("the token refresh answered no token")
+	}
+	if token.Subject == "" {
+		return fmt.Errorf("the token refresh named no account")
+	}
+	if token.Subject != l.get("did") {
+		return fmt.Errorf("%w: the token refresh answered tokens for another account", linked_signed_out)
+	}
+	return bluesky_keep(l, refresh, map[string]any{"token": token.Access, "refresh": token.Refresh, "expires": now() + token.Expires, "error": nil})
 }
 
 // bluesky_forget ends the account's session on its server when the account is
@@ -922,6 +938,12 @@ func bluesky_forget(ctx context.Context, l *linked) {
 	server, err := bluesky_authorization(ctx, l.user, l.get("pds"))
 	if err != nil {
 		failed(err)
+		return
+	}
+	// The tokens go only to the server that granted them: the data server's
+	// metadata may name another one now.
+	if issuer := l.get("issuer"); issuer == "" || server.Issuer != issuer {
+		failed(fmt.Errorf("its data server now names %q, not the authorization server %q that granted it", server.Issuer, issuer))
 		return
 	}
 	if server.Revoke == "" {
@@ -986,12 +1008,107 @@ func bluesky_expired(status int, body []byte) bool {
 	return status == 400 && json.Unmarshal(body, &answer) == nil && answer.Error == "ExpiredToken"
 }
 
-// bluesky_renew renews whichever session the account has.
-func bluesky_renew(ctx context.Context, l *linked) error {
-	if l.data["oauth"] == true {
+// === Renewal ===
+//
+// An account's copies in memory, each app call's and each read of its row,
+// renew its session one at a time (linked_hold), each reading the row first.
+// A copy whose refused token the row no longer holds, another copy having
+// renewed it or the account linked again, takes up the session the row holds
+// instead of renewing its own. A refresh token is spent once: on a server
+// that keeps no grace for one used twice, a second refresh would be refused
+// and spend a password sign-in against the server's limit, writing its
+// session over the one just renewed, which would be left standing. What a
+// renewal brings is written only where the row still holds the refresh token
+// spent (bluesky_keep). A copy lives for one call, with no session held
+// (linked_held), so a session it takes up was renewed or linked since it read
+// the row, and has not run out: a request renews once, where a Matrix
+// account's long-lived copies renew twice (request).
+
+// bluesky_renew renews whichever session the account has, or takes up the
+// one its row holds where that is not the session of the access token the
+// refused request went with (sent).
+func bluesky_renew(ctx context.Context, l *linked, sent string) error {
+	release, err := linked_hold(ctx, l)
+	if err != nil {
+		return err
+	}
+	defer release()
+	stored, err := linked_stored(l)
+	if err != nil {
+		return err
+	}
+	bluesky_adopt(l, stored)
+	if token, _ := stored["token"].(string); token != "" && token != sent {
+		return nil
+	}
+	if l.value("oauth") == true {
 		return bluesky_renew_oauth(ctx, l)
 	}
 	return bluesky_refresh_session(ctx, l)
+}
+
+// bluesky_adopt takes into the copy the session the account's row holds: its
+// tokens and when the access token runs out, whether it is an OAuth session
+// and the key its tokens are bound to, and whether the server refused it.
+func bluesky_adopt(l *linked, stored map[string]any) {
+	l.take(map[string]any{"token": stored["token"], "refresh": stored["refresh"], "expires": stored["expires"], "oauth": stored["oauth"], "key": stored["key"], "error": stored["error"]})
+}
+
+// bluesky_keep writes to the account's row what a renewal brought, only
+// where the row still holds the refresh token spent, and takes it into the
+// copy. A row holding another by now, the account linked again meanwhile,
+// keeps it, and the copy takes up that session instead, the one the renewal
+// brought being ended (bluesky_discard). Where the write fails, what the
+// renewal brought stays changed in the copy, for its next save to write.
+func bluesky_keep(l *linked, spent string, changes map[string]any) error {
+	kept, err := db_user_brief(l.user, "user").account_data_swap(l.id, "refresh", spent, changes)
+	if err != nil {
+		warn("Linked bluesky account %s: keeping its renewed session failed: %v", l.id, err)
+		for key, value := range changes {
+			l.set(key, value)
+		}
+		return nil
+	}
+	if !kept {
+		bluesky_discard(l, changes)
+		stored, err := linked_stored(l)
+		if err != nil {
+			return err
+		}
+		bluesky_adopt(l, stored)
+		return nil
+	}
+	l.take(changes)
+	return nil
+}
+
+// bluesky_discard ends on its server the session a renewal brought that the
+// account's row did not keep, linked again or removed meanwhile: nothing
+// else holds it, so it would stand unused until it ran out. It is ended as a
+// session a link replaces is (linked_supersede), from a copy holding it
+// under no account id, on a goroutine of its own, within ten seconds.
+func bluesky_discard(l *linked, changes map[string]any) {
+	l.lock.Lock()
+	data := maps.Clone(l.data)
+	l.lock.Unlock()
+	if data == nil {
+		data = map[string]any{}
+	}
+	for key, value := range changes {
+		if value == nil || value == "" {
+			delete(data, key)
+		} else {
+			data[key] = value
+		}
+	}
+	ended := &linked{user: l.user, kind: l.kind, data: data}
+	linked_endings.Add(1)
+	go guard("bluesky discard", nil, func() {
+		defer linked_endings.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		bluesky_forget(ctx, ended)
+	})
 }
 
 // bluesky_xrpc sends one XRPC request to the account's server: a query by

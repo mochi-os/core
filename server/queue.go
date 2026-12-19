@@ -9,6 +9,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -983,6 +984,29 @@ func queue_add_routes(timeout time.Duration, m *Message, content []byte, routes 
 	}
 	services := strings.Join(m.Services, ",")
 	priority := queue_priority(m.Service, m.Event)
+	// A message the same as the last one still waiting in its stream is merged
+	// into it rather than queued again: an app answering each of a sender's
+	// events alike (a stale subscriber's unsubscribe) owes a recipient that
+	// has gone away one row, not one for every event. Only the stream's newest
+	// row takes a merge, so no message is moved ahead of one sent between the
+	// two (a like, an unlike and a like again stay three); only a message
+	// carrying no file or data merges, only into a row not yet being sent, and
+	// the row keeps the later expiry of the two.
+	if len(routes) > 0 && m.file == "" && len(m.data) == 0 {
+		var held string
+		err := tx.QueryRowContext(ctx, "select id from queue where id=(select id from queue where from_entity=? and to_entity=? and service=? and priority=? and target=? order by sequence desc, rowid desc limit 1) and type='direct' and status='pending' and event=? and from_app=? and file='' and coalesce(length(data), 0)=0 and content=?", m.From, m.To, m.Service, priority, routes[0].target, m.Event, m.FromApp, content).Scan(&held)
+		if err == nil {
+			if _, err := tx.ExecContext(ctx, "update queue set expires=case when expires=0 or ?=0 then 0 else max(expires, ?) end where id=?", m.expires, m.expires, held); err != nil {
+				tx.Rollback()
+				return expired(err)
+			}
+			return expired(tx.Commit())
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			tx.Rollback()
+			return expired(err)
+		}
+	}
 	for i, route := range routes {
 		place := queue_place
 		args := []any{route.id, route.target, m.From, m.To, m.Service, m.Event, m.FromApp, services, content, m.data, m.file, m.expires, now(), now(), priority}

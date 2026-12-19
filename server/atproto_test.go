@@ -2911,9 +2911,11 @@ func TestAtprotoSubscribeHandshake(t *testing.T) {
 
 // TestAtprotoSubscribeBounded: the stream holds at most
 // stream_subscribers_maximum subscriptions, stream_address_maximum of one
-// address and stream_site_maximum of one IPv6 /48; past any a subscription is
-// refused with 429 before its socket is accepted, and one that ends gives its
-// place back, once.
+// address and stream_site_maximum of one IPv6 /48; past an address's or a
+// /48's a subscription is refused with 429 before its socket is accepted,
+// past the server's a newcomer takes the oldest place of the class holding
+// the most, never one of a relay holding a single place, even beside another
+// in its /48, and one that ends gives its place back, once.
 func TestAtprotoSubscribeBounded(t *testing.T) {
 	create_atproto_test_env(t)
 	var releases []func()
@@ -2922,9 +2924,10 @@ func TestAtprotoSubscribeBounded(t *testing.T) {
 			release()
 		}
 	})
+	ended := map[string]int{}
 	take := func(address string, site string) bool {
 		t.Helper()
-		release, admitted := stream_admit(address, site)
+		release, admitted := stream_admit(address, site, func() { ended[address]++ })
 		if admitted {
 			releases = append(releases, release)
 		}
@@ -2963,8 +2966,58 @@ func TestAtprotoSubscribeBounded(t *testing.T) {
 			t.Fatalf("CONTROL: subscription %d under the bounds was refused", admitted())
 		}
 	}
-	if take("203.0.113.9", "") {
-		t.Error("THE POINT: a subscription past the server's bound was admitted")
+	// Every place held: the /48 holds the most, sixteen, so a newcomer takes
+	// its oldest place, and the server still holds no more than its bound.
+	if !take("203.0.113.9", "") || ended["2001:db8:1:0::/64"] != 1 || len(ended) != 1 || admitted() != stream_subscribers_maximum {
+		t.Errorf("THE POINT: a newcomer past the server's bound did not take the oldest place of the class holding the most: ended %v, admitted %d", ended, admitted())
+	}
+	stream_lock.Lock()
+	site := stream_holders["2001:db8:1::/48"]
+	stream_lock.Unlock()
+	if site != stream_site_maximum-1 {
+		t.Errorf("THE POINT: the displaced place was not given back from its /48: holds %d", site)
+	}
+	// Its own release, when its subscription ends, gives back nothing more.
+	releases[stream_address_maximum]()
+	if admitted() != stream_subscribers_maximum {
+		t.Errorf("THE POINT: a displaced place's release gave a place back twice: admitted %d", admitted())
+	}
+
+	// Every place held by a class of one, as relays hold them: nothing is
+	// displaced.
+	for _, release := range releases {
+		release()
+	}
+	releases = nil
+	for i := 0; admitted() < stream_subscribers_maximum; i++ {
+		if !take(fmt.Sprintf("198.18.%d.%d", i/250, i%250), "") {
+			t.Fatalf("CONTROL: relay %d under the bounds was refused", admitted())
+		}
+	}
+	if take("203.0.113.10", "") {
+		t.Error("THE POINT: a newcomer displaced a relay holding a single place")
+	}
+
+	// Relays at one hosting provider share a /48 while each holds one place
+	// in its own /64: the /48 is no class to displace from, and a newcomer
+	// takes a place of a client holding two in its one address instead.
+	for _, release := range releases {
+		release()
+	}
+	releases = nil
+	clear(ended)
+	take("2001:db8:2:1::/64", "2001:db8:2::/48")
+	take("2001:db8:2:2::/64", "2001:db8:2::/48")
+	// An address sorting after the /48, which a tie would otherwise choose.
+	take("203.0.113.200", "")
+	take("203.0.113.200", "")
+	for i := 0; admitted() < stream_subscribers_maximum; i++ {
+		if !take(fmt.Sprintf("198.18.%d.%d", i/250, i%250), "") {
+			t.Fatalf("CONTROL: relay %d under the bounds was refused", admitted())
+		}
+	}
+	if !take("203.0.113.11", "") || ended["203.0.113.200"] != 1 || len(ended) != 1 {
+		t.Errorf("THE POINT: a newcomer took a relay's place for the /48 it shares with another: ended %v", ended)
 	}
 
 	// The handler asks for its place before it accepts the socket.

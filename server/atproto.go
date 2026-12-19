@@ -1400,54 +1400,125 @@ var stream_subscribers = map[chan struct{}]string{}
 // relay holds one a host it crawls, so 256 leaves every relay of the network
 // room on each host served, four an address leaves a relay room to reconnect
 // while its last connection is not yet seen closed, and sixteen a /48 holds
-// one holder of 65,536 /64s to four addresses' worth, so no one client can
-// take every place.
+// one holder of 65,536 /64s to four addresses' worth. Once every place is
+// held a newcomer takes one from the class holding the most (stream_admit),
+// so clients holding many addresses or /48s displace one another, not the
+// relays holding one place each.
 const (
 	stream_subscribers_maximum = 256
 	stream_address_maximum     = 4
 	stream_site_maximum        = 16
 )
 
-// stream_admitted counts the subscriptions admitted (stream_admit), and
-// stream_holders those of each address and each /48; under stream_lock.
+// stream_place is one admitted subscription: the classes it is counted in
+// (its address, and its /48 for IPv6), the order it was admitted in, and how
+// to end it when a newcomer takes its place.
+type stream_place struct {
+	classes []string
+	order   int64
+	end     func()
+}
+
+// stream_admitted counts the subscriptions admitted (stream_admit),
+// stream_holders those of each address and each /48, stream_places the places
+// held and stream_order the next place's order; under stream_lock.
 var (
 	stream_admitted int
 	stream_holders  = map[string]int{}
+	stream_places   = map[*stream_place]bool{}
+	stream_order    int64
 )
 
 // stream_admit takes a place for a subscription from an address and the /48
 // it lies in ("" for IPv4), under the bounds above, before the socket is
-// accepted, so a refusal is an HTTP status. Answers the place's release, run
-// once however often it is called, or false when there is no place.
-func stream_admit(address string, site string) (func(), bool) {
+// accepted, so a refusal is an HTTP status. With every place held, it takes
+// the oldest place of the class holding the most, whose end is called, but
+// only from a class holding at least two more than the newcomer's own: a
+// relay holding one place is never displaced, and whoever holds many
+// addresses displaces only their own. Answers the place's release, run once
+// however often it is called and nothing once displaced, or false when there
+// is no place.
+func stream_admit(address string, site string, end func()) (func(), bool) {
 	stream_lock.Lock()
 	defer stream_lock.Unlock()
-	if stream_admitted >= stream_subscribers_maximum || stream_holders[address] >= stream_address_maximum || (site != "" && stream_holders[site] >= stream_site_maximum) {
+	if stream_holders[address] >= stream_address_maximum || (site != "" && stream_holders[site] >= stream_site_maximum) {
 		return nil, false
 	}
-	// A /48 carries its length and an address or a /64 never does, so the
-	// two never share a count.
-	keys := []string{address}
+	// A /48's text ends /48 and a /64's /64, and an IPv4 address carries no
+	// length, so an address and a site never share a count.
+	classes := []string{address}
 	if site != "" {
-		keys = append(keys, site)
+		classes = append(classes, site)
 	}
+	if stream_admitted >= stream_subscribers_maximum {
+		held := 0
+		for _, class := range classes {
+			held = max(held, stream_holders[class])
+		}
+		victim := stream_displaced(held)
+		if victim == nil {
+			return nil, false
+		}
+		stream_vacate(victim)
+		victim.end()
+	}
+	stream_order++
+	place := &stream_place{classes: classes, order: stream_order, end: end}
+	stream_places[place] = true
 	stream_admitted++
-	for _, key := range keys {
-		stream_holders[key]++
+	for _, class := range classes {
+		stream_holders[class]++
 	}
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			stream_lock.Lock()
 			defer stream_lock.Unlock()
-			stream_admitted--
-			for _, key := range keys {
-				if stream_holders[key]--; stream_holders[key] <= 0 {
-					delete(stream_holders, key)
-				}
+			if stream_places[place] {
+				stream_vacate(place)
 			}
 		})
 	}, true
+}
+
+// stream_displaced is the place a newcomer whose classes hold at most held
+// places takes once every place is held: the oldest of the class holding the
+// most, ties going to the least class, or nil when that class holds fewer
+// than held+2. A /48 is a class only once it holds more than one address
+// may, acting as many addresses: relays at one hosting provider share a /48
+// while each holds one place. The oldest place of a class is a relay's stale
+// connection before its live one. Under stream_lock.
+func stream_displaced(held int) *stream_place {
+	largest, chosen := 0, ""
+	for class, count := range stream_holders {
+		if strings.HasSuffix(class, "/48") && count <= stream_address_maximum {
+			continue
+		}
+		if count > largest || (count == largest && class < chosen) {
+			largest, chosen = count, class
+		}
+	}
+	if largest < held+2 {
+		return nil
+	}
+	var victim *stream_place
+	for place := range stream_places {
+		if slices.Contains(place.classes, chosen) && (victim == nil || place.order < victim.order) {
+			victim = place
+		}
+	}
+	return victim
+}
+
+// stream_vacate gives a place back to the counts. Under stream_lock.
+func stream_vacate(place *stream_place) {
+	delete(stream_places, place)
+	stream_admitted--
+	for _, class := range place.classes {
+		if stream_holders[class]--; stream_holders[class] <= 0 {
+			delete(stream_holders, class)
+		}
+	}
 }
 
 // stream_frame encodes an event for the wire.
@@ -1628,7 +1699,10 @@ func atproto_subscribe(c *gin.Context) {
 	// event of another host as its cursor, whether that host shares the
 	// server.
 	ahead := max(stream_host_last(host), stream_clock())
-	release, admitted := stream_admit(rate_limit_client_key(c), rate_limit_site(c.RemoteIP()))
+	// A newcomer taking this place ends the subscription through its context.
+	ctx, cancel := context.WithCancel(c.Request.Context())
+	defer cancel()
+	release, admitted := stream_admit(rate_limit_client_key(c), rate_limit_site(c.RemoteIP()), cancel)
 	if !admitted {
 		atproto_error(c, http.StatusTooManyRequests, "RateLimitExceeded")
 		return
@@ -1639,8 +1713,6 @@ func atproto_subscribe(c *gin.Context) {
 		return
 	}
 	rate_limit_flight_leave(c)
-	ctx, cancel := context.WithCancel(c.Request.Context())
-	defer cancel()
 	defer ws.Close(websocket.StatusNormalClosure, "")
 	if atproto_subscribed != nil {
 		atproto_subscribed()

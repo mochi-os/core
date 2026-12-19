@@ -27,7 +27,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -102,15 +101,32 @@ func matrix_error_code(body []byte) string {
 
 // matrix_link signs in with the fields of the form - the address or user
 // name, the password and the server where the address does not name it - as
-// a new device named for this server, and answers the account and what to
-// store.
-func matrix_link(ctx context.Context, user *User, fields map[string]string) (*linked_profile, map[string]any, error) {
+// a device named for this server, the one an account linked before already
+// is (matrix_device) or else a new one, and answers the account, what to
+// store, and the release of the account's renewal slot (linked_take) where it
+// is linked again and no renewal holds the slot. The slot is held from before
+// the sign-in, which ends the device's old tokens, until the caller has stored
+// the new ones: a renewal of the running session or of the account's
+// encryption that starts meanwhile waits, then takes up the new token, rather
+// than being refused with the old one and marking the account signed out. A
+// renewal already under way is not waited for, so the link never waits on the
+// old session's server; its write is refused once the row holds the new
+// credential (refused, linked_replace). The caller releases the slot once the
+// row is written.
+func matrix_link(ctx context.Context, user *User, fields map[string]string) (*linked_profile, map[string]any, func(), error) {
+	release := func() {}
+	held := false
+	defer func() {
+		if !held {
+			release()
+		}
+	}()
 	address, server, err := matrix_address(fields["username"], fields["server"])
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if err := host_allowed(user, "", server); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	l := &linked{user: user, kind: "matrix", data: map[string]any{"server": server, "base": matrix_discover(ctx, user, server)}}
 	var flows struct {
@@ -120,10 +136,10 @@ func matrix_link(ctx context.Context, user *User, fields map[string]string) (*li
 	}
 	status, body, err := l.json(ctx, "GET", matrix_api(l, "client/v3/login", nil), nil, &flows)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if status != 200 {
-		return nil, nil, fmt.Errorf("the server does not offer a sign-in: %v", linked_failure(status, body))
+		return nil, nil, nil, fmt.Errorf("the server does not offer a sign-in: %v", linked_failure(status, body))
 	}
 	offered := false
 	for _, flow := range flows.Flows {
@@ -132,7 +148,7 @@ func matrix_link(ctx context.Context, user *User, fields map[string]string) (*li
 		}
 	}
 	if !offered {
-		return nil, nil, fmt.Errorf("the server does not sign in with a password")
+		return nil, nil, nil, fmt.Errorf("the server does not sign in with a password")
 	}
 	device := "Mochi"
 	var session struct {
@@ -142,22 +158,32 @@ func matrix_link(ctx context.Context, user *User, fields map[string]string) (*li
 		Refresh string `json:"refresh_token"`
 		Expires int64  `json:"expires_in_ms"`
 	}
-	l.set("token", "")
-	status, body, err = l.json(ctx, "POST", matrix_api(l, "client/v3/login", nil), map[string]any{
+	whole := strings.HasPrefix(strings.TrimSpace(fields["username"]), "@")
+	signin := map[string]any{
 		"type":                        "m.login.password",
 		"identifier":                  map[string]any{"type": "m.id.user", "user": address},
 		"password":                    fields["password"],
 		"initial_device_display_name": device,
 		"refresh_token":               true,
-	}, &session)
+	}
+	if found := matrix_linked(user, address, whole, server, l.get("base")); found != nil {
+		if taken := linked_take(&linked{user: user, id: row_string(found, "id")}); taken != nil {
+			release = taken
+		}
+		if known := matrix_acting(user, found); known != "" {
+			signin["device_id"] = known
+		}
+	}
+	l.set("token", "")
+	status, body, err = l.json(ctx, "POST", matrix_api(l, "client/v3/login", nil), signin, &session)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if status == 403 || status == 401 {
-		return nil, nil, fmt.Errorf("the server did not accept the sign-in: %v", linked_failure(status, body))
+		return nil, nil, nil, fmt.Errorf("the server did not accept the sign-in: %v", linked_failure(status, body))
 	}
 	if status != 200 || session.Token == "" || session.User == "" {
-		return nil, nil, fmt.Errorf("the sign-in failed: %v", linked_failure(status, body))
+		return nil, nil, nil, fmt.Errorf("the sign-in failed: %v", linked_failure(status, body))
 	}
 	l.set("token", session.Token)
 	l.set("refresh", session.Refresh)
@@ -168,15 +194,64 @@ func matrix_link(ctx context.Context, user *User, fields map[string]string) (*li
 	// The account the server answers is the one asked for: the address typed
 	// whole, or, for a user name, that name on whatever server the typed one
 	// delegates to. The device made for another is signed out again.
-	if !matrix_answered(session.User, address, strings.HasPrefix(strings.TrimSpace(fields["username"]), "@")) {
+	if !matrix_answered(session.User, address, whole) || !matrix_delegated(ctx, user, session.User, whole, server, l.get("base")) {
 		matrix_logout(ctx, l)
-		return nil, nil, fmt.Errorf("the server signed in an account other than the one asked for")
+		return nil, nil, nil, fmt.Errorf("the server signed in an account other than the one asked for")
 	}
 	profile, err := matrix_profile(ctx, l, session.User)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return profile, l.data, nil
+	held = true
+	return profile, l.data, release, nil
+}
+
+// matrix_device is the device a sign-in to an account linked already signs
+// in as again, so the account stays one device: the one its encryption acts
+// as (encryption_open), whose keys are published, else the one its link
+// made. The server ends the tokens the device held as it signs it in again,
+// as the client-server specification has it. None where no account is
+// linked already (matrix_linked).
+func matrix_device(user *User, address string, whole bool, server string, base string) string {
+	return matrix_acting(user, matrix_linked(user, address, whole, server, base))
+}
+
+// matrix_acting is the device an account's row signs in as again: the one
+// its encryption acts as, else the one its link made; none for no row.
+func matrix_acting(user *User, found map[string]any) string {
+	if found == nil {
+		return ""
+	}
+	if acting := encryption_device_of(user, row_string(found, "id")); acting != "" {
+		return acting
+	}
+	device, _ := account_data(found)["device"].(string)
+	return device
+}
+
+// matrix_linked is the row of the account a sign-in links again: the one
+// asked for (matrix_answered) on the server the sign-in goes to, the address
+// typed whole, or the user name linked before through the same server or
+// client base. None where no account is, or more than one.
+func matrix_linked(user *User, address string, whole bool, server string, base string) map[string]any {
+	var found map[string]any
+	for _, row := range accounts_network(user, "matrix") {
+		data := account_data(row)
+		id, _ := data["id"].(string)
+		if account_hosted_flag(row) || !matrix_answered(id, address, whole) {
+			continue
+		}
+		through, _ := data["server"].(string)
+		reached, _ := data["base"].(string)
+		if !whole && through != server && reached != base {
+			continue
+		}
+		if found != nil {
+			return nil
+		}
+		found = row
+	}
+	return found
 }
 
 // matrix_answered says whether the user id a server answered a sign-in with
@@ -195,6 +270,21 @@ func matrix_answered(answered string, asked string, whole bool) bool {
 		return local
 	}
 	return strings.EqualFold(name(answered), name(asked))
+}
+
+// matrix_delegated says whether the server a user name signed in on serves
+// the account it answered with: the account's own server is the one typed, or
+// names as its client interface the one the sign-in went to. Any server could
+// otherwise answer with another server's account of that name, and its
+// address and token would be written over that account's link. A whole
+// address was signed in at the interface its own server names.
+func matrix_delegated(ctx context.Context, user *User, answered string, whole bool, server string, base string) bool {
+	if whole {
+		return true
+	}
+	_, domain, _ := strings.Cut(strings.TrimPrefix(answered, "@"), ":")
+	domain = strings.ToLower(domain)
+	return domain == server || matrix_discover(ctx, user, domain) == base
 }
 
 // matrix_profile reads the account's public profile.
@@ -221,7 +311,7 @@ func matrix_profile(ctx context.Context, l *linked, address string) (*linked_pro
 // A linked account has several copies in memory at once: its session's, its
 // encryption device's and each app call's, each holding the tokens it read.
 // A refresh token is spent once, so an account's copies renew one at a time
-// (matrix_hold), each reading the row first: a copy whose refused token the
+// (linked_hold), each reading the row first: a copy whose refused token the
 // row no longer holds takes up what the row holds instead of spending a
 // refresh token of its own. What a refresh answers is written to the row
 // before it is used, and only where the row still holds the refresh token
@@ -231,71 +321,24 @@ func matrix_profile(ctx context.Context, l *linked, address string) (*linked_pro
 // specification keeps the old refresh token good until the new tokens are
 // used.
 
-// matrix_renewals holds each linked Matrix account's renewal slot while a
-// renewal holds it or waits for it, by user and account.
-var matrix_renewals = struct {
-	sync.Mutex
-	slots map[string]*matrix_slot
-}{slots: map[string]*matrix_slot{}}
-
-// A matrix_slot is one account's renewal slot, held by sending into its
-// channel. count is how many renewals hold it or wait for it, counted under
-// matrix_renewals' lock, so the slot goes once none does.
-type matrix_slot struct {
-	channel chan struct{}
-	count   int
-}
-
-// matrix_hold waits for an account's renewal slot for as long as the context
-// lasts, and answers the function that lets it go. Only the account's own
-// renewals wait for it: one whose server stalls holds up no other account.
-func matrix_hold(ctx context.Context, l *linked) (func(), error) {
-	key := l.user.UID + "\x00" + l.id
-	matrix_renewals.Lock()
-	slot := matrix_renewals.slots[key]
-	if slot == nil {
-		slot = &matrix_slot{channel: make(chan struct{}, 1)}
-		matrix_renewals.slots[key] = slot
-	}
-	slot.count++
-	matrix_renewals.Unlock()
-	leave := func() {
-		matrix_renewals.Lock()
-		slot.count--
-		if slot.count == 0 {
-			delete(matrix_renewals.slots, key)
-		}
-		matrix_renewals.Unlock()
-	}
-	select {
-	case slot.channel <- struct{}{}:
-		return func() {
-			<-slot.channel
-			leave()
-		}, nil
-	case <-ctx.Done():
-		leave()
-		return nil, ctx.Err()
-	}
-}
-
-// matrix_stored reads the account's data as its row holds it now.
-func matrix_stored(l *linked) (map[string]any, error) {
-	row, err := db_user_brief(l.user, "user").row("select data from accounts where id=?", l.id)
-	if err != nil {
-		return nil, err
-	}
-	if row == nil {
-		return nil, fmt.Errorf("the account is no longer linked")
-	}
-	return account_data(row), nil
-}
-
 // matrix_adopt takes into the copy the credentials the account's row holds,
-// and whether the server refused them.
-func matrix_adopt(l *linked, stored map[string]any) {
+// and whether the server refused them, where the row is signed in as the
+// copy's device. A row signed in as another device is not taken
+// (matrix_elsewhere): the copy acting as its device, the account's
+// encryption, would sign that device's requests with another device's token.
+func matrix_adopt(l *linked, stored map[string]any) error {
+	if own := l.get("device"); own != "" {
+		if device, _ := stored["device"].(string); device != own {
+			return matrix_elsewhere
+		}
+	}
 	l.take(map[string]any{"token": stored["token"], "refresh": stored["refresh"], "expires": stored["expires"], "error": stored["error"]})
+	return nil
 }
+
+// matrix_elsewhere refuses a copy the credentials of a row signed in as
+// another device than the copy acts as.
+var matrix_elsewhere = errors.New("the account is now signed in as another device; link it again to restore encryption")
 
 // matrix_renew renews the access token a request was refused with (sent),
 // with the refresh token the account's row holds, one renewal of the account
@@ -306,18 +349,17 @@ func matrix_adopt(l *linked, stored map[string]any) {
 // and starts the session a mark ended: the row may have been marked after it
 // was read here, by a session refused while this renewal was under way.
 func matrix_renew(ctx context.Context, l *linked, sent string) error {
-	release, err := matrix_hold(ctx, l)
+	release, err := linked_hold(ctx, l)
 	if err != nil {
 		return err
 	}
 	defer release()
-	stored, err := matrix_stored(l)
+	stored, err := linked_stored(l)
 	if err != nil {
 		return err
 	}
 	if token, _ := stored["token"].(string); token != "" && token != sent {
-		matrix_adopt(l, stored)
-		return nil
+		return matrix_adopt(l, stored)
 	}
 	refresh, _ := stored["refresh"].(string)
 	if refresh == "" {
@@ -403,19 +445,7 @@ func matrix_rejected(status int, body []byte) bool {
 // some do, by its access token: every sign-in on such a server holds the
 // same empty refresh token, and one linked again since would be marked.
 func matrix_mark(l *linked, refresh string, token string) (bool, error) {
-	refused := map[string]any{"error": linked_signed_out.Error()}
-	key, held := "refresh", refresh
-	if refresh == "" {
-		key, held = "token", token
-	}
-	kept, err := db_user_brief(l.user, "user").account_data_swap(l.id, key, held, refused)
-	if err != nil {
-		warn("Linked matrix account %s: keeping its refused sign-in failed: %v", l.id, err)
-	}
-	if kept {
-		l.take(refused)
-	}
-	return kept, err
+	return l.refused(token, refresh, linked_signed_out)
 }
 
 // matrix_ended answers linked_signed_out for a sign-in the server refused,
@@ -436,12 +466,11 @@ func matrix_ended(l *linked, refresh string, token string) error {
 // matrix_moved takes into the copy the credentials of an account whose row
 // moved on from those a renewal read, linked again meanwhile.
 func matrix_moved(l *linked) error {
-	stored, err := matrix_stored(l)
+	stored, err := linked_stored(l)
 	if err != nil {
 		return err
 	}
-	matrix_adopt(l, stored)
-	return nil
+	return matrix_adopt(l, stored)
 }
 
 // matrix_accepted ends the account's mark of a sign-in refused (error) once

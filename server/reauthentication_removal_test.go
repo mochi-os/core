@@ -202,10 +202,10 @@ func TestReauthenticateMarksTheRequest(t *testing.T) {
 	}
 }
 
-// mochi.user.session.reauthenticate is gated on user/reauthentication/write:
-// an app holding neither it nor user/sessions/write is refused, and one
-// holding only user/sessions/write, which gated it before, spends a proof for
-// one release.
+// mochi.user.session.reauthenticate is gated on user/reauthentication/write
+// alone: an app holding neither it nor user/sessions/write is refused, and so
+// is one holding only user/sessions/write, which gated it before and also
+// revokes the user's sessions.
 func TestReauthenticateHasAPermissionOfItsOwn(t *testing.T) {
 	create_test_sessions_db(t)
 	user := create_permission_test_user(t, "u-own")
@@ -227,8 +227,15 @@ func TestReauthenticateHasAPermissionOfItsOwn(t *testing.T) {
 	if err := permission_grant(user, older.id, "user/sessions/write"); err != nil {
 		t.Fatal(err)
 	}
-	if value, err := spend(older); err != nil || value != sl.True {
-		t.Errorf("an app holding only user/sessions/write, for one release, answered %v %v", value, err)
+	if _, err := spend(older); !errors.As(err, &permission) || permission.Permission != "user/reauthentication/write" {
+		t.Errorf("THE POINT: an app holding only user/sessions/write spent a proof: %v", err)
+	}
+	holder := create_external_app("holder")
+	if err := permission_grant(user, holder.id, "user/reauthentication/write"); err != nil {
+		t.Fatal(err)
+	}
+	if value, err := spend(holder); err != nil || value != sl.True {
+		t.Errorf("CONTROL: an app holding user/reauthentication/write answered %v %v", value, err)
 	}
 }
 

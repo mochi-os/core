@@ -2637,3 +2637,73 @@ func TestEncryptionRereadKeepsItsTime(t *testing.T) {
 		t.Errorf("THE POINT: the message past its thirty days not let go unread: waits from %d, told %d", n, m)
 	}
 }
+
+// TestEncryptionKeysPublishedAgain: a device whose keys its homeserver no
+// longer lists, as after it was signed out in another client and linked again
+// under the same id, puts them up again as it opens, though its store marks
+// them shared.
+func TestEncryptionKeysPublishedAgain(t *testing.T) {
+	_, root := create_clients_test_env(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, _ := gin.CreateTestContext(w)
+		r.Host = "example.com"
+		c.Request = r
+		if !clients_route(c) {
+			http.NotFound(w, r)
+			return
+		}
+		c.Writer.WriteHeaderNow()
+	}))
+	t.Cleanup(server.Close)
+	t.Cleanup(func() { encryption_drop_user(root.UID) })
+	minted, _ := signin_mint(root, "", "Linked", "matrix", "m2", clients_api_scopes[0], "", "", false, "")
+	db_user(root, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('m3', 'matrix', 'Root', '@root:example.com', ?, 1, 1, 1)", json_encode(map[string]any{"id": "@root:example.com", "server": "example.com", "base": server.URL, "token": minted.token, "device": minted.device}))
+	keys := func() string {
+		row, _ := networks_database().row("select keys from devices where user='@root:example.com' and device=?", minted.device)
+		return row_string(row, "keys")
+	}
+	if _, err := encryption_matrix_of(root, "m3"); err != nil {
+		t.Fatal(err)
+	}
+	first := keys()
+	if first == "" {
+		t.Fatal("CONTROL: the first opening put up no keys")
+	}
+	networks_database().exec("update devices set keys='' where user='@root:example.com' and device=?", minted.device)
+	encryption_drop_user(root.UID)
+	if _, err := encryption_matrix_of(root, "m3"); err != nil {
+		t.Fatal(err)
+	}
+	if again := keys(); again == "" {
+		t.Error("THE POINT: the device opened again with its keys gone from its server and did not put them up")
+	} else if !strings.Contains(again, minted.device) {
+		t.Errorf("the keys put up again are not the device's: %s", again)
+	}
+}
+
+// TestEncryptionRelinkedSameInterface: a link that signs in again as the
+// device the account's encryption acts as hands that open device the new
+// credential, but only when the sign-in was at the interface the device has
+// been using: a sign-in another server answered is not given to it.
+func TestEncryptionRelinkedSameInterface(t *testing.T) {
+	user := &User{UID: "relinked-interface"}
+	key := user.UID + "|m1"
+	d := &encryption_matrix{user: user, account: "m1", device: "DEV1", linked: &linked{kind: "matrix", data: map[string]any{"base": "https://home.example", "device": "DEV1", "token": "old"}}}
+	encryption_lock.Lock()
+	encryption_matrices[key] = d
+	encryption_lock.Unlock()
+	t.Cleanup(func() {
+		encryption_lock.Lock()
+		delete(encryption_matrices, key)
+		encryption_lock.Unlock()
+	})
+
+	encryption_relinked(user, "m1", map[string]any{"base": "https://elsewhere.example", "device": "DEV1", "token": "foreign"})
+	if got := d.linked.get("token"); got != "old" {
+		t.Errorf("THE POINT: a sign-in at another interface was handed to the open device: token %q", got)
+	}
+	encryption_relinked(user, "m1", map[string]any{"base": "https://home.example", "device": "DEV1", "token": "new"})
+	if got := d.linked.get("token"); got != "new" {
+		t.Errorf("CONTROL: a sign-in at the device's own interface was not handed to it: token %q", got)
+	}
+}

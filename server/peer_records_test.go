@@ -558,8 +558,14 @@ func TestPeerRecordReplayedAnnouncementRefreshesNothing(t *testing.T) {
 		t.Error("THE POINT: after a restart, a replay of an announcement refreshed only in memory refreshed the record")
 	}
 	// The subject's next routine announcement, an interval on, refreshes it.
-	if !peer_record_apply(id, record, id, second+int64(peers_publish_interval/time.Second)) || !peer_record_relayable(id) {
+	next := second + int64(peers_publish_interval/time.Second)
+	if !peer_record_apply(id, record, id, next) || !peer_record_relayable(id) {
 		t.Error("CONTROL: after a restart, the subject's next announcement did not refresh the record")
+	}
+	// That first refresh after the start is written down, so a server
+	// restarting more often than the refresh interval keeps its rows fresh.
+	if expires := db_open("db/peers.db").integer64("select expires from records where id=?", id); expires != next {
+		t.Errorf("THE POINT: the first refresh after a restart was not written: peers.db holds Expires %d, want %d", expires, next)
 	}
 }
 

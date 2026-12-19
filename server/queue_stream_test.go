@@ -221,7 +221,7 @@ func TestStreamSiblingsOfOneMessage(t *testing.T) {
 	send := func(id string) {
 		t.Helper()
 		m := &Message{ID: id, From: stream_test_sender, To: stream_test_recipient, Service: "games", Event: "move", data: []byte{}}
-		if err := queue_add_routes(time.Second, m, []byte("move"), []queue_route{{id: id, target: stream_test_peer}, {id: queue_sibling(id, stream_test_other), target: stream_test_other}}); err != nil {
+		if err := queue_add_routes(time.Second, m, []byte("move "+id), []queue_route{{id: id, target: stream_test_peer}, {id: queue_sibling(id, stream_test_other), target: stream_test_other}}); err != nil {
 			t.Fatalf("queueing %q: %v", id, err)
 		}
 	}
@@ -1738,5 +1738,51 @@ func TestStreamCleanupAdvancesEachStreamOnce(t *testing.T) {
 	}
 	if n := advances(); n != 1 {
 		t.Errorf("THE POINT: the cleanup of one stream's aged rows ran %d advances, want 1", n)
+	}
+}
+
+// TestStreamIdenticalMerged: a message the same as the newest still waiting in
+// its stream is merged into it, so a recipient that has gone away is owed one
+// row however often an app answers it alike; a message sent between two the
+// same keeps all three in their order, and a row being sent, or one carrying
+// data, takes no merge.
+func TestStreamIdenticalMerged(t *testing.T) {
+	setup_replication_test(t)
+	db := queue_test_table()
+	send := func(id string, content string, data []byte, expires int64) {
+		t.Helper()
+		m := &Message{ID: id, From: stream_test_sender, To: stream_test_recipient, Service: "repositories", Event: "unsubscribe", data: data, expires: expires}
+		if err := queue_add_routes(time.Second, m, []byte(content), []queue_route{{id: id, target: stream_test_peer}}); err != nil {
+			t.Fatalf("queueing %q: %v", id, err)
+		}
+	}
+	rows := func() int {
+		return db.integer("select count(*) from queue where from_entity=? and to_entity=?", stream_test_sender, stream_test_recipient)
+	}
+	send("one", "{}", nil, now()+100)
+	send("two", "{}", nil, now()+500)
+	send("three", "{}", nil, now()+200)
+	if n := rows(); n != 1 {
+		t.Errorf("THE POINT: three of the same message left %d rows; want 1", n)
+	}
+	if expires := db.integer64("select expires from queue where id='one'"); expires < now()+400 {
+		t.Errorf("the merged row expires at %d; want the later expiry", expires)
+	}
+	send("like", "like", nil, 0)
+	send("unlike", "unlike", nil, 0)
+	send("again", "like", nil, 0)
+	if n := db.integer("select count(*) from queue where id in ('like', 'unlike', 'again')"); n != 3 {
+		t.Errorf("THE POINT: a message the same as one sent before another was merged past it: %d rows of 3", n)
+	}
+	send("data", "again", []byte("x"), 0)
+	send("data2", "again", []byte("x"), 0)
+	if n := db.integer("select count(*) from queue where id in ('data', 'data2')"); n != 2 {
+		t.Errorf("messages carrying data were merged: %d rows of 2", n)
+	}
+	send("sent", "{}", nil, 0)
+	db.exec("update queue set status='sending' where id='sent'")
+	send("after", "{}", nil, 0)
+	if n := db.integer("select count(*) from queue where id in ('sent', 'after')"); n != 2 {
+		t.Errorf("THE POINT: a message was merged into a row being sent: %d rows of 2", n)
 	}
 }

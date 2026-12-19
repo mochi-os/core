@@ -27,6 +27,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -480,6 +481,22 @@ func account_granted(user *User, row map[string]any) []string {
 	return out
 }
 
+// accounts_matrix_split says whether a linked Matrix account's encryption
+// acts as another device than the one its session signs in as, as an account
+// linked again before a link kept its device does: messages encrypted for it
+// cannot be read until it is linked again (matrix_link signs in as the
+// encryption's device). An account whose encryption has never opened holds
+// no device, and its encryption.db is not made here to find that.
+func accounts_matrix_split(user *User, row map[string]any, data map[string]any) bool {
+	device, _ := data["device"].(string)
+	id, _ := row["id"].(string)
+	if device == "" || id == "" || !file_exists(filepath.Join(data_dir, "users", user.UID, "encryption.db")) {
+		return false
+	}
+	acting := encryption_device_of(user, id)
+	return acting != "" && acting != device
+}
+
 // account_homed says whether an account has a home feed: a hosted fediverse
 // or Bluesky account of a person, which apps sign in to and post from.
 func account_homed(row map[string]any) bool {
@@ -582,6 +599,8 @@ func account_present(user *User, row map[string]any) map[string]any {
 	// error keeps the text for clients that print it.
 	if failed, _ := data["error"].(string); failed != "" {
 		out["failure"] = map[string]any{"reason": "signed_out"}
+	} else if ptype == "matrix" && !hosted && accounts_matrix_split(user, row, data) {
+		out["failure"] = map[string]any{"reason": "encryption"}
 	}
 	if !hosted && linked_held(ptype) {
 		id, _ := row["id"].(string)

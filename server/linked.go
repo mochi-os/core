@@ -1533,6 +1533,9 @@ func (l *linked) request(ctx context.Context, method string, address string, hea
 			_, sent, _ := strings.Cut(request.Header.Get("Authorization"), " ")
 			err := l.renew(ctx, sent)
 			if err == nil {
+				// The renewed request is a new one: the server may demand a
+				// nonce of it again, as after a renewal its nonce has moved.
+				nonced = false
 				continue
 			}
 			// A Matrix or Bluesky renewal keeps a refused sign-in on the

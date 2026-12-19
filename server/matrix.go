@@ -368,7 +368,10 @@ func matrix_renew(ctx context.Context, l *linked, sent string) error {
 	// The refresh goes as a copy holding no credential: the refresh token is
 	// its own, and it is never renewed itself.
 	plain := &linked{user: l.user, id: l.id, kind: l.kind, data: map[string]any{"base": stored["base"]}}
-	bounded, cancel := context.WithTimeout(ctx, linked_timeout)
+	// The refresh runs to its end whatever becomes of the request that asked
+	// for it: one the server has answered may have spent the refresh token
+	// held, and a deadline that cut it short would leave the new one nowhere.
+	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), linked_timeout)
 	defer cancel()
 	var session struct {
 		Token   string `json:"access_token"`

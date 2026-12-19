@@ -254,7 +254,8 @@ func bluesky_session(ctx context.Context, l *linked) error {
 }
 
 // bluesky_refresh_session renews an app-password session, or signs in again
-// when the server refuses the refresh. The account is signed out only by a
+// when the server refuses the refresh or answers a session for another
+// account. The account is signed out only by a
 // refusal: a failure that may pass, of the refresh or the sign-in, is the
 // request's own, and the next request renews again. What either brings is
 // kept as bluesky_keep keeps it.
@@ -262,6 +263,7 @@ func bluesky_refresh_session(ctx context.Context, l *linked) error {
 	var session struct {
 		Access  string `json:"accessJwt"`
 		Refresh string `json:"refreshJwt"`
+		DID     string `json:"did"`
 	}
 	refresh := l.get("refresh")
 	if refresh != "" {
@@ -277,13 +279,18 @@ func bluesky_refresh_session(ctx context.Context, l *linked) error {
 		}
 		body, _ := read_limited(response.Body, linked_body_maximum)
 		response.Body.Close()
-		if response.StatusCode == 200 && json.Unmarshal(body, &session) == nil && session.Access != "" {
+		renewed := response.StatusCode == 200 && json.Unmarshal(body, &session) == nil && session.Access != ""
+		// A session for another account is not this one's: it is ended, and
+		// the account signs in again as for a refusal, with the sign-in's own
+		// check of the account it is for.
+		if renewed && session.DID != "" && session.DID != l.get("did") {
+			bluesky_discard(l, map[string]any{"token": session.Access, "refresh": session.Refresh})
+		} else if renewed {
 			return bluesky_keep(l, refresh, map[string]any{"token": session.Access, "refresh": session.Refresh, "error": nil})
-		}
-		// A refresh the server refuses, by any answer of the 400s but a
-		// timeout or a limit, goes on to the password, whose sign-in judges
-		// the account more narrowly; any other failure may pass.
-		if status := response.StatusCode; status < 400 || status > 499 || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests {
+		} else if status := response.StatusCode; status < 400 || status > 499 || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests {
+			// A refresh the server refuses, by any answer of the 400s but a
+			// timeout or a limit, goes on to the password, whose sign-in
+			// judges the account more narrowly; any other failure may pass.
 			return fmt.Errorf("the session refresh failed: %v", linked_failure(status, body))
 		}
 	}
@@ -858,7 +865,8 @@ func bluesky_callback(ctx context.Context, user *User, st *oauth_state, code str
 // bluesky_renew_oauth renews the tokens with the refresh token. A session
 // whose client id is not known - one from before each kept its own, on a
 // server with no public URL set for OAuth (bluesky_client_of) - cannot be
-// renewed, and asks its user to link the account again. The server's
+// renewed, and asks its user to link the account again. The server refuses
+// the refresh token only with invalid_grant; any other failure may pass. Its
 // answer is judged as a password sign-in's is (bluesky_session): tokens for
 // another account are a refusal, which signs the account out, and an answer
 // that names no account, or holds no token, may pass. What it brings is kept
@@ -894,21 +902,38 @@ func bluesky_renew_oauth(ctx context.Context, l *linked) error {
 	if err != nil {
 		return err
 	}
-	if status == 400 || status == 401 {
+	// Only invalid_grant refuses the refresh token (RFC 6749 5.2). A proof,
+	// client assertion or request the server will not take is this server's
+	// to put right, as its clock or its client's keys, and linking again
+	// would meet it too: it may pass.
+	var refusal struct {
+		Error string `json:"error"`
+	}
+	if (status == 400 || status == 401) && json.Unmarshal(body, &refusal) == nil && refusal.Error == "invalid_grant" {
 		return fmt.Errorf("%w: %v", linked_signed_out, linked_failure(status, body))
 	}
 	if status < 200 || status > 299 {
 		return fmt.Errorf("the token refresh failed: %v", linked_failure(status, body))
 	}
-	// An answer that is not kept is ended where it brought a session, which
-	// nothing would use. Where it replaced the refresh token, the one held is
-	// spent and the account cannot renew again: a refusal. Otherwise the next
+	// An answer that is not kept has the tokens it brought ended, which
+	// nothing would use, either alone where it brought one, but never a token
+	// the account holds, which a server answering the same one again would
+	// leave it. Where it replaced the refresh token, the one held is spent
+	// and the account cannot renew again: a refusal. Otherwise the next
 	// renewal may be answered better.
 	reject := func(why string, refused bool) error {
-		if token.Access != "" {
-			bluesky_discard(l, map[string]any{"token": token.Access, "refresh": token.Refresh})
+		brought := map[string]any{"token": "", "refresh": ""}
+		if token.Access != "" && token.Access != l.get("token") {
+			brought["token"] = token.Access
 		}
-		if refused || token.Refresh != "" && token.Refresh != refresh {
+		replaced := token.Refresh != "" && token.Refresh != refresh
+		if replaced {
+			brought["refresh"] = token.Refresh
+		}
+		if brought["token"] != "" || replaced {
+			bluesky_discard(l, brought)
+		}
+		if refused || replaced {
 			return fmt.Errorf("%w: %s", linked_signed_out, why)
 		}
 		return errors.New(why)
@@ -929,7 +954,8 @@ func bluesky_renew_oauth(ctx context.Context, l *linked) error {
 // unlinked, or linked again with another (linked_supersede), best effort: an
 // OAuth session is revoked at its authorization server, where that names a
 // way to, and an app-password session is deleted on its hosting server. An
-// OAuth session's refresh token is revoked first, then its access token:
+// OAuth session's refresh token is revoked first, then its access token,
+// either alone where only one is held:
 // every server revokes a refresh token it is given (RFC 7009 2.1), which ends
 // the session's renewal, while one given only the access token may leave the
 // refresh token standing. A session not ended is noted for the operator.
@@ -938,7 +964,7 @@ func bluesky_forget(ctx context.Context, l *linked) {
 		bluesky_session_delete(ctx, l)
 		return
 	}
-	if l.get("token") == "" {
+	if l.get("token") == "" && l.get("refresh") == "" {
 		return
 	}
 	failed := func(err error) {
@@ -980,7 +1006,9 @@ func bluesky_forget(ctx context.Context, l *linked) {
 	if refresh := l.get("refresh"); refresh != "" {
 		revoke(url.Values{"token": {refresh}, "token_type_hint": {"refresh_token"}})
 	}
-	revoke(url.Values{"token": {l.get("token")}})
+	if token := l.get("token"); token != "" {
+		revoke(url.Values{"token": {token}})
+	}
 }
 
 // === Requests ===
@@ -1021,15 +1049,28 @@ func bluesky_authorize(l *linked, request *http.Request, body []byte) error {
 	return nil
 }
 
-// bluesky_expired reports whether an answer says the session has run out.
+// bluesky_expired reports whether an answer says the session's token is no
+// longer good, as a data server says it: an app-password session's by a 400
+// ExpiredToken, or InvalidToken for one it cannot verify; an OAuth session's
+// by a 401 invalid_token, which covers both. Its other 401s - no token, a
+// proof it will not take, the account deactivated or taken down - no renewal
+// mends.
 func bluesky_expired(status int, body []byte) bool {
-	if status == 401 {
-		return true
-	}
 	var answer struct {
 		Error string `json:"error"`
 	}
-	return status == 400 && json.Unmarshal(body, &answer) == nil && answer.Error == "ExpiredToken"
+	if (status != 400 && status != 401) || json.Unmarshal(body, &answer) != nil {
+		return false
+	}
+	switch answer.Error {
+	case "ExpiredToken":
+		return true
+	case "InvalidToken":
+		return status == 400
+	case "invalid_token":
+		return status == 401
+	}
+	return false
 }
 
 // === Renewal ===
@@ -1064,6 +1105,12 @@ func bluesky_renew(ctx context.Context, l *linked, sent string) error {
 		return err
 	}
 	defer release()
+	// From here the renewal runs to its end whatever becomes of the request
+	// that asked for it: a refresh the server has answered has spent the
+	// token held, and a deadline that cut it short would leave the account
+	// holding that spent token and the new one nowhere.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), linked_timeout)
+	defer cancel()
 	stored, err := linked_stored(l)
 	if err != nil {
 		return err

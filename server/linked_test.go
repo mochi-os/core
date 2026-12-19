@@ -2192,6 +2192,33 @@ func TestLinkedMatrixRenewalLaterMark(t *testing.T) {
 	wait(t, "THE POINT: the session the mark ended to run again", func() bool { return matrix_running(alice, "m1") })
 }
 
+// TestLinkedMatrixRenewalOutlivesItsRequest: a refresh ran on its request's
+// context, so a request given up while the refresh was under way, by its
+// caller or its deadline, cut it short after the server had answered it, and
+// the account kept the refresh token it had spent. The refresh runs to its
+// end and the account keeps what it brought.
+func TestLinkedMatrixRenewalOutlivesItsRequest(t *testing.T) {
+	alice := create_linked_test_env(t)
+	f := create_matrix_issuer(t)
+	linked_test_set(t, &matrix_sync_timeout, 200*time.Millisecond)
+	matrix_issued(t, alice, f, "m1", "t0", "r0", nil)
+	f.hold("r0")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		matrix_ask(ctx, linked_get(alice, "m1"))
+	}()
+	f.held(t, "r0")
+	cancel()
+	f.release("r0")
+	<-done
+	if data := matrix_account(t, alice, "m1"); data["refresh"] == "r0" || data["token"] == "t0" || data["error"] != nil {
+		t.Errorf("THE POINT: the request given up during its refresh left the account %v, want the refresh's tokens kept", data)
+	}
+}
+
 // TestLinkedMatrixRefusedThenCleared: a session refused marks the account
 // and stops; a test that ended the mark before it stopped found it still
 // running and started none, so the session, stopping, reads the row again

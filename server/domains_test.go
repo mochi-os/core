@@ -8,6 +8,8 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
@@ -394,16 +396,29 @@ func demand_test_env(t *testing.T, answered ...string) autocert.DirCache {
 // refusals told.
 func demand_reset() {
 	domains_demand_lock.Lock()
-	defer domains_demand_lock.Unlock()
-	domains_demand_orders = map[string]int{}
+	domains_demand_orders = map[string]chan struct{}{}
 	domains_demand_told = map[string]time.Time{}
+	domains_demand_lock.Unlock()
+	domains_held.Lock()
+	domains_held.until = map[string]time.Time{}
+	domains_held.Unlock()
+	certificates_forget()
+}
+
+// certificates_forget has the record of certificates issued read again, after
+// a test has written its table itself.
+func certificates_forget() {
+	certificates_known.Lock()
+	defer certificates_known.Unlock()
+	certificates_known.database = nil
 }
 
 // demand_holding says whether a name holds a place for an order on demand.
 func demand_holding(name string) bool {
 	domains_demand_lock.Lock()
 	defer domains_demand_lock.Unlock()
-	return domains_demand_orders[name] > 0
+	_, holding := domains_demand_orders[name]
+	return holding
 }
 
 // demand_issue records count certificates issued at a time, for names under
@@ -412,29 +427,60 @@ func demand_issue(site string, count int, issued int64) {
 	for i := range count {
 		networks_database().exec("insert into certificates (host, issued) values (?, ?)", fmt.Sprintf("h%d-%d.%s", issued, i, site), issued)
 	}
+	certificates_forget()
 }
 
 // demand_certificate_rsa writes an RSA certificate for name into a
 // certificate cache's directory under entry, as autocert stores one.
 func demand_certificate_rsa(t *testing.T, directory string, entry string, name string) {
 	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	demand_certificate_write(t, directory, entry, demand_certificate(t, name, "rsa", time.Now().Add(-time.Hour), time.Now().Add(365*24*time.Hour)))
+}
+
+// demand_certificate makes a certificate for name as autocert stores one, its
+// key of kind "rsa" or "ecdsa", valid from before until after.
+func demand_certificate(t *testing.T, name string, kind string, before time.Time, after time.Time) []byte {
+	t.Helper()
 	template := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
 		Subject:      pkix.Name{CommonName: name},
 		DNSNames:     []string{name},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(365 * 24 * time.Hour),
+		NotBefore:    before,
+		NotAfter:     after,
 	}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
+	var block *pem.Block
+	var der []byte
+	if kind == "rsa" {
+		key, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if der, err = x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key); err != nil {
+			t.Fatal(err)
+		}
+		block = &pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}
+	} else {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if der, err = x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key); err != nil {
+			t.Fatal(err)
+		}
+		private, err := x509.MarshalECPrivateKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		block = &pem.Block{Type: "EC PRIVATE KEY", Bytes: private}
 	}
-	data := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
-	data = append(data, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...)
+	data := pem.EncodeToMemory(block)
+	return append(data, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...)
+}
+
+// demand_certificate_write writes a certificate into a certificate cache's
+// directory under entry.
+func demand_certificate_write(t *testing.T, directory string, entry string, data []byte) {
+	t.Helper()
 	if err := os.WriteFile(filepath.Join(directory, entry), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -449,9 +495,7 @@ func TestDomainHostPolicyDemand(t *testing.T) {
 	cache := demand_test_env(t, "new", "held", "rsa")
 	ctx := context.Background()
 	route_normalise_domain(t, "shop.here.com")
-	if err := cache.Put(ctx, "held.here.com", []byte("pem")); err != nil {
-		t.Fatal(err)
-	}
+	demand_certificate_write(t, string(cache), "held.here.com", demand_certificate(t, "held.here.com", "ecdsa", time.Now().Add(-time.Hour), time.Now().Add(80*24*time.Hour)))
 	demand_certificate_rsa(t, string(cache), "rsa.here.com+rsa", "rsa.here.com")
 	for i := 1; i < certificates_demand; i++ {
 		certificates_record(fmt.Sprintf("h%d.here.com", i))
@@ -529,6 +573,7 @@ func TestDomainHostPolicyDemandBucket(t *testing.T) {
 	}
 	forget := func() {
 		networks_database().exec("delete from certificates")
+		certificates_forget()
 	}
 
 	demand_issue("here.com", certificates_demand, now)
@@ -722,6 +767,258 @@ func TestDomainHostPolicyDemandTold(t *testing.T) {
 	}
 	if there := told("there.org"); len(there) != 1 {
 		t.Errorf("THE POINT (each registered domain): a refusal under another registered domain was told %d times, want once", len(there))
+	}
+}
+
+// TestDomainDemandStaleCertificate: a name whose certificate in the cache
+// has expired is not taken as holding one: one issued before the authority's
+// renewal window stops at the allowance and, once ordered, is counted, while
+// one issued within it is ordered as the renewal the authority takes it for,
+// and the certificate that replaces it is not counted, the earlier one being
+// recorded first as the record kept none of those issued before it kept them
+// all.
+func TestDomainDemandStaleCertificate(t *testing.T) {
+	cache := demand_test_env(t, "stale", "recent", "live")
+	ctx := context.Background()
+	day := 24 * time.Hour
+	now := time.Now()
+	demand_certificate_write(t, string(cache), "stale.here.com", demand_certificate(t, "stale.here.com", "ecdsa", now.Add(-150*day), now.Add(-60*day)))
+	demand_certificate_write(t, string(cache), "recent.here.com", demand_certificate(t, "recent.here.com", "ecdsa", now.Add(-100*day), now.Add(-10*day)))
+	demand_certificate_write(t, string(cache), "live.here.com", demand_certificate(t, "live.here.com", "ecdsa", now.Add(-10*day), now.Add(80*day)))
+	for i := 0; i < certificates_demand; i++ {
+		certificates_record(fmt.Sprintf("h%d.here.com", i))
+	}
+	if err := domains_host_policy(ctx, "live.here.com"); err != nil {
+		t.Fatalf("CONTROL: a name holding a live certificate was refused with the allowance spent: %v", err)
+	}
+	if err := domains_host_policy(ctx, "stale.here.com"); err == nil {
+		t.Errorf("THE POINT (expired): a name whose certificate expired, issued before the renewal window, was taken as holding one and ordered outside the cap")
+	}
+	if err := domains_host_policy(ctx, "recent.here.com"); err != nil {
+		t.Errorf("THE POINT (renewal): a name whose expired certificate was issued within the renewal window was refused an order the authority takes for a renewal: %v", err)
+	}
+
+	stored := domains_cache{cache}
+	if err := stored.Put(ctx, "recent.here.com", demand_certificate(t, "recent.here.com", "ecdsa", now, now.Add(90*day))); err != nil {
+		t.Fatal(err)
+	}
+	if n := certificates_spent("here.com"); n != certificates_demand {
+		t.Errorf("THE POINT (earlier first): the renewal of a certificate issued before the record kept every one spent the allowance: %d spent, want %d", n, certificates_demand)
+	}
+	if err := stored.Put(ctx, "stale.here.com", demand_certificate(t, "stale.here.com", "ecdsa", now, now.Add(90*day))); err != nil {
+		t.Fatal(err)
+	}
+	if n := certificates_spent("here.com"); n != certificates_demand+1 {
+		t.Errorf("THE POINT (counted): a certificate replacing an expired one issued before the renewal window was not counted: %d spent, want %d", n, certificates_demand+1)
+	}
+}
+
+// TestCertificatesRenewalWindow: a certificate counts against the allowance
+// unless one was issued for the same host within certificates_renewal before
+// it, as the authority decides, and the record answers whether an order now
+// would be a renewal.
+func TestCertificatesRenewalWindow(t *testing.T) {
+	demand_test_env(t)
+	day := int64(24 * 3600)
+	certificates_note("near.here.com", now()-100*day)
+	certificates_note("near.here.com", now())
+	certificates_note("far.there.org", now()-130*day)
+	certificates_note("far.there.org", now())
+	if n := certificates_spent("here.com"); n != 0 {
+		t.Errorf("THE POINT (renewal): a certificate for a host issued one 100 days before spent %d of the allowance, want none", n)
+	}
+	if n := certificates_spent("there.org"); n != 1 {
+		t.Errorf("THE POINT (new): a certificate for a host last issued one 130 days before spent %d of the allowance, want 1", n)
+	}
+	if !certificates_renewing("near.here.com") || certificates_renewing("other.here.com") {
+		t.Errorf("THE POINT (renewing): an order now for a host the record holds one for, and for one it holds none for, answered %v and %v", certificates_renewing("near.here.com"), certificates_renewing("other.here.com"))
+	}
+}
+
+// TestCertificateCacheCountsRefused: a certificate the authority has issued is
+// counted though the cache then refuses to store it, its name no longer
+// served: the authority counted it when it issued it.
+func TestCertificateCacheCountsRefused(t *testing.T) {
+	demand_test_env(t)
+	cache := domains_cache{autocert.DirCache(t.TempDir())}
+	now := time.Now()
+	if err := cache.Put(context.Background(), "gone.nowhere.net", demand_certificate(t, "gone.nowhere.net", "ecdsa", now, now.Add(90*24*time.Hour))); err == nil {
+		t.Fatal("CONTROL: a certificate for a name no row covers was stored")
+	}
+	if n := certificates_spent("nowhere.net"); n != 1 {
+		t.Errorf("THE POINT: a certificate issued for a name gone during its order spent %d of the allowance here, want 1", n)
+	}
+}
+
+// TestDomainDemandOrderAtATime: a name has one order at a time. A handshake
+// for it while one is under way waits for that order's handshake to end, then
+// goes on without a place where the order brought a certificate, its own
+// order being the renewal of it, and takes the place where it did not.
+func TestDomainDemandOrderAtATime(t *testing.T) {
+	cache := demand_test_env(t, "pair", "lone")
+	ctx := context.Background()
+	now := time.Now()
+	for _, name := range []string{"pair.here.com", "lone.here.com"} {
+		release, err := domains_demand_reserve(ctx, name)
+		if err != nil || !demand_holding(name) {
+			t.Fatalf("CONTROL: the first handshake for %s took no place: %v", name, err)
+		}
+		second := make(chan error, 1)
+		var other func()
+		go func() {
+			r, err := domains_demand_reserve(ctx, name)
+			other = r
+			second <- err
+		}()
+		select {
+		case <-second:
+			t.Errorf("THE POINT (one at a time): a second handshake for %s went on while its first order was under way", name)
+			if other != nil {
+				other()
+			}
+			release()
+			continue
+		case <-time.After(300 * time.Millisecond):
+		}
+		if name == "pair.here.com" {
+			demand_certificate_write(t, string(cache), name, demand_certificate(t, name, "ecdsa", now.Add(-time.Minute), now.Add(90*24*time.Hour)))
+		}
+		release()
+		select {
+		case err := <-second:
+			if err != nil {
+				t.Fatalf("the second handshake for %s was refused: %v", name, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the second handshake for %s did not go on once the first order's ended", name)
+		}
+		if held := demand_holding(name); held != (name == "lone.here.com") {
+			t.Errorf("THE POINT (after): the second handshake for %s holds a place: %v", name, held)
+		}
+		other()
+	}
+}
+
+// TestCertificatesReadOnce: the record of certificates issued is read once
+// and again only after a certificate is noted, so a check made for every
+// anonymous request does not scan it each time.
+func TestCertificatesReadOnce(t *testing.T) {
+	demand_test_env(t)
+	for i := 0; i < 3; i++ {
+		certificates_record(fmt.Sprintf("h%d.here.com", i))
+	}
+	if n := certificates_spent("here.com"); n != 3 {
+		t.Fatalf("CONTROL: three certificates issued spent %d", n)
+	}
+	networks_database().exec("delete from certificates")
+	if n := certificates_spent("here.com"); n != 3 {
+		t.Errorf("THE POINT (read once): the record was read again for a figure already read: %d spent, want 3", n)
+	}
+	certificates_record("last.here.com")
+	if n := certificates_spent("here.com"); n != 1 {
+		t.Errorf("THE POINT (noted): the record was not read again after a certificate was noted: %d spent, want 1", n)
+	}
+}
+
+// TestDomainDemandHeldRemembered: a name found holding a certificate the
+// manager serves is remembered, so later handshakes read no file, until its
+// domain is deleted and its certificates removed with it.
+func TestDomainDemandHeldRemembered(t *testing.T) {
+	cache := demand_test_env(t, "kept")
+	domains_acme_manager.Cache = domains_cache{cache}
+	ctx := context.Background()
+	now := time.Now()
+	data := demand_certificate(t, "kept.there.org", "ecdsa", now.Add(-time.Minute), now.Add(90*24*time.Hour))
+	demand_certificate_write(t, string(cache), "kept.there.org", data)
+	if !domains_demand_renewal(ctx, "kept.there.org") {
+		t.Fatal("CONTROL: a name holding a live certificate was not taken as holding one")
+	}
+	if err := os.Remove(filepath.Join(string(cache), "kept.there.org")); err != nil {
+		t.Fatal(err)
+	}
+	if !domains_demand_renewal(ctx, "kept.there.org") {
+		t.Error("THE POINT (remembered): a name found holding a certificate was read from the cache again")
+	}
+	demand_certificate_write(t, string(cache), "kept.there.org", data)
+	if err := domain_delete("*.there.org"); err != nil {
+		t.Fatal(err)
+	}
+	if domains_demand_renewal(ctx, "kept.there.org") {
+		t.Error("THE POINT (forgotten): a name whose domain was deleted, its certificate removed, is still taken as holding one")
+	}
+}
+
+// TestDomainDemandCapDefaultAuthority: the cap on names asked for on demand,
+// and the record of certificates issued, are kept for the default authority
+// alone: another keeps limits of its own.
+func TestDomainDemandCapDefaultAuthority(t *testing.T) {
+	demand_test_env(t, "new")
+	ctx := context.Background()
+	for i := 0; i < certificates_demand; i++ {
+		certificates_record(fmt.Sprintf("h%d.here.com", i))
+	}
+	if err := domains_host_policy(ctx, "new.here.com"); err == nil {
+		t.Fatal("CONTROL: an answered name was given a certificate with the allowance spent")
+	}
+	original := domains_acme_directory_override
+	domains_acme_directory_override = "https://acme.example/directory"
+	t.Cleanup(func() { domains_acme_directory_override = original })
+	if err := domains_host_policy(ctx, "new.here.com"); err != nil {
+		t.Errorf("THE POINT (authority): another authority's order was held to the default authority's allowance: %v", err)
+	}
+	now := time.Now()
+	cache := domains_cache{autocert.DirCache(t.TempDir())}
+	if err := cache.Put(ctx, "new.here.com", demand_certificate(t, "new.here.com", "ecdsa", now, now.Add(90*24*time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	row, _ := networks_database().row("select count(*) as n from certificates")
+	if n := row_int(row, "n"); n != certificates_demand {
+		t.Errorf("THE POINT (record): another authority's certificate was recorded against the default authority's allowance: %d rows, want %d", n, certificates_demand)
+	}
+}
+
+// TestCertificatesRecordWriteFails: a write of the record that fails is
+// logged, not raised, the cache's Put reaching it on the manager's renewal
+// goroutine, where nothing recovers.
+func TestCertificatesRecordWriteFails(t *testing.T) {
+	demand_test_env(t)
+	networks_database().exec("drop table certificates") // schema-ok: the test breaks the table so the record's write fails
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("THE POINT: a failed write of the record panicked: %v", r)
+		}
+	}()
+	certificates_record("lost.here.com")
+}
+
+// TestCertificatesPruned: a certificate issued too long ago to say anything
+// of the allowance (certificates_kept) is forgotten as another is recorded.
+func TestCertificatesPruned(t *testing.T) {
+	demand_test_env(t)
+	networks_database().exec("insert into certificates (host, issued) values ('old.here.com', ?)", now()-int64(certificates_kept/time.Second)-3600)
+	networks_database().exec("insert into certificates (host, issued) values ('kept.here.com', ?)", now()-int64(certificates_kept/time.Second)+3600)
+	certificates_record("new.here.com")
+	if row, _ := networks_database().row("select count(*) as n from certificates where host='old.here.com'"); row_int(row, "n") != 0 {
+		t.Error("THE POINT: a certificate issued before anything reads the record was kept")
+	}
+	if row, _ := networks_database().row("select count(*) as n from certificates where host='kept.here.com'"); row_int(row, "n") != 1 {
+		t.Error("CONTROL: a certificate the record can still read was forgotten")
+	}
+}
+
+// TestCertificatesRecentPerRegisteredDomain: the Status page's figure is the
+// most certificates counted under one registered domain in the week, the
+// figure the authority's per-domain limit is set against.
+func TestCertificatesRecentPerRegisteredDomain(t *testing.T) {
+	demand_test_env(t)
+	for i := 0; i < 3; i++ {
+		certificates_record(fmt.Sprintf("h%d.here.com", i))
+	}
+	for i := 0; i < 2; i++ {
+		certificates_record(fmt.Sprintf("h%d.there.org", i))
+	}
+	if n := certificates_recent(); n != 3 {
+		t.Errorf("THE POINT: the week's figure under the busiest registered domain = %d, want 3", n)
 	}
 }
 

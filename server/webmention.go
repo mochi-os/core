@@ -321,6 +321,12 @@ func webmention_check(row map[string]any) (bool, int64) {
 		mention["final"] = final
 	}
 	switch {
+	// A source leading to the target itself says nothing of it: the post's
+	// own page, whose entry names itself, would come back as a mention of the
+	// post under its own author's name. It is told as a deletion, so what the
+	// address said of the target before goes.
+	case webmention_bare(page) == webmention_bare(webmention_requested(target)):
+		mention["deleted"] = true
 	case status == http.StatusGone || status == http.StatusNotFound:
 		mention["deleted"] = true
 	case status < 200 || status >= 300:

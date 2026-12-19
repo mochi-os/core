@@ -8,7 +8,11 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/rsa"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -217,13 +221,13 @@ func domains_init_acme() {
 	}
 }
 
-// domains_cache is autocert's directory cache, noting each certificate issued
-// for a new host name as it is stored (certificates_record), so the owner can
-// see how much of the authority's weekly allowance is used. A certificate is
-// new where the cache held neither kind for its name, ECDSA nor RSA
-// (domains_certificate_entry): the authority counts one for names it has
-// issued for before as a renewal, whatever its key, exempt from the
-// allowance. The account key and the challenge entries are not certificates.
+// domains_cache is autocert's directory cache, recording each certificate
+// issued as it is stored (certificates_record), so the allowance on demand is
+// counted as the authority counts it and the owner can see how much of it is
+// used. A certificate reaches Put once the authority has issued it, which has
+// counted it whatever becomes of it here, so it is recorded before anything
+// can refuse it. The account key and the challenge entries are not
+// certificates.
 //
 // A certificate is stored only for a name a row covers (domain_certified) or
 // one automatic HTTPS took up in the window, whose row comes once its
@@ -237,34 +241,143 @@ type domains_cache struct {
 
 func (c domains_cache) Put(ctx context.Context, name string, data []byte) error {
 	host, certificate := domains_certificate_entry(name)
-	if certificate && domain_certified(host) == nil && !domains_automatic_taken(host) {
-		return fmt.Errorf("no domain for a certificate for %s", host)
+	if !certificate {
+		return c.DirCache.Put(ctx, name, data)
 	}
-	// Held while the cache is read and written, so a name's two kinds stored at
-	// once count once.
+	// Held while the cache is read and written, so what a name held is read
+	// before a certificate of either kind replaces it.
 	domains_cache_lock.Lock()
 	defer domains_cache_lock.Unlock()
-	fresh := certificate && !domains_cache_holds(ctx, c.DirCache, host)
+	if domains_capped() {
+		domains_cache_record(ctx, c.DirCache, host)
+	}
+	if domain_certified(host) == nil && !domains_automatic_taken(host) {
+		return fmt.Errorf("no domain for a certificate for %s", host)
+	}
 	if err := c.DirCache.Put(ctx, name, data); err != nil {
 		return err
 	}
-	if fresh {
-		certificates_record(host)
+	if leaf, valid := domains_cache_leaf(data, name); leaf != nil && valid {
+		domains_held_note(string(c.DirCache), host, leaf.NotAfter)
 	}
 	return nil
 }
 
 var domains_cache_lock sync.Mutex
 
-// domains_cache_holds reports whether a certificate cache holds a certificate
-// of either kind for host (domains_certificate_entry).
-func domains_cache_holds(ctx context.Context, cache autocert.Cache, host string) bool {
-	for _, name := range []string{host, host + "+rsa"} {
-		if _, err := cache.Get(ctx, name); err == nil {
-			return true
+// domains_cache_record records a certificate issued for host now. A
+// certificate the cache holds for it from before the record kept every one
+// issued, itself issued within certificates_renewal, is recorded first where
+// the record holds none for the host in that time, so the new one counts as
+// the renewal the authority takes it for.
+func domains_cache_record(ctx context.Context, cache autocert.Cache, host string) {
+	if !certificates_renewing(host) {
+		if issued, _ := domains_cache_issued(ctx, cache, host); !issued.IsZero() && time.Since(issued) < certificates_renewal {
+			certificates_note(host, issued.Unix())
 		}
 	}
-	return false
+	certificates_record(host)
+}
+
+// domains_cache_issued reads what a certificate cache holds for host, of
+// either kind (domains_certificate_entry): when the latest certificate it
+// holds was issued, zero where none can be read, and until when one the
+// manager would serve rather than order another is valid, zero where none is.
+func domains_cache_issued(ctx context.Context, cache autocert.Cache, host string) (issued time.Time, until time.Time) {
+	for _, entry := range []string{host, host + "+rsa"} {
+		data, err := cache.Get(ctx, entry)
+		if err != nil {
+			continue
+		}
+		leaf, valid := domains_cache_leaf(data, entry)
+		if leaf == nil {
+			continue
+		}
+		if leaf.NotBefore.After(issued) {
+			issued = leaf.NotBefore
+		}
+		if valid && leaf.NotAfter.After(until) {
+			until = leaf.NotAfter
+		}
+	}
+	return issued, until
+}
+
+// domains_cache_leaf reads a certificate stored under an entry of the cache
+// as the manager reads one: its leaf, nil where it holds none that parses, and
+// whether the manager would serve it now rather than order another - within
+// its validity, for the entry's name, its key the pair of the leaf's and of
+// the kind the entry is kept for.
+func domains_cache_leaf(data []byte, entry string) (*x509.Certificate, bool) {
+	host, _ := domains_certificate_entry(entry)
+	var leaf *x509.Certificate
+	for rest := data; len(rest) > 0; {
+		block, more := pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		rest = more
+		if block.Type == "CERTIFICATE" {
+			leaf, _ = x509.ParseCertificate(block.Bytes)
+			break
+		}
+	}
+	if leaf == nil {
+		return nil, false
+	}
+	if _, err := tls.X509KeyPair(data, data); err != nil {
+		return leaf, false
+	}
+	now := time.Now()
+	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) || leaf.VerifyHostname(host) != nil {
+		return leaf, false
+	}
+	switch leaf.PublicKey.(type) {
+	case *rsa.PublicKey:
+		return leaf, strings.HasSuffix(entry, "+rsa")
+	case *ecdsa.PublicKey:
+		return leaf, !strings.HasSuffix(entry, "+rsa")
+	}
+	return leaf, false
+}
+
+// domains_held keeps, for each name of each certificate cache's directory
+// that a certificate the manager would serve was read or stored for, until
+// when it is valid, so a handshake for a name the manager serves from its
+// memory reads no file (domains_demand_renewal).
+var domains_held = struct {
+	sync.Mutex
+	until map[string]time.Time
+}{until: map[string]time.Time{}}
+
+// domains_held_note keeps until when a name in a cache directory holds a
+// certificate the manager would serve.
+func domains_held_note(directory string, host string, until time.Time) {
+	domains_held.Lock()
+	defer domains_held.Unlock()
+	key := directory + "\x00" + host
+	if until.After(domains_held.until[key]) {
+		domains_held.until[key] = until
+	}
+}
+
+// domains_held_forget forgets what is kept of a name in a cache directory.
+func domains_held_forget(directory string, host string) {
+	domains_held.Lock()
+	defer domains_held.Unlock()
+	delete(domains_held.until, directory+"\x00"+host)
+}
+
+// domains_cache_directory is the directory a certificate cache keeps its
+// entries in, "" for a cache that is not a directory.
+func domains_cache_directory(cache autocert.Cache) string {
+	switch c := cache.(type) {
+	case domains_cache:
+		return string(c.DirCache)
+	case autocert.DirCache:
+		return string(c)
+	}
+	return ""
 }
 
 // domains_certificate_entry reads the name of an entry in the certificate
@@ -327,6 +440,7 @@ func domains_certificates_forget(name string) {
 		if domain_certified(host) != nil || domains_automatic_taken(host) {
 			continue
 		}
+		domains_held_forget(directory, host)
 		if err := cache.Delete(context.Background(), entry.Name()); err != nil {
 			warn("Certificates: unable to remove %s, kept for the deleted domain %s: %v", entry.Name(), name, err)
 		}
@@ -428,20 +542,50 @@ func domains_host_allowed(ctx context.Context, host string, take bool) error {
 
 	// A name certified through a row not its own, the wildcard's answered
 	// names among them, stops short of its registered domain's weekly
-	// allowance.
-	if name := domains_automatic_name(host); domains_demanded(d, name) {
+	// allowance at the default authority.
+	if name := domains_automatic_name(host); domains_demanded(d, name) && domains_capped() {
 		return domains_demand_check(ctx, name)
 	}
 	return nil
 }
 
-// domains_certificate_held reports whether the certificate cache holds a
-// certificate for host, which is served without asking for another.
-func domains_certificate_held(ctx context.Context, host string) bool {
+// domains_capped says whether certificates are asked of the default
+// authority, whose allowance the cap on names asked for on demand and the
+// record of certificates issued are kept for: another authority keeps limits
+// of its own.
+func domains_capped() bool {
+	return domains_acme_directory() == ""
+}
+
+// domains_demand_renewal says whether an order for a name would spend none of
+// its registered domain's allowance: the cache holds a certificate the manager
+// serves, so none is ordered or one of the other kind is a renewal, or the
+// record or the cache holds one issued for it within certificates_renewal, so
+// the authority takes the order for a renewal.
+func domains_demand_renewal(ctx context.Context, host string) bool {
 	if domains_acme_manager == nil || domains_acme_manager.Cache == nil {
-		return false
+		return certificates_renewing(host)
 	}
-	return domains_cache_holds(ctx, domains_acme_manager.Cache, host)
+	cache := domains_acme_manager.Cache
+	directory := domains_cache_directory(cache)
+	now := time.Now()
+	domains_held.Lock()
+	until := domains_held.until[directory+"\x00"+host]
+	domains_held.Unlock()
+	if directory != "" && now.Before(until) {
+		return true
+	}
+	if certificates_renewing(host) {
+		return true
+	}
+	issued, until := domains_cache_issued(ctx, cache, host)
+	if now.Before(until) {
+		if directory != "" {
+			domains_held_note(directory, host, until)
+		}
+		return true
+	}
+	return !issued.IsZero() && now.Sub(issued) < certificates_renewal
 }
 
 // === Certificates on demand ===
@@ -451,19 +595,22 @@ func domains_certificate_held(ctx context.Context, host string) bool {
 // is asked for by anyone creating a handle or naming a host, each a new
 // certificate, so such names stop at certificates_demand of their registered
 // domain's weekly allowance at the authority, leaving the rest for the names
-// registered by hand. A name already holding a certificate is served it. A
-// handshake for one holding none takes a place for its order
-// (domains_demand_reserve), counted against the allowance until the handshake
-// ends, by when a certificate issued is counted (domains_cache): orders for
-// several names run at once, and the authority's validation of each passes
-// the policy by.
+// registered by hand. A name already holding a certificate is served it, and
+// one whose order would be a renewal is ordered without a count
+// (domains_demand_renewal). A handshake for any other takes a place for its
+// order (domains_demand_reserve), counted against the allowance until the
+// handshake ends, by when a certificate issued is recorded (domains_cache):
+// orders for several names run at once, and the authority's validation of
+// each passes the policy by. A name has one order at a time: a handshake for
+// it while one is under way waits for that to end, so its own, of the other
+// kind, is the renewal of the certificate the first brought.
 
-// domains_demand_orders counts, for each name with an order under way, the
-// handshakes holding its place, and domains_demand_told keeps when the owner
-// was last told of a refusal under each registered domain; both held under
-// domains_demand_lock.
+// domains_demand_orders holds, for each name with an order under way, what is
+// closed when that order's handshake ends, and domains_demand_told keeps when
+// the owner was last told of a refusal under each registered domain; both
+// held under domains_demand_lock.
 var (
-	domains_demand_orders = map[string]int{}
+	domains_demand_orders = map[string]chan struct{}{}
 	domains_demand_told   = map[string]time.Time{}
 	domains_demand_lock   sync.Mutex
 )
@@ -488,14 +635,15 @@ func (e *domains_spent) Error() string {
 }
 
 // domains_demand_check is the policy for a name asked for on demand: one
-// holding a certificate, or a place for its order, passes without a count;
-// any other only while the allowance is not spent (domains_demand_refusal).
+// holding a certificate, one whose order would be a renewal, or one with an
+// order under way passes without a count; any other only while the allowance
+// is not spent (domains_demand_refusal).
 func domains_demand_check(ctx context.Context, name string) error {
-	if domains_certificate_held(ctx, name) {
+	if domains_demand_renewal(ctx, name) {
 		return nil
 	}
 	domains_demand_lock.Lock()
-	holding := domains_demand_orders[name] > 0
+	_, holding := domains_demand_orders[name]
 	domains_demand_lock.Unlock()
 	if holding {
 		return nil
@@ -526,33 +674,48 @@ func domains_demand_refusal(name string, site string, spent int) error {
 // domains_demand_reserve takes a place for the order of a name asked for on
 // demand at a handshake naming it, once the policy passes it, so a name it
 // refuses never waits on the lock; the allowance is counted again under the
-// lock, so orders begun at once cannot all pass at the last place. A refusal
-// is told (domains_demand_tell). What it returns gives the place back.
+// lock, so orders begun at once cannot all pass at the last place. A
+// handshake for a name with an order under way waits for that order's
+// handshake to end, then goes on without a place where the name now holds a
+// certificate (domains_demand_renewal), or tries for the place again. A
+// refusal is told (domains_demand_tell). What it returns gives the place
+// back.
 func domains_demand_reserve(ctx context.Context, host string) (func(), error) {
-	if err := domains_host_policy(ctx, host); err != nil {
-		domains_demand_tell(err)
-		return nil, err
-	}
 	name := domains_automatic_name(host)
 	site := domains_automatic_site(name)
-	domains_demand_lock.Lock()
-	if domains_demand_orders[name] == 0 {
-		if err := domains_demand_refusal(name, site, certificates_spent(site)); err != nil {
-			domains_demand_lock.Unlock()
+	for {
+		if err := domains_host_policy(ctx, host); err != nil {
 			domains_demand_tell(err)
 			return nil, err
 		}
-	}
-	domains_demand_orders[name]++
-	domains_demand_lock.Unlock()
-	return func() {
 		domains_demand_lock.Lock()
-		defer domains_demand_lock.Unlock()
-		domains_demand_orders[name]--
-		if domains_demand_orders[name] <= 0 {
-			delete(domains_demand_orders, name)
+		under, ordering := domains_demand_orders[name]
+		if !ordering {
+			if err := domains_demand_refusal(name, site, certificates_spent(site)); err != nil {
+				domains_demand_lock.Unlock()
+				domains_demand_tell(err)
+				return nil, err
+			}
+			ended := make(chan struct{})
+			domains_demand_orders[name] = ended
+			domains_demand_lock.Unlock()
+			return func() {
+				domains_demand_lock.Lock()
+				delete(domains_demand_orders, name)
+				domains_demand_lock.Unlock()
+				close(ended)
+			}, nil
 		}
-	}, nil
+		domains_demand_lock.Unlock()
+		select {
+		case <-under:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if domains_demand_renewal(ctx, name) {
+			return func() {}, nil
+		}
+	}
 }
 
 // domains_demand_tell tells the owner of a handshake refused because the
@@ -1187,8 +1350,9 @@ func domains_load_certs() error {
 // row is answered only for one taken up in the window, whose order it is: the
 // manager renews a certificate it has loaded whatever the policy says, so a
 // domain deleted since would otherwise have one issued again at its renewal.
-// A name asked for on demand that holds no certificate takes a place for its
-// order here too, given back at the handshake's end (domains_demand_reserve).
+// A name asked for on demand whose order would spend the allowance
+// (domains_demand_renewal) takes a place for its order here too, given back
+// at the handshake's end (domains_demand_reserve).
 func domains_get_certificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	host := hello.ServerName
 
@@ -1217,7 +1381,7 @@ func domains_get_certificate(hello *tls.ClientHelloInfo) (*tls.Certificate, erro
 			return nil, err
 		}
 	}
-	if name := domains_automatic_name(host); d != nil && !challenge && domains_demanded(d, name) && !domains_certificate_held(ctx, name) {
+	if name := domains_automatic_name(host); d != nil && !challenge && domains_demanded(d, name) && domains_capped() && !domains_demand_renewal(ctx, name) {
 		release, err := domains_demand_reserve(ctx, host)
 		if err != nil {
 			return nil, err

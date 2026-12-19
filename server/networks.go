@@ -266,8 +266,8 @@ func network_state(name string) (string, string) {
 
 // mochi.server.networks() -> dict: Each network's state for the owner's Status
 // page: "working", "unavailable" with a reason, or "disabled" (the setting
-// off); for Bluesky how many certificates the server
-// has had issued this week against the authority's allowance and how much of
+// off); for Bluesky the most certificates the authority counted this week
+// under one registered domain, against its allowance, and how much of
 // the relay's hourly and daily budget of events, which is each host's, the
 // busiest host has used in each, and each host's standing with the relay
 // (relays, and relay where there is one host); for Matrix each domain's signing key; for
@@ -327,22 +327,133 @@ func api_server_networks(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 // Each Bluesky handle under the server's domain is a host name with its own
 // certificate, and the authority issues a limited number of new certificates
 // for one registered domain in a week (letsencrypt.org/docs/rate-limits, read
-// 2026-10-04: 50, refilling one every 202 minutes), renewals exempt. The
-// certificate cache (domains_cache) records each certificate issued for a new
-// name so the owner's Status page can show the week's count.
+// 2026-10-04: 50, refilling one every 202 minutes). One for a host it issued
+// a certificate for within certificates_renewal is a renewal, exempt. The
+// certificate cache (domains_cache) records every certificate issued, so the
+// allowance is counted as the authority counts it and the owner's Status page
+// can show the week's count. The count is this server's alone: the authority
+// also counts what other servers had issued under the same registered domain,
+// which this server cannot see. It is kept only for the default authority
+// (domains_capped): another keeps limits of its own.
 
 const certificates_limit = 50
 const certificates_window = 7 * 24 * time.Hour
 
-// certificates_record notes a certificate newly issued for a host name.
+// certificates_renewal is how far back the authority looks, as it issues a
+// certificate, for one it issued for the same names: one found makes it a
+// renewal, which spends none of the allowance, whatever its key (Boulder's
+// issueCertificateOuter, read 2026-12-19).
+const certificates_renewal = 120 * 24 * time.Hour
+
+// certificates_kept is how long a record of a certificate issued can still
+// say anything: what the allowance holds reads a fortnight back, and whether
+// one of those was a renewal certificates_renewal before that.
+const certificates_kept = 2*certificates_window + certificates_renewal
+
+// certificates_record notes a certificate issued for a host name now.
 func certificates_record(host string) {
-	networks_database().exec("insert into certificates (host, issued) values (?, ?)", host, time.Now().Unix())
+	certificates_note(host, now())
 }
 
-// certificates_recent counts the certificates issued in the last week.
+// certificates_note notes a certificate issued for a host name at a time, and
+// forgets those too old to say anything (certificates_kept). A write that
+// fails is logged, not raised: the cache's Put reaches here on the manager's
+// renewal goroutine, where nothing recovers.
+func certificates_note(host string, issued int64) {
+	db := networks_database()
+	certificates_known.Lock()
+	defer certificates_known.Unlock()
+	certificates_known.database = nil
+	if db == nil {
+		warn("Certificate issued for %s not recorded: no networks database", host)
+		return
+	}
+	if err := db.exec_e("insert into certificates (host, issued) values (?, ?)", host, issued); err != nil {
+		warn("Certificate issued for %s not recorded: %v", host, err)
+	}
+	if err := db.exec_e("delete from certificates where issued<?", now()-int64(certificates_kept/time.Second)); err != nil {
+		warn("Certificates issued long ago not forgotten: %v", err)
+	}
+}
+
+// certificates_known is what the record of certificates issued says, read
+// once and again after each certificate noted (certificates_read): each
+// certificate the authority counted against its registered domain's
+// allowance, oldest first, and when the latest for each host was issued.
+var certificates_known struct {
+	sync.Mutex
+	database *DB
+	counted  []certificate_counted
+	latest   map[string]int64
+}
+
+type certificate_counted struct {
+	site   string
+	issued int64
+}
+
+// certificates_read reads the record into certificates_known where it is not
+// read already: a certificate counted against the allowance is one for a host
+// with none issued for it in the certificates_renewal before. Answers false
+// where the table cannot be read. The caller holds certificates_known.
+func certificates_read() bool {
+	db := networks_database()
+	if db == nil {
+		return false
+	}
+	if certificates_known.database == db {
+		return true
+	}
+	rows, err := db.rows("select host, issued from certificates where issued>? order by issued", now()-int64(certificates_kept/time.Second))
+	if err != nil {
+		return false
+	}
+	renewal := int64(certificates_renewal / time.Second)
+	counted := []certificate_counted{}
+	latest := map[string]int64{}
+	for _, row := range rows {
+		host, issued := row_string(row, "host"), row_int(row, "issued")
+		if before, found := latest[host]; !found || issued-before >= renewal {
+			counted = append(counted, certificate_counted{site: domains_automatic_site(host), issued: issued})
+		}
+		latest[host] = issued
+	}
+	certificates_known.database, certificates_known.counted, certificates_known.latest = db, counted, latest
+	return true
+}
+
+// certificates_renewing says whether a certificate issued for host now would
+// be a renewal, the record holding one issued for it within
+// certificates_renewal.
+func certificates_renewing(host string) bool {
+	certificates_known.Lock()
+	defer certificates_known.Unlock()
+	if !certificates_read() {
+		return false
+	}
+	latest, found := certificates_known.latest[host]
+	return found && latest > now()-int64(certificates_renewal/time.Second)
+}
+
+// certificates_recent is the most certificates counted under one registered
+// domain in the last week, the figure the authority's weekly limit is set
+// against.
 func certificates_recent() int {
-	row, _ := networks_database().row("select count(*) as issued from certificates where issued>?", time.Now().Add(-certificates_window).Unix())
-	return int(row_int(row, "issued"))
+	certificates_known.Lock()
+	defer certificates_known.Unlock()
+	if !certificates_read() {
+		return 0
+	}
+	start := now() - int64(certificates_window/time.Second)
+	sites := map[string]int{}
+	most := 0
+	for _, c := range certificates_known.counted {
+		if c.issued > start {
+			sites[c.site]++
+			most = max(most, sites[c.site])
+		}
+	}
+	return most
 }
 
 // certificates_demand is how much of a registered domain's weekly allowance
@@ -359,39 +470,39 @@ const certificates_demand = 40
 const certificates_interval = certificates_window / certificates_limit
 
 // certificates_spent is how much of the allowance of the registered domain
-// site (domains_automatic_site) the authority holds spent: each certificate
-// issued for a new name under it takes one, and one comes back every
-// certificates_interval, a part counting whole. The week's are taken in the
-// order issued, from the most the week before can have left spent: its count,
-// up to the limit. A table that cannot be read counts the allowance spent.
+// site (domains_automatic_site) the authority holds spent: each certificate it
+// counted under it takes one, and one comes back every certificates_interval,
+// a part counting whole. The week's are taken in the order issued, from the
+// most the week before can have left spent: its count, up to the limit. A
+// record that cannot be read counts the allowance spent.
 func certificates_spent(site string) int {
-	now := time.Now().Unix()
-	week := int64(certificates_window / time.Second)
-	interval := int64(certificates_interval / time.Second)
-	rows, err := networks_database().rows("select host, issued from certificates where issued>? order by issued", now-2*week)
-	if err != nil {
+	certificates_known.Lock()
+	defer certificates_known.Unlock()
+	if !certificates_read() {
 		return certificates_limit
 	}
-	start := now - week
+	current := now()
+	week := int64(certificates_window / time.Second)
+	interval := int64(certificates_interval / time.Second)
+	start := current - week
 	before := int64(0)
 	// When the allowance is whole again, as the authority keeps it.
 	refilled := start
-	for _, row := range rows {
-		if domains_automatic_site(row_string(row, "host")) != site {
+	for _, c := range certificates_known.counted {
+		if c.site != site || c.issued <= current-2*week {
 			continue
 		}
-		issued := row_int(row, "issued")
-		if issued <= start {
+		if c.issued <= start {
 			before = min(before+1, certificates_limit)
 			refilled = start + before*interval
 			continue
 		}
-		refilled = max(refilled, issued) + interval
+		refilled = max(refilled, c.issued) + interval
 	}
-	if refilled <= now {
+	if refilled <= current {
 		return 0
 	}
-	return int((refilled - now + interval - 1) / interval)
+	return int((refilled - current + interval - 1) / interval)
 }
 
 // mochi.account.networks() -> list: The networks a user may host accounts on,

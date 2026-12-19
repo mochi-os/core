@@ -690,3 +690,32 @@ func TestWebmentionHostile(t *testing.T) {
 		t.Errorf("the hostile target was not told at its endpoint: %v", told)
 	}
 }
+
+// TestWebmentionSourceLeadingToTarget: a source that redirects to the target
+// itself is told as a deletion, so the post's own page, whose entry names
+// itself, does not come back as a mention of the post under its own author's
+// name, and what the address said of the post before goes. The mention is
+// queued as the endpoint queues one, its target on the test's own host.
+func TestWebmentionSourceLeadingToTarget(t *testing.T) {
+	alice, a, calls := create_webmention_test_env(t)
+	blog := create_webmention_pages(t)
+	target := blog.server.URL + "/post1"
+	blog.set("/post1", webmention_page{body: `<html><body><article class="h-entry">
+  <p class="p-author h-card"><a class="u-url p-name" href="/alice">Alice</a></p>
+  <div class="e-content">The post, linking <a class="u-url" href="{base}/post1">itself</a>.</div>
+</article></body></html>`})
+	queue := func(path string) {
+		networks_database().exec("insert into webmentions (direction, source, target, user, app, entity, attempts, next, created, address) values ('received', ?, ?, ?, ?, 'wmfeed1', 0, ?, ?, '127.0.0.1')", blog.server.URL+path, target, alice.UID, a.id, now(), now())
+		webmention_work()
+	}
+	blog.set("/reply", webmention_page{body: `<div class="h-entry"><span class="p-author"><a class="u-url" href="/carol">Carol</a></span><p>See <a href="` + target + `">this</a></p></div>`})
+	queue("/reply")
+	if got := calls.last("webmention/receive"); got["source"] != blog.server.URL+"/reply" || got["deleted"] != false {
+		t.Fatalf("CONTROL: a page linking the target = %v", got)
+	}
+	blog.set("/short", webmention_page{status: http.StatusFound, headers: map[string]string{"Location": "{base}/post1"}})
+	queue("/short")
+	if got := calls.last("webmention/receive"); got["source"] != blog.server.URL+"/short" || got["deleted"] != true || got["final"] != target {
+		t.Errorf("THE POINT: a source leading to the target itself was not told as a deletion: %v", got)
+	}
+}

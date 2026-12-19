@@ -36,11 +36,15 @@ import (
 // list has, so the two formats look alike to an app.
 
 var api_ical = sls.FromStringDict(sl.String("mochi.ical"), sl.StringDict{
+	"draft":     sl.NewBuiltin("mochi.ical.draft", api_ical_draft),
 	"format":    sl.NewBuiltin("mochi.ical.format", api_ical_format),
 	"instances": sl.NewBuiltin("mochi.ical.instances", api_ical_instances),
+	"move":      sl.NewBuiltin("mochi.ical.move", api_ical_move),
 	"parse":     sl.NewBuiltin("mochi.ical.parse", api_ical_parse),
 	"plain":     sl.NewBuiltin("mochi.ical.plain", api_ical_plain),
+	"remove":    sl.NewBuiltin("mochi.ical.remove", api_ical_remove),
 	"resolve":   sl.NewBuiltin("mochi.ical.resolve", api_ical_resolve),
+	"save":      sl.NewBuiltin("mochi.ical.save", api_ical_save),
 	"summary":   sl.NewBuiltin("mochi.ical.summary", api_ical_summary),
 	"timezone":  sl.NewBuiltin("mochi.ical.timezone", api_ical_timezone),
 })
@@ -2591,6 +2595,412 @@ func api_ical_summary(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 		return sl.None, nil
 	}
 	return sl_encode(map[string]any(summary)), nil
+}
+
+// ical_event is a stored event the calendar editor's work reads: its text
+// parsed, its zone names resolved, its components but its zones as the
+// editor reads them, and whether it repeats, as mochi.ical.summary says.
+type ical_event struct {
+	calendar   *ical.Calendar
+	components []*ical_block
+	recurring  bool
+	uid        string
+}
+
+// ical_event_read reads a stored event's text; false for text that does not
+// parse.
+func ical_event_read(text string) (*ical_event, bool) {
+	cal, err := ical_decode(text)
+	if err != nil {
+		return nil, false
+	}
+	cal = ical_resolve(cal)
+	event := &ical_event{calendar: cal, components: []*ical_block{}}
+	tree := ical_tree(cal.Component)
+	children, _ := tree["components"].([]any)
+	for _, child := range children {
+		block, ok := ical_block_read(child)
+		if !ok {
+			return nil, false
+		}
+		if block.name != ical.CompTimezone {
+			event.components = append(event.components, block)
+		}
+	}
+	if summary := ical_summary(cal); summary != nil {
+		event.recurring, _ = summary["recurring"].(bool)
+	}
+	event.uid = ical_value(ical_master(event.components), "UID")
+	return event, true
+}
+
+// ical_event_text writes components as an event's text: in the calendar the
+// event was read from, its own properties kept, else a new one; each zone
+// they name described, from the zone database or, for a name it does not
+// know, as the event described it; and each event of it under uid, stamped
+// now. False where the components cannot be written.
+func ical_event_text(event *ical_event, components []*ical_block, uid string) (string, bool) {
+	now := time.Now()
+	root := ical.NewComponent(ical.CompCalendar)
+	if event != nil {
+		for name, props := range event.calendar.Props {
+			root.Props[name] = append([]ical.Prop{}, props...)
+		}
+	}
+	if root.Props.Get(ical.PropVersion) == nil {
+		ical_raw(root, ical.PropVersion, "2.0")
+	}
+	if root.Props.Get(ical.PropProductID) == nil {
+		ical_raw(root, ical.PropProductID, "-//Mochisoft//Mochi//EN")
+	}
+	var named []string
+	seen := map[string]bool{}
+	var walk func(block *ical_block)
+	walk = func(block *ical_block) {
+		for _, line := range block.properties {
+			for _, zone := range line.parameters["TZID"] {
+				if zone != "" && !seen[zone] {
+					seen[zone] = true
+					named = append(named, zone)
+				}
+			}
+		}
+		for _, child := range block.components {
+			walk(child)
+		}
+	}
+	for _, block := range components {
+		walk(block)
+	}
+	for _, zone := range named {
+		if described, err := ical_timezone(zone, now); err == nil {
+			root.Children = append(root.Children, described)
+			continue
+		}
+		if event == nil {
+			continue
+		}
+		for _, child := range event.calendar.Children {
+			if id := child.Props.Get(ical.PropTimezoneID); child.Name == ical.CompTimezone && id != nil && id.Value == zone {
+				root.Children = append(root.Children, child)
+				break
+			}
+		}
+	}
+	for _, block := range components {
+		component, err := ical_component(block.tree())
+		if err != nil {
+			return "", false
+		}
+		if component.Name == ical.CompEvent {
+			ical_raw(component, ical.PropUID, uid)
+			ical_raw(component, ical.PropDateTimeStamp, now.UTC().Format(ical_time_format))
+		}
+		root.Children = append(root.Children, component)
+	}
+	text, err := ical_encode(&ical.Calendar{Component: root})
+	if err != nil {
+		return "", false
+	}
+	return text, true
+}
+
+// ical_answer_invalid and ical_answer_unmovable are the answers of the
+// calendar editor's builtins for input they cannot read and for a move a
+// series' rule cannot carry.
+var ical_answer_invalid = map[string]any{"error": "invalid"}
+var ical_answer_unmovable = map[string]any{"error": "unmovable"}
+
+// ical_answer_refused is the answer for an error from the editor's work.
+func ical_answer_refused(err error) sl.Value {
+	if errors.Is(err, ical_unmovable) {
+		return sl_encode(ical_answer_unmovable)
+	}
+	return sl_encode(ical_answer_invalid)
+}
+
+// ical_new_uid is the UID of an event a write creates.
+func ical_new_uid() string {
+	return uid() + "@mochi"
+}
+
+// ical_zone_or is the zone a builtin is given, else the caller's own.
+func ical_zone_or(t *sl.Thread, zone string) string {
+	if zone != "" {
+		return zone
+	}
+	return user_timezone(principal_caller(t)).String()
+}
+
+// ical_given_of is what the listing gives an occurrence, nil for none.
+func ical_given_of(given string) *string {
+	if given == "" {
+		return nil
+	}
+	return &given
+}
+
+// ical_form_valid reads a draft a builtin is given, false where it is not
+// one or names a day that is not YYYY-MM-DD.
+func ical_form_valid(value sl.Value) (*ical_form, bool) {
+	form, ok := ical_form_read(sl_decode(value))
+	if !ok || !ical_day_written.MatchString(form.Start) || !ical_day_written.MatchString(form.Finish) {
+		return nil, false
+	}
+	return form, true
+}
+
+// ical_scope_valid is whether a scope is one of the three.
+func ical_scope_valid(scope string) bool {
+	return scope == "one" || scope == "all" || scope == "following"
+}
+
+// mochi.ical.draft(ics, zone, calendar="", occurrence=0, given="", governing=None, copy="", form=None) -> dict:
+// The calendar editor's form (the web client's EventDraft) for the event
+// in ics, read in zone, the IANA zone the client shows times in, the
+// caller's own for "": the master's for occurrence 0, else the form the
+// occurrence starting at occurrence opens on, unix seconds as the listing
+// names it (an override's is the occurrence it replaces), its own override
+// where it has one, else the series moved onto it. given is what the
+// listing gives the occurrence: the reading its zone skips (reading), or an
+// all-day one's date. governing is {override, start}, the override for this
+// and future occurrences governing it and where the listing places it
+// (override, start), which it then opens from. calendar is the calendar the
+// form names. With copy, "one" or "all" (True for "all"), the form a copy
+// of the occurrence alone or of the whole series opens on; with form as
+// well, the editor's unsaved form, what that copies as. {"error":
+// "invalid"} for text that does not parse or holds no event, {"error":
+// "unmovable"} for a copy of a series moved where its rule cannot carry it.
+func api_ical_draft(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	var text, zone, calendar, given string
+	var occurrence int64
+	var governing, copied, form sl.Value = sl.None, sl.False, sl.None
+	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "ics", &text, "zone", &zone, "calendar?", &calendar, "occurrence?", &occurrence, "given?", &given, "governing?", &governing, "copy?", &copied, "form?", &form); err != nil {
+		return nil, err
+	}
+	event, ok := ical_event_read(text)
+	if !ok {
+		return sl_encode(ical_answer_invalid), nil
+	}
+	ruling, ok := ical_ruler_read(sl_decode(governing))
+	if !ok {
+		return sl_encode(ical_answer_invalid), nil
+	}
+	scope := ""
+	switch value := copied.(type) {
+	case sl.Bool:
+		if value {
+			scope = "all"
+		}
+	case sl.String:
+		scope = string(value)
+		if scope != "" && scope != "one" && scope != "all" {
+			return sl_encode(ical_answer_invalid), nil
+		}
+	default:
+		return sl_encode(ical_answer_invalid), nil
+	}
+	var unsaved *ical_form
+	if form != sl.None {
+		if unsaved, ok = ical_form_valid(form); !ok {
+			return sl_encode(ical_answer_invalid), nil
+		}
+	}
+	draft, err := ical_open(event.components, event.recurring, calendar, occurrence, ical_given_of(given), ruling, scope, unsaved, ical_zone_or(t, zone))
+	if err != nil {
+		return ical_answer_refused(err), nil
+	}
+	if draft == nil {
+		return sl_encode(ical_answer_invalid), nil
+	}
+	return sl_encode(draft.tree()), nil
+}
+
+// mochi.ical.save(ics, draft, zone, scope="all", occurrence=0, given="", governing=None, calendar="") -> dict:
+// What saving the calendar editor's form, draft, writes over the event in
+// ics, "" for a new one, for scope "one", "all" or "following", of the
+// occurrence at occurrence; zone, given and governing as for
+// mochi.ical.draft, calendar the calendar the event is in now, the form
+// naming the one it is saved to. Answers {"ics"}, the event rewritten;
+// {"before", "after"} for "This and following", the series cut before the
+// occurrence and the new series from it; or {"series", "single"} for one
+// occurrence taken to another calendar, the series with an exception for it
+// and the event it becomes. Each answer for an event holds "start", where
+// the occurrence now starts, and "occurrence", the occurrence the editor
+// goes on as, with "override", the override for this and future
+// occurrences governing it, where one does, and for "All events" of a
+// series "draft", the form the editor goes on as. A new event answers
+// {"ics", "start"}. Each text is a whole calendar, each event of it under
+// the event's UID, a new one for a new event, and stamped now.
+// {"error": "invalid"} for input it cannot read, {"error": "unmovable"} for a
+// move of a series its rule cannot carry.
+func api_ical_save(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	var text, zone, scope, given, calendar string
+	var occurrence int64
+	var form, governing sl.Value = sl.None, sl.None
+	scope = "all"
+	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "ics", &text, "draft", &form, "zone", &zone, "scope?", &scope, "occurrence?", &occurrence, "given?", &given, "governing?", &governing, "calendar?", &calendar); err != nil {
+		return nil, err
+	}
+	draft, ok := ical_form_valid(form)
+	if !ok || !ical_scope_valid(scope) {
+		return sl_encode(ical_answer_invalid), nil
+	}
+	if text == "" {
+		written, ok := ical_event_text(nil, []*ical_block{ical_compose(draft, nil)}, ical_new_uid())
+		if !ok {
+			return sl_encode(ical_answer_invalid), nil
+		}
+		start, _ := ical_instants(draft)
+		return sl_encode(map[string]any{"ics": written, "start": start}), nil
+	}
+	event, ok := ical_event_read(text)
+	if !ok {
+		return sl_encode(ical_answer_invalid), nil
+	}
+	ruling, ok := ical_ruler_read(sl_decode(governing))
+	if !ok {
+		return sl_encode(ical_answer_invalid), nil
+	}
+	saving, err := ical_save(event.components, event.recurring, calendar, draft, scope, occurrence, ical_given_of(given), ruling, ical_zone_or(t, zone))
+	if err != nil {
+		return ical_answer_refused(err), nil
+	}
+	if saving == nil {
+		return sl_encode(ical_answer_invalid), nil
+	}
+	out, ok := ical_texts(event, saving.write)
+	if !ok {
+		return sl_encode(ical_answer_invalid), nil
+	}
+	out["start"] = saving.start
+	out["occurrence"] = saving.opened
+	if saving.override != nil {
+		out["override"] = *saving.override
+	}
+	if saving.next != nil {
+		out["draft"] = saving.next.tree()
+	}
+	return sl_encode(out), nil
+}
+
+// ical_texts is a write's texts: {"ics"}, {"before", "after"}, {"series",
+// "single"} or {"create"}, the event's own under its UID and a new event
+// under a new one.
+func ical_texts(event *ical_event, write *ical_write) (map[string]any, bool) {
+	own := event.uid
+	if own == "" {
+		own = ical_new_uid()
+	}
+	texts := map[string][]*ical_block{}
+	uids := map[string]string{}
+	switch write.kind {
+	case "update":
+		texts["ics"], uids["ics"] = write.components, own
+	case "split":
+		texts["before"], uids["before"] = write.before, own
+		texts["after"], uids["after"] = write.after, ical_new_uid()
+	case "occurrence":
+		texts["series"], uids["series"] = write.components, own
+		texts["single"], uids["single"] = []*ical_block{write.single}, ical_new_uid()
+	case "create":
+		texts["create"], uids["create"] = write.components, ical_new_uid()
+	}
+	out := map[string]any{}
+	for key, components := range texts {
+		text, ok := ical_event_text(event, components, uids[key])
+		if !ok {
+			return nil, false
+		}
+		out[key] = text
+	}
+	return out, true
+}
+
+// mochi.ical.move(ics, drop, instance, zone, scope="all", calendar="", copy=False, zones=False) -> dict:
+// What dragging an occurrence of the event in ics writes, for scope "one",
+// "all" or "following". drop is the drag: {"kind": "time", "start",
+// "finish", "reading"?}, a block moved or resized in the day and week grids
+// to a span in unix seconds, reading {"day", "minutes", "zone"?} the clock
+// reading a block moved within the grid was dropped at, none for a resize;
+// {"kind": "day", "day"}, a chip dragged to another day, YYYY-MM-DD;
+// {"kind": "allday", "day"}, a block dragged into the all-day band; or
+// {"kind": "calendar"}, dropped on another calendar. instance is the
+// occurrence dragged as mochi.ical.instances listed it, with its calendar.
+// calendar is the calendar it is dropped on, "" for its own; copy copies
+// rather than moves; zones is whether the views draw each event in its own
+// zone; zone as for mochi.ical.draft. Answers {"ics"}, the event rewritten;
+// {"before", "after"} for "This and following", the series cut before the
+// occurrence and the new series from it, of which a copy keeps only after;
+// {"series", "single"} for one occurrence taken to another calendar; or
+// {"create"}, the new event a copy is. Texts as for mochi.ical.save.
+// {"error": "invalid"} for input it cannot read or an event with no master,
+// {"error": "unmovable"} for a move of a series its rule cannot carry.
+func api_ical_move(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	var text, zone, scope, calendar string
+	var drop, instance sl.Value
+	var copied, zones bool
+	scope = "all"
+	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "ics", &text, "drop", &drop, "instance", &instance, "zone", &zone, "scope?", &scope, "calendar?", &calendar, "copy?", &copied, "zones?", &zones); err != nil {
+		return nil, err
+	}
+	dropped, ok := ical_drop_read(sl_decode(drop))
+	if !ok || !ical_scope_valid(scope) {
+		return sl_encode(ical_answer_invalid), nil
+	}
+	listed, ok := ical_listed_read(sl_decode(instance))
+	if !ok {
+		return sl_encode(ical_answer_invalid), nil
+	}
+	event, ok := ical_event_read(text)
+	if !ok {
+		return sl_encode(ical_answer_invalid), nil
+	}
+	write, err := ical_move(event.components, event.recurring, dropped, listed, scope, calendar, copied, zones, ical_zone_or(t, zone))
+	if err != nil {
+		return ical_answer_refused(err), nil
+	}
+	if write == nil {
+		return sl_encode(ical_answer_invalid), nil
+	}
+	out, ok := ical_texts(event, write)
+	if !ok {
+		return sl_encode(ical_answer_invalid), nil
+	}
+	return sl_encode(out), nil
+}
+
+// mochi.ical.remove(ics, zone, scope, occurrence, given="") -> dict: What
+// deleting the occurrence at occurrence of the event in ics writes: {"ics"},
+// the series with the occurrence excluded for scope "one", or cut before it
+// for "following"; {"ics": ""} where nothing is left: for "all", an event
+// that does not repeat, or a cut at its first occurrence. zone and given as
+// for mochi.ical.draft. {"error": "invalid"} for input it cannot read.
+func api_ical_remove(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	var text, zone, scope, given string
+	var occurrence int64
+	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "ics", &text, "zone", &zone, "scope", &scope, "occurrence", &occurrence, "given?", &given); err != nil {
+		return nil, err
+	}
+	if !ical_scope_valid(scope) {
+		return sl_encode(ical_answer_invalid), nil
+	}
+	event, ok := ical_event_read(text)
+	if !ok {
+		return sl_encode(ical_answer_invalid), nil
+	}
+	components, whole := ical_remove(event.components, event.recurring, scope, occurrence, ical_given_of(given), ical_zone_or(t, zone))
+	if whole {
+		return sl_encode(map[string]any{"ics": ""}), nil
+	}
+	if components == nil {
+		return sl_encode(ical_answer_invalid), nil
+	}
+	out, ok := ical_texts(event, &ical_write{kind: "update", components: components})
+	if !ok {
+		return sl_encode(ical_answer_invalid), nil
+	}
+	return sl_encode(out), nil
 }
 
 // mochi.vcard.format(properties) -> string: Write a card's property list as

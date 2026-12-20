@@ -378,6 +378,7 @@ func main_serve() int {
 		warn("World listener failed to start: %v", err)
 	}
 	go cache_manager()
+	go ical_locations_manager()
 	go compressed_manager()
 	go closure_manager()
 	go entities_manager()

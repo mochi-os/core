@@ -2783,10 +2783,10 @@ func ical_scope_valid(scope string) bool {
 // form names. With copy, "one" or "all" (True for "all"), the form a copy
 // of the occurrence alone or of the whole series opens on; with form as
 // well, the editor's unsaved form, what that copies as. {"error":
-// "invalid"} for text that does not parse or holds no event, or a rule
-// longer than 1,024 characters, {"error": "unmovable"} for a copy of a
-// series moved where its rule cannot carry it. It fails once its call's
-// time is up.
+// "invalid"} for text that does not parse or holds no event, a rule longer
+// than 1,024 characters, or a series too long for one call to walk
+// (ical_budget), {"error": "unmovable"} for a copy of a series moved where
+// its rule cannot carry it. It fails once its call's time is up.
 func api_ical_draft(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var text, zone, calendar, given string
 	var occurrence int64
@@ -2827,6 +2827,9 @@ func api_ical_draft(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 	if ended := ical_ended(budget); ended != nil {
 		return nil, ended
 	}
+	if budget.exhausted {
+		return sl_encode(ical_answer_invalid), nil
+	}
 	if err != nil {
 		return ical_answer_refused(err), nil
 	}
@@ -2857,8 +2860,9 @@ func api_ical_draft(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 // {"ics", "start"}. Each text is a whole calendar, each event of it under
 // the event's UID, a new one for a new event, and stamped now.
 // {"error": "invalid"} for input it cannot read, a rule longer than 1,024
-// characters among it, {"error": "unmovable"} for a move of a series its
-// rule cannot carry. It fails once its call's time is up.
+// characters among it, or a series too long for one call to walk,
+// {"error": "unmovable"} for a move of a series its rule cannot carry. It
+// fails once its call's time is up.
 func api_ical_save(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var text, zone, scope, given, calendar string
 	var occurrence int64
@@ -2891,6 +2895,9 @@ func api_ical_save(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tupl
 	saving, err := ical_save(budget, event.components, event.recurring, calendar, draft, scope, occurrence, ical_given_of(given), ruling, ical_zone_or(t, zone))
 	if ended := ical_ended(budget); ended != nil {
 		return nil, ended
+	}
+	if budget.exhausted {
+		return sl_encode(ical_answer_invalid), nil
 	}
 	if err != nil {
 		return ical_answer_refused(err), nil
@@ -2967,9 +2974,9 @@ func ical_texts(event *ical_event, write *ical_write) (map[string]any, bool) {
 // occurrence and the new series from it, of which a copy keeps only after;
 // {"series", "single"} for one occurrence taken to another calendar; or
 // {"create"}, the new event a copy is. Texts as for mochi.ical.save.
-// {"error": "invalid"} for input it cannot read or an event with no master,
-// {"error": "unmovable"} for a move of a series its rule cannot carry. It
-// fails once its call's time is up.
+// {"error": "invalid"} for input it cannot read, an event with no master or
+// a series too long for one call to walk, {"error": "unmovable"} for a move
+// of a series its rule cannot carry. It fails once its call's time is up.
 func api_ical_move(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var text, zone, scope, calendar string
 	var drop, instance sl.Value
@@ -2995,6 +3002,9 @@ func api_ical_move(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tupl
 	if ended := ical_ended(budget); ended != nil {
 		return nil, ended
 	}
+	if budget.exhausted {
+		return sl_encode(ical_answer_invalid), nil
+	}
 	if err != nil {
 		return ical_answer_refused(err), nil
 	}
@@ -3013,8 +3023,9 @@ func api_ical_move(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tupl
 // the series with the occurrence excluded for scope "one", or cut before it
 // for "following"; {"ics": ""} where nothing is left: for "all", an event
 // that does not repeat, or a cut at its first occurrence. zone and given as
-// for mochi.ical.draft. {"error": "invalid"} for input it cannot read. It
-// fails once its call's time is up.
+// for mochi.ical.draft. {"error": "invalid"} for input it cannot read or a
+// series too long for one call to walk. It fails once its call's time is
+// up.
 func api_ical_remove(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var text, zone, scope, given string
 	var occurrence int64
@@ -3032,6 +3043,9 @@ func api_ical_remove(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	components, whole := ical_remove(budget, event.components, event.recurring, scope, occurrence, ical_given_of(given), ical_zone_or(t, zone))
 	if ended := ical_ended(budget); ended != nil {
 		return nil, ended
+	}
+	if budget.exhausted {
+		return sl_encode(ical_answer_invalid), nil
 	}
 	if whole {
 		return sl_encode(map[string]any{"ics": ""}), nil

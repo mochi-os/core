@@ -1624,12 +1624,15 @@ func (s *ical_sequel) following(budget *ical_budget, after int64) int64 {
 // step is a day or a time of day walked, a microsecond or so. A walk the
 // budget cuts off gives none, as one walking a secondly rule counted from
 // long ago, or one stepping centuries, would otherwise hold the request for
-// as long as it walks.
+// as long as it walks; the builtin then answers invalid (exhausted), since
+// what the walk did not reach it cannot know.
 type ical_budget struct {
 	context context.Context
 	steps   int64
 	// ended is a budget whose call's context has ended.
 	ended bool
+	// exhausted is a budget a walk ran out of, its steps all taken.
+	exhausted bool
 }
 
 // ical_budget_call is the steps of one call: enough to walk a daily series
@@ -1641,10 +1644,14 @@ func ical_budget_of(ctx context.Context) *ical_budget {
 	return &ical_budget{context: ctx, steps: ical_budget_call}
 }
 
-// spend takes a step, false once none are left or the call has ended, which
-// it asks every so many steps.
+// spend takes a step, false once none are left (exhausted) or the call has
+// ended, which it asks every so many steps.
 func (b *ical_budget) spend() bool {
-	if b.steps <= 0 || b.ended {
+	if b.ended {
+		return false
+	}
+	if b.steps <= 0 {
+		b.exhausted = true
 		return false
 	}
 	b.steps--

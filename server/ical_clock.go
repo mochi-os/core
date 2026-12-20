@@ -35,7 +35,8 @@ var ical_fallback = time.UTC
 // keeps none that does not load, none spelt otherwise than the zone
 // database spells it, though a name loads however its letters are cased,
 // and at most ical_locations_maximum, where the database holds a few
-// hundred.
+// hundred. It is emptied each hour (ical_locations_manager), so a zone the
+// zone database has since changed is read again.
 var ical_locations sync.Map
 
 // ical_locations_count is how many names ical_locations holds.
@@ -85,6 +86,22 @@ func ical_location(zone string) *time.Location {
 func ical_forget() {
 	ical_locations.Clear()
 	ical_locations_count.Store(0)
+}
+
+// ical_locations_manager empties the zone cache each hour, as go-ical's
+// loader reads each zone again an hour after it last did, so an upgraded
+// zone database is seen without a restart and without a clock read on each
+// lookup, which a walk makes at every step.
+func ical_locations_manager() {
+	ical_locations_emptying(time.Tick(time.Hour))
+}
+
+// ical_locations_emptying empties the zone cache at each tick, until ticks
+// closes.
+func ical_locations_emptying(ticks <-chan time.Time) {
+	for range ticks {
+		ical_forget()
+	}
 }
 
 // ical_in is the instant at seconds as zone's clock reads it.

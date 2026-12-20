@@ -199,7 +199,7 @@ func TestIcalRuleLengthIsCapped(t *testing.T) {
 		nine = nine[:len(nine)-1] + "10"
 	}
 	draft = ical_series_test_draft(t, stored(nine), "UTC", nil)
-	draft["startTime"], draft["finishTime"] = draft["startTime"].(int64)+3600, draft["finishTime"].(int64)+3600
+	draft["startTime"], draft["finishTime"] = draft["startTime"].(int64)+60, draft["finishTime"].(int64)+60
 	saved := ical_bounds_save(t, []any{stored(nine), draft, "UTC"}, nil)
 	if written, ok := saved["ics"].(string); ok {
 		t.Fatalf("THE POINT: a series whose rule is %d characters, saved an hour later, wrote %d characters", len(nine), len(written))
@@ -251,12 +251,16 @@ func TestIcalCallSharesOneBudget(t *testing.T) {
 	if budget.steps != 0 {
 		t.Fatalf("THE POINT: a walk cut off left the call %d of its %d steps", budget.steps, ical_budget_call)
 	}
+	if !budget.exhausted {
+		t.Error("THE POINT: a walk cut off left its budget unmarked")
+	}
 	daily := &ical_block{name: "VEVENT", properties: []*ical_line{ical_plain_line("DTSTART", "20250101T090000Z"), ical_plain_line("RRULE", "FREQ=DAILY;COUNT=10")}}
 	if ical_spent(budget, daily, 10, after, "UTC", "UTC") {
 		t.Error("THE POINT: a second walk in the call walked once the budget was spent")
 	}
-	if !ical_spent(ical_budget_of(context.Background()), daily, 10, after, "UTC", "UTC") {
-		t.Error("ten days were not spent in a year, given a budget")
+	walked := ical_budget_of(context.Background())
+	if !ical_spent(walked, daily, 10, after, "UTC", "UTC") || walked.exhausted {
+		t.Error("ten days were not spent in a year, given a budget, or the walk ran out")
 	}
 }
 
@@ -271,6 +275,9 @@ func TestIcalCallEndsWithItsContext(t *testing.T) {
 	}
 	if spent := ical_budget_call - budget.steps; spent > 1024 || !budget.ended || budget.spend() {
 		t.Errorf("THE POINT: a walk under an ended context took %d steps, and its budget goes on", spent)
+	}
+	if budget.exhausted {
+		t.Error("a walk its context ended was marked as having run out")
 	}
 
 	text := ical_bounds_calendar("DTSTART:19700101T000000Z", "DTEND:19700101T000001Z", "SUMMARY:Runaway", "RRULE:"+ical_bounds_runaway)
@@ -300,6 +307,59 @@ func TestIcalCallEndsWithItsContext(t *testing.T) {
 		if got, err := sl.Call(thread, sl.NewBuiltin("mochi.ical."+name, call.function), args, keywords); err == nil {
 			t.Errorf("THE POINT: mochi.ical.%s under an ended context answered %v", name, sl_decode(got))
 		}
+	}
+}
+
+// A call whose walk runs out of its steps answers invalid rather than what
+// the walk reached. Saving, dragging or deleting the occurrence an override
+// for this and future occurrences names moves the override on to the next
+// occurrence, walking a counted series from its start: a minutely one a
+// year in takes 525,600 steps, and one cut off at 300,000 dropped the
+// override. A copy or a save of a series whose rule does not give its
+// start, moved within its day, walks to its first occurrence: 334 days of
+// 1,440 times. Ten days in, each answers as its walk finds.
+func TestIcalCallRefusesOnceItsWalkRunsOut(t *testing.T) {
+	every := "BYHOUR=" + ical_bounds_cycle(24, 24) + ";BYMINUTE=" + ical_bounds_cycle(60, 60)
+	for _, at := range []struct {
+		name     string
+		start    time.Time
+		december time.Time
+		walked   bool
+	}{
+		{"ten days in", time.Date(2025, 12, 22, 9, 0, 0, 0, time.UTC), time.Date(2025, 11, 22, 9, 0, 0, 0, time.UTC), false},
+		{"a year in", time.Date(2025, 1, 1, 9, 0, 0, 0, time.UTC), time.Date(2025, 1, 1, 9, 0, 0, 0, time.UTC), true},
+	} {
+		t.Run(at.name, func(t *testing.T) {
+			occurrence := time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC).Unix()
+			opens := at.start.Format("20060102T150405Z")
+			governed := ical_bounds_calendar("DTSTART:"+opens, "DTEND:"+at.start.Add(time.Minute).Format("20060102T150405Z"), "SUMMARY:Minutely", "RRULE:FREQ=MINUTELY;COUNT=2000000",
+				"END:VEVENT", "BEGIN:VEVENT", "UID:b1", "DTSTAMP:20260101T000000Z", "RECURRENCE-ID;RANGE=THISANDFUTURE:20260101T090000Z",
+				"DTSTART:20260101T090030Z", "DTEND:20260101T090130Z", "SUMMARY:Later")
+			own := ical_series_test_draft(t, governed, "UTC", map[string]any{"occurrence": occurrence})
+			own["title"] = "Just this"
+			instance := map[string]any{"start": occurrence + 30, "finish": occurrence + 90, "allday": false, "recurring": true, "calendar": "c1", "zone": map[string]any{"start": "UTC", "finish": "UTC"}, "occurrence": occurrence, "override": occurrence}
+
+			// December's every minute, from a start in another month.
+			later := time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC)
+			december := ical_bounds_calendar("DTSTART:"+at.december.Format("20060102T150405Z"), "DTEND:"+at.december.Add(time.Minute).Format("20060102T150405Z"), "SUMMARY:December", "RRULE:FREQ=DAILY;BYMONTH=12;"+every)
+			moved := ical_series_test_draft(t, december, "UTC", map[string]any{"occurrence": later.Unix()})
+			moved["startTime"], moved["finishTime"] = int64(30), int64(31)
+
+			for name, answer := range map[string]map[string]any{
+				"save one":   ical_bounds_save(t, []any{governed, own, "UTC"}, map[string]any{"occurrence": occurrence, "scope": "one"}),
+				"move one":   ical_series_test_call(t, "mochi.ical.move", api_ical_move, []any{governed, map[string]any{"kind": "day", "day": "2026-01-02"}, instance, "UTC"}, map[string]any{"scope": "one"}),
+				"remove one": ical_series_test_call(t, "mochi.ical.remove", api_ical_remove, []any{governed, "UTC", "one", occurrence}, nil),
+				"draft copy": ical_series_test_draft(t, december, "UTC", map[string]any{"occurrence": later.Unix(), "copy": "all", "form": moved}),
+				"save all":   ical_bounds_save(t, []any{december, moved, "UTC"}, map[string]any{"occurrence": later.Unix()}),
+			} {
+				if at.walked && (len(answer) != 1 || answer["error"] != "invalid") {
+					t.Errorf("THE POINT: %s %s answered %.300v", name, at.name, answer)
+				}
+				if !at.walked && answer["error"] == "invalid" {
+					t.Errorf("%s %s answered %v", name, at.name, answer)
+				}
+			}
+		})
 	}
 }
 
@@ -440,6 +500,39 @@ func TestIcalZoneCacheHoldsOnlyZones(t *testing.T) {
 	}
 	if ical_location("Europe/London") == nil || ical_location("Asia/Kolkata") == nil {
 		t.Error("a zone no longer loads")
+	}
+}
+
+// The zone cache is emptied at each tick of its manager, so a zone is read
+// from the zone database again: one kept for the life of the process hid
+// go-ical's hourly reload, and an upgraded database went unseen until a
+// restart.
+func TestIcalZoneCacheIsEmptiedEachHour(t *testing.T) {
+	ical_forget()
+	original := ical_loader
+	t.Cleanup(func() {
+		ical_loader = original
+		ical_forget()
+	})
+	loads := 0
+	ical_loader = func(name string) (*time.Location, error) {
+		loads++
+		return time.FixedZone(name, loads*3600), nil
+	}
+	first := ical_location("Europe/London")
+	if ical_location("Europe/London") != first || loads != 1 {
+		t.Fatalf("a zone was loaded %d times before any tick", loads)
+	}
+	ticks, done := make(chan time.Time), make(chan struct{})
+	go func() {
+		ical_locations_emptying(ticks)
+		close(done)
+	}()
+	ticks <- time.Now()
+	close(ticks)
+	<-done
+	if again := ical_location("Europe/London"); loads != 2 || again == first {
+		t.Errorf("THE POINT: after a tick the zone was loaded %d times, the first location kept: %v", loads, again == first)
 	}
 }
 

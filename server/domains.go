@@ -171,10 +171,32 @@ var domains_acme_directory_override string
 // domains_acme_directory is the ACME service to issue from, empty for the
 // authority autocert defaults to (Let's Encrypt production).
 func domains_acme_directory() string {
-	if domains_acme_directory_override != "" {
-		return domains_acme_directory_override
+	directory := domains_acme_directory_override
+	if directory == "" {
+		directory = strings.TrimSpace(ini_string("web", "acme", ""))
 	}
-	return strings.TrimSpace(ini_string("web", "acme", ""))
+	// The default authority named outright is the default authority: its
+	// certificates, its account key, its allowance and the cap kept against
+	// it are the ones kept with no directory named.
+	if domains_acme_default(directory) {
+		return ""
+	}
+	return directory
+}
+
+// domains_acme_default reports whether a directory URL names the default
+// authority's directory, in any spelling of its scheme, host, port and path.
+func domains_acme_default(directory string) bool {
+	named, err := url.Parse(directory)
+	if err != nil || named.Host == "" {
+		return false
+	}
+	standard, err := url.Parse(autocert.DefaultACMEDirectory)
+	if err != nil {
+		return false
+	}
+	port := named.Port()
+	return strings.EqualFold(named.Scheme, standard.Scheme) && strings.EqualFold(named.Hostname(), standard.Hostname()) && (port == "" || port == "443") && strings.TrimSuffix(named.Path, "/") == strings.TrimSuffix(standard.Path, "/") && named.RawQuery == ""
 }
 
 // domains_authority reduces a directory URL to a name usable as a directory,

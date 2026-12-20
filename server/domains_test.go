@@ -977,6 +977,34 @@ func TestDomainDemandCapDefaultAuthority(t *testing.T) {
 	}
 }
 
+// TestDomainDemandCapDefaultNamed: the default authority's own directory
+// named in [web] acme is the default authority, in any spelling: its
+// allowance is held to the cap, and its certificates and account are kept
+// where they are kept with none named. Another authority's stays its own.
+func TestDomainDemandCapDefaultNamed(t *testing.T) {
+	demand_test_env(t, "new")
+	ctx := context.Background()
+	for i := 0; i < certificates_demand; i++ {
+		certificates_record(fmt.Sprintf("h%d.here.com", i))
+	}
+	for _, named := range []string{autocert.DefaultACMEDirectory, "https://ACME-V02.api.letsencrypt.org/directory/", "https://acme-v02.api.letsencrypt.org:443/directory"} {
+		ini_acme_for_test(t, named)
+		if directory := domains_acme_directory(); directory != "" {
+			t.Errorf("THE POINT (named): %q is read as another authority, %q", named, directory)
+		}
+		if err := domains_host_policy(ctx, "new.here.com"); err == nil {
+			t.Errorf("THE POINT (cap): with %q named the default authority's spent allowance was passed", named)
+		}
+		if got := domains_certificates(); got != domains_certificates_base() {
+			t.Errorf("THE POINT (cache): with %q named certificates are kept in %q, not the default authority's %q", named, got, domains_certificates_base())
+		}
+	}
+	ini_acme_for_test(t, "https://acme-staging-v02.api.letsencrypt.org/directory")
+	if domains_acme_directory() == "" || domains_capped() {
+		t.Error("CONTROL: the staging authority was read as the default one")
+	}
+}
+
 // TestCertificatesRecordWriteFails: a write of the record that fails is
 // logged, not raised, the cache's Put reaching it on the manager's renewal
 // goroutine, where nothing recovers.

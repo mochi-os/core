@@ -253,6 +253,11 @@ func TestWebmentionReceive(t *testing.T) {
 	if code := webmention_mention(target+"#a", target); code != http.StatusBadRequest {
 		t.Errorf("THE POINT: a page mentioning itself = %d", code)
 	}
+	for _, itself := range []string{"https://EXAMPLE.com/feeds/wmfp00001/post1", "https://example.com:443/feeds/wmfp00001/post1", target + "/", "HTTPS://example.com/feeds/wmfp00001/post1"} {
+		if code := webmention_mention(itself, target); code != http.StatusBadRequest {
+			t.Errorf("THE POINT (spelling): a page mentioning itself as %q = %d", itself, code)
+		}
+	}
 	if code := websub_request("POST", "/webmention/nobody", url.Values{"source": {source}, "target": {target}}, nil, "").Code; code != http.StatusNotFound {
 		t.Errorf("THE POINT: a mention for no entity = %d", code)
 	}
@@ -717,5 +722,50 @@ func TestWebmentionSourceLeadingToTarget(t *testing.T) {
 	queue("/short")
 	if got := calls.last("webmention/receive"); got["source"] != blog.server.URL+"/short" || got["deleted"] != true || got["final"] != target {
 		t.Errorf("THE POINT: a source leading to the target itself was not told as a deletion: %v", got)
+	}
+	// The post's own page at an address the comparison of addresses does not
+	// take for the target's: its entry names the target as its own.
+	queue("/post1?x")
+	if got := calls.last("webmention/receive"); got["source"] != blog.server.URL+"/post1?x" || got["deleted"] != true {
+		t.Errorf("THE POINT (entry): the post's own page under a query was not told as a deletion: %v", got)
+	}
+	// A source leading to the target written with a closing slash, whose
+	// entry names another address of its own: only the comparison of the
+	// address read with the target's catches it.
+	blog.set("/post1/", webmention_page{body: `<html><body><article class="h-entry">
+  <div class="e-content">The post, at <a class="u-url" href="{base}/canonical">its other address</a>, linking <a href="{base}/post1">here</a>.</div>
+</article></body></html>`})
+	blog.set("/slash", webmention_page{status: http.StatusFound, headers: map[string]string{"Location": "{base}/post1/"}})
+	queue("/slash")
+	if got := calls.last("webmention/receive"); got["source"] != blog.server.URL+"/slash" || got["deleted"] != true {
+		t.Errorf("THE POINT (spelling): a source leading to the target with a closing slash was not told as a deletion: %v", got)
+	}
+}
+
+// TestWebmentionSame: two addresses name the same page whatever the case of
+// their scheme and host, a default port named or not, a closing slash or a
+// fragment; a query or another path tells them apart.
+func TestWebmentionSame(t *testing.T) {
+	for _, c := range []struct {
+		a, b string
+		same bool
+	}{
+		{"https://example.com/post", "https://example.com/post", true},
+		{"https://EXAMPLE.com/post", "https://example.com/post", true},
+		{"HTTPS://example.com/post", "https://example.com/post", true},
+		{"https://example.com:443/post", "https://example.com/post", true},
+		{"http://example.com:80/post", "http://example.com/post", true},
+		{"https://example.com/post/", "https://example.com/post", true},
+		{"https://example.com/post#reply", "https://example.com/post", true},
+		{"https://example.com", "https://example.com/", true},
+		{"https://example.com/post?x", "https://example.com/post", false},
+		{"https://example.com:8443/post", "https://example.com/post", false},
+		{"http://example.com/post", "https://example.com/post", false},
+		{"https://example.com/Post", "https://example.com/post", false},
+		{"https://example.com/other", "https://example.com/post", false},
+	} {
+		if got := webmention_same(c.a, c.b); got != c.same {
+			t.Errorf("webmention_same(%q, %q) = %v, want %v", c.a, c.b, got, c.same)
+		}
 	}
 }

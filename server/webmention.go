@@ -107,6 +107,33 @@ func webmention_bare(value string) string {
 	return u.String()
 }
 
+// webmention_same reports whether two addresses name the same page, however
+// each is written: the scheme and host in any case, the default port named or
+// not, the path with or without a closing slash, any fragment. The query
+// tells pages apart, as a server may.
+func webmention_same(a string, b string) bool {
+	first, err := url.Parse(a)
+	if err != nil {
+		return a == b
+	}
+	second, err := url.Parse(b)
+	if err != nil {
+		return a == b
+	}
+	return webmention_page_key(first) == webmention_page_key(second)
+}
+
+// webmention_page_key is what webmention_same compares of an address.
+func webmention_page_key(u *url.URL) string {
+	scheme := strings.ToLower(u.Scheme)
+	port := u.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	path := strings.TrimSuffix(u.EscapedPath(), "/")
+	return scheme + "://" + strings.ToLower(u.Hostname()) + ":" + port + path + "?" + u.RawQuery
+}
+
 // webmention_here reports whether an address is on a domain this server
 // serves.
 func webmention_here(value string) bool {
@@ -128,7 +155,7 @@ func webmention_accept(c *gin.Context, id string) {
 		return
 	}
 	source, target := c.PostForm("source"), c.PostForm("target")
-	if !websub_web(source) || !websub_web(target) || webmention_bare(source) == webmention_bare(target) || !webmention_here(target) {
+	if !websub_web(source) || !websub_web(target) || webmention_same(source, target) || !webmention_here(target) {
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
 	}
@@ -325,7 +352,7 @@ func webmention_check(row map[string]any) (bool, int64) {
 	// own page, whose entry names itself, would come back as a mention of the
 	// post under its own author's name. It is told as a deletion, so what the
 	// address said of the target before goes.
-	case webmention_bare(page) == webmention_bare(webmention_requested(target)):
+	case webmention_same(page, webmention_requested(target)):
 		mention["deleted"] = true
 	case status == http.StatusGone || status == http.StatusNotFound:
 		mention["deleted"] = true
@@ -339,10 +366,19 @@ func webmention_check(row map[string]any) (bool, int64) {
 		base := webmention_base(document, final)
 		if !webmention_links(document, base, target) {
 			mention["deleted"] = true
-		} else {
-			for k, v := range webmention_entry(document, base, page, target) {
-				mention[k] = v
-			}
+			break
+		}
+		entry := webmention_entry(document, base, page, target)
+		// An entry whose own address is the target is the post itself,
+		// reached by an address the comparison above did not take for its
+		// own (a query, another route to the post): told as a deletion, as
+		// the post's own page is.
+		if own, _ := entry["url"].(string); webmention_same(own, webmention_requested(target)) {
+			mention["deleted"] = true
+			break
+		}
+		for k, v := range entry {
+			mention[k] = v
 		}
 	}
 	if _, err := webmention_caller(user, a, "webmention/receive", app_call_on(webmention_domain(row_string(row, "entity"), target), mention)); err != nil {

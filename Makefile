@@ -15,17 +15,17 @@ export GOFLAGS += -tags=goolm
 # 2.1, built for every platform and published to the stable apt suite.
 # development is a build between two releases: a three-part version such as
 # 2.0.1, built as .deb packages only and published to the development apt
-# suite, which only servers that opt in carry. both is a production release
+# suite, which only servers that opt in carry. all is a production release
 # also published to the development suite, so a server on the development
 # track is not left behind; it is the default.
 # `make release track=development`; `make deploy track=development`.
-track ?= both
+track ?= all
 ifeq ($(track),production)
 suite = stable
 pool = main
 release_build = deb rpm msi pkg docker
 publish =
-else ifeq ($(track),both)
+else ifeq ($(track),all)
 suite = stable
 pool = main
 release_build = deb rpm msi pkg docker
@@ -36,7 +36,7 @@ pool = development
 release_build = deb
 publish = apt/
 else
-$(error track must be production, development or both, not "$(track)")
+$(error track must be production, development or all, not "$(track)")
 endif
 
 # Generation time stamped into every published manifest, read once so the
@@ -622,7 +622,7 @@ release-clean:
 # (2.0.1), so a build cannot be published to the wrong track by its number.
 release-check:
 	@case "$(track)" in \
-	production|both) echo "$(version)" | grep -qE '^[0-9]+\.[0-9]+$$' || { echo ">>> a production release is two-part, such as 2.1; $(version) is a development build" >&2; exit 1; };; \
+	production|all) echo "$(version)" | grep -qE '^[0-9]+\.[0-9]+$$' || { echo ">>> a production release is two-part, such as 2.1; $(version) is a development build" >&2; exit 1; };; \
 	development) echo "$(version)" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$$' || { echo ">>> a development build is three-part, such as 2.0.1; $(version) is a production release" >&2; exit 1; };; \
 	esac
 
@@ -635,7 +635,7 @@ release-build: $(release_build)
 # the apt suites, then, for a production release, every other platform, then
 # the signatures and the upload, and last, for a production release, the
 # docker tags users pull.
-release-publish: release-publish-check release-publish-apt $(if $(filter production both,$(track)),release-publish-platforms) release-publish-sign release-publish-rsync $(if $(filter production both,$(track)),release-publish-docker)
+release-publish: release-publish-check release-publish-apt $(if $(filter production all,$(track)),release-publish-platforms) release-publish-sign release-publish-rsync $(if $(filter production all,$(track)),release-publish-docker)
 
 # The package server's tree. A variable so the tests can point the check below
 # at a local directory.
@@ -699,7 +699,7 @@ release-publish-apt:
 	# PREVIOUS version - and -f meant a rebuild silently moved an existing tag.
 	# claude/scripts/commit.sh tags the commit that records the version.
 	$(MAKE) --no-print-directory release-publish-suite suite=$(suite) pool=$(pool)
-ifeq ($(track),both)
+ifeq ($(track),all)
 	$(MAKE) --no-print-directory release-publish-suite suite=development pool=development
 endif
 	./build/scripts/apt-manifest ../packages/apt/versions.json $(generated) $(track) $(version)
@@ -811,7 +811,7 @@ release-publish-rsync:
 # image is pushed and the tree rewritten; the tree then may not yet hold what
 # the release writes (written, below), which the upload would not delete.
 replaced = $(if $(publish),/pool/development/mochi-server_*.deb,/apt/pool/main/mochi-server_*.deb \
-    $(if $(filter both,$(track)),/apt/pool/development/mochi-server_*.deb) /rpm/Packages/mochi-server-*.rpm \
+    $(if $(filter all,$(track)),/apt/pool/development/mochi-server_*.deb) /rpm/Packages/mochi-server-*.rpm \
     /windows/mochi-server-*.msi /rpm/repodata/)
 # Each names a file, never a directory: a directory excluded whole would let
 # a stray file the server holds in it pass the early run, and be refused only
@@ -820,14 +820,14 @@ replaced = $(if $(publish),/pool/development/mochi-server_*.deb,/apt/pool/main/m
 indexed = Release.base Release InRelease $(foreach architecture,amd64 arm64 armhf,main/binary-$(architecture)/Packages main/binary-$(architecture)/Packages.gz)
 written = $(if $(publish),$(addprefix /dists/development/,$(indexed)) /versions.json /versions.json.sig /mochi.list /mochi.sources /mochi.gpg,/mochi.asc /SHA256SUMS /SHA256SUMS.asc \
     /docker/versions.json /docker/versions.json.sig $(foreach platform,apt rpm windows macos,/$(platform)/versions.json /$(platform)/versions.json.sig) \
-    $(addprefix /apt/dists/stable/,$(indexed)) $(if $(filter both,$(track)),$(addprefix /apt/dists/development/,$(indexed))) \
+    $(addprefix /apt/dists/stable/,$(indexed)) $(if $(filter all,$(track)),$(addprefix /apt/dists/development/,$(indexed))) \
     /apt/mochi.list /apt/mochi.sources /apt/mochi.gpg /rpm/mochi.repo /windows/mochi-server.msi \
     /macos/mochi-server-amd64.pkg /macos/mochi-server-arm64.pkg)
 # The directories the release's index and manifests go into, made here before
 # the comparison: rsync lists a nested directory this tree lacks as a deletion,
 # even when everything the server holds in it is excluded, so a wiped suite
 # would refuse a release that only rewrites it.
-suites = $(if $(publish),development,stable $(if $(filter both,$(track)),development))
+suites = $(if $(publish),development,stable $(if $(filter all,$(track)),development))
 prepared = $(if $(publish),,docker) $(foreach suite,$(suites),$(foreach architecture,amd64 arm64 armhf,apt/dists/$(suite)/main/binary-$(architecture)))
 release-publish-prune:
 	@mkdir -p $(addprefix ../packages/,$(prepared))

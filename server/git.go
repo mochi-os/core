@@ -733,7 +733,14 @@ func git_unwrap(storage storer.Storer) *filesystem.Storage {
 // at every copy from before where the last ended, so a pushed delta of
 // one-byte copies alternating between two ends of a large base cost a core
 // minutes for a page showing the file, and hours for its download, with the
-// base held whole meanwhile.
+// base held whole meanwhile. It also lost its place in the base at such a
+// copy and read every copy after it from the wrong bytes.
+//
+// Whatever the packs' search (git_stored) finds is read through git_chain,
+// whole or a delta, and never through go-git's object: that names the copy in
+// whichever pack go-git's map of them gave first, so where two packs hold the
+// object, one whole and one as a delta, the whole copy judged by one pack was
+// read through go-git's stream of the other's delta.
 type git_patched struct {
 	plumbing.EncodedObject
 	store *git_large
@@ -742,12 +749,8 @@ type git_patched struct {
 func (o *git_patched) Reader() (io.ReadCloser, error) {
 	stored, done := o.store.packs()
 	if stored == nil {
-		return o.EncodedObject.Reader()
-	}
-	entry, found := stored.entry(o.Hash())
-	if !found || (entry.Type != plumbing.OFSDeltaObject && entry.Type != plumbing.REFDeltaObject) {
-		done()
-		return o.EncodedObject.Reader()
+		// No pack could be read: the object is looked for loose.
+		stored = &git_stored{}
 	}
 	chain := &git_chain{context: o.store.context, stored: stored, files: o.store.Storage.Filesystem()}
 	reader, size, err := chain.open(o.Hash(), 0)

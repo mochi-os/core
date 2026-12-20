@@ -41,7 +41,9 @@ import (
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
+	"github.com/go-git/go-git/v5/plumbing/format/idxfile"
 	"github.com/go-git/go-git/v5/plumbing/format/objfile"
+	"github.com/go-git/go-git/v5/plumbing/format/packfile"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/storer"
 	"github.com/go-git/go-git/v5/storage"
@@ -674,6 +676,126 @@ func TestBlobReadsADeltaThroughItsBase(t *testing.T) {
 	store.Close()
 	if store.stored != nil {
 		t.Error("closing a kept store left its packs' entries open")
+	}
+}
+
+// TestBlobReadsTheCopyItFindsWhereTwoPacksHoldIt: a file over
+// git_held_maximum that one pack holds whole and another as a delta was read
+// as whole, judged by the first pack holding it, through go-git's object,
+// which names whichever pack go-git's map of them gave first. From the
+// delta's pack that was go-git's stream, which counts from the wrong place
+// after a copy from before where the last ended, so the file was served with
+// wrong bytes, and a push naming it as a base was refused as missing objects.
+// It is read from the entry the packs were searched for.
+func TestBlobReadsTheCopyItFindsWhereTwoPacksHoldIt(t *testing.T) {
+	id, owner, repo, thread := read_env(t, "twopacks")
+	path := git_repo_path(owner, test_app, id)
+
+	// A copy from before where the last ended, then one past it: go-git's
+	// stream reads the third copy from the wrong place in its base. A pack is
+	// named by its checksum, and the packs are searched in name order: the
+	// base is drawn again until the pack holding the file whole comes first.
+	var base, result, whole, deltas []byte
+	for {
+		base = push_noise(t, 3<<20)
+		result = append([]byte("hello"), base[1<<20:1<<20+0x10000]...)
+		result = append(result, base[:16]...)
+		result = append(result, base[1<<20+0x20000:1<<20+0x20000+0x100000]...)
+		instructions := append([]byte{5}, "hello"...)
+		instructions = append(instructions, read_copy(1<<20, 0x10000)...)
+		instructions = append(instructions, read_copy(0, 16)...)
+		instructions = append(instructions, read_copy(1<<20+0x20000, 0x100000)...)
+		delta := append(append(push_delta_size(uint64(len(base))), push_delta_size(uint64(len(result)))...), instructions...)
+		deltas = push_delta_pack(t, base, delta)
+		_, whole = push_blob(t, result)
+		if bytes.Compare(whole[len(whole)-20:], deltas[len(deltas)-20:]) < 0 {
+			break
+		}
+	}
+	hash := plumbing.ComputeHash(plumbing.BlobObject, result)
+	store_push(t, path, deltas, 0)
+	store_push(t, path, whole, 0)
+	folder := filepath.Join(path, "objects", "pack")
+	name := "pack-" + plumbing.Hash(deltas[len(deltas)-20:]).String()
+	if packs := git_packs(path); len(packs) != 2 || filepath.Base(packs[1]) != name+".pack" {
+		t.Fatalf("CONTROL: the packs are %v, not the whole copy's and then %s", packs, name)
+	}
+
+	// go-git's own object of the delta's copy, read through its stream, is
+	// not the file: otherwise nothing here tells which copy was read.
+	file, err := os.Open(filepath.Join(folder, name+".idx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := idxfile.NewMemoryIndex()
+	err = idxfile.NewDecoder(file).Decode(index)
+	file.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := osfs.New(folder)
+	opened, err := files.Open(name + ".pack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	packed := packfile.NewPackfile(index, files, opened, git_held_maximum)
+	defer packed.Close()
+	streamed, err := packed.Get(hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(object plumbing.EncodedObject) []byte {
+		t.Helper()
+		reader, err := object.Reader()
+		if err != nil {
+			t.Fatalf("reader of %s: %v", hash, err)
+		}
+		defer reader.Close()
+		content, err := io.ReadAll(reader)
+		if err != nil {
+			t.Fatalf("read of %s: %v", hash, err)
+		}
+		return content
+	}
+	if bytes.Equal(read(streamed), result) {
+		t.Fatal("CONTROL: go-git's stream read the delta's copy right")
+	}
+
+	// Handed go-git's object of the delta's copy, the store reads the copy
+	// its own search finds, the whole one, rightly.
+	store := git_kept(path)
+	defer store.Close()
+	stored, done := store.packs()
+	if stored == nil {
+		t.Fatal("CONTROL: the store read no packs")
+	}
+	entry, found := stored.entry(hash)
+	done()
+	if !found || entry.Type != plumbing.BlobObject {
+		t.Fatalf("CONTROL: the first pack holding the file is not the one holding it whole (%v, %v)", found, entry.Type)
+	}
+	if !bytes.Equal(read(&git_patched{EncodedObject: streamed, store: store}), result) {
+		t.Fatal("THE POINT: a file two packs hold was read as the whole copy through go-git's stream of the delta")
+	}
+
+	// Through the repository, whichever pack go-git finds it in.
+	tree := repo.Storer.NewEncodedObject()
+	if err := (&object.Tree{Entries: []object.TreeEntry{{Name: "large.bin", Mode: filemode.Regular, Hash: hash}}}).Encode(tree); err != nil {
+		t.Fatalf("encode tree: %v", err)
+	}
+	root, err := repo.Storer.SetEncodedObject(tree)
+	if err != nil {
+		t.Fatalf("store tree: %v", err)
+	}
+	read_branch(t, repo, "main", read_commit(t, repo, nil, root, "two packs"))
+	for i := range 16 {
+		value, err := read_call(t, thread, api_git_blob_content, sl.String(id), sl.String("main"), sl.String("large.bin"))
+		if err != nil {
+			t.Fatalf("blob.content: %v", err)
+		}
+		if content, _ := sl.AsString(value); content != string(result) {
+			t.Fatalf("THE POINT: read %d of a file two packs hold gave %d bytes that are not its %d (%s)", i, len(content), len(result), value.Type())
+		}
 	}
 }
 

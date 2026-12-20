@@ -4835,7 +4835,7 @@ func api_git_merge_base(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	return sl.String(bases[0].Hash.String()), nil
 }
 
-// mochi.git.merge.check(entity, source, target) -> dict: Check if merge is possible
+// mochi.git.merge.check(entity, source, target) -> dict: Check whether source merges cleanly into target. Answers {"mergeable", "can_merge", "conflicts": [paths], "base", "ahead", "behind", "partial"}, or, where the two share no history, {"mergeable": false, "can_merge": false, "conflicts": [], "error": "errors.no_common_ancestor"}, the key mochi.git.merge.perform refuses with
 func api_git_merge_check(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if len(args) != 3 {
 		return sl_error(fn, "syntax: <entity: string>, <source: string>, <target: string>")
@@ -4905,7 +4905,7 @@ func api_git_merge_check(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 			"mergeable": false,
 			"can_merge": false,
 			"conflicts": []string{},
-			"error":     "no common ancestor",
+			"error":     git_unrelated,
 		}), nil
 	}
 	ctx := starlark_context(t)
@@ -5130,6 +5130,10 @@ func git_merge_conflicts(source, target map[string]git_merge_change) []string {
 // asked, beside a conflict's {"success": false, "conflicts": [...]}: a key the
 // calling app answers with its own label. Each was raised, which an app cannot
 // catch, so an event acting on a remote request ended with no answer.
+// git_unrelated is the refusal mochi.git.merge.check and mochi.git.merge.perform
+// answer for two branches that share no history.
+const git_unrelated = "errors.no_common_ancestor" // label-ok: a refusal code the calling app maps to its own label
+
 func git_merge_refused(key string) (sl.Value, error) {
 	return sl_encode(map[string]any{"success": false, "error": key}), nil
 }
@@ -5274,7 +5278,7 @@ func api_git_merge_perform(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 		return sl_error(fn, "failed to find merge base: %v", err)
 	}
 	if len(bases) == 0 {
-		return git_merge_refused("errors.no_common_ancestor") // label-ok: a refusal code the calling app maps to its own label
+		return git_merge_refused(git_unrelated)
 	}
 	base_commit := bases[0]
 	author := object.Signature{Name: author_name, Email: author_email, When: time.Now()}

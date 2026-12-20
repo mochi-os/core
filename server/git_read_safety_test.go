@@ -3378,8 +3378,8 @@ func TestMergeCheckReportsAFailedWalk(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CONTROL: merge check = %v", err)
 	}
-	if answer := read_value(t, value).(map[string]any); answer["error"] != "no common ancestor" {
-		t.Fatalf("CONTROL: two unrelated histories checked = %v, want no common ancestor", answer)
+	if answer := read_value(t, value).(map[string]any); answer["error"] != "errors.no_common_ancestor" {
+		t.Fatalf("CONTROL: two unrelated histories checked = %v, want errors.no_common_ancestor", answer)
 	}
 	read_walk_limit(t, 5)
 	value, err = read_call(t, thread, api_git_merge_check, sl.String(id), sl.String("feature"), sl.String("main"))

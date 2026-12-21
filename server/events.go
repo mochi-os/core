@@ -106,8 +106,8 @@ func event_network(address multiaddr.Multiaddr) (network string, site string, re
 		return hex.EncodeToString(mac.Sum(nil)[:16])
 	}
 	network = class(rate_limit_prefix(ip))
-	// A /48 carries its length ("2001:db8:1::/48"), and a /64 or an IPv4
-	// address never does, so a site's input never equals a network's.
+	// A /48's text ends /48 ("2001:db8:1::/48"), a /64's /64 and an IPv4
+	// address carries no length, so a site's input never equals a network's.
 	if prefix := rate_limit_site(ip); prefix != "" {
 		site = class(prefix)
 	}

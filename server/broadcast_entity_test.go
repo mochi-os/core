@@ -261,6 +261,20 @@ func TestBroadcastAcknowledgeResetWaitsForAFlush(t *testing.T) {
 	}
 }
 
+// TestBroadcastGapSendGuarded: a peer's gap starts the resync send's
+// goroutine, so the send runs inside a guard and a panic in it cannot end the
+// server.
+func TestBroadcastGapSendGuarded(t *testing.T) {
+	text, err := os.ReadFile("broadcast.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := static_function_source(t, string(text), "func broadcast_request_resync(")
+	if !strings.Contains(body, "broadcast_resync_sending.Go(func() {\n\t\tguard(\"broadcast resync\", nil, func() {\n\t\t\tbroadcast_resync_send(") {
+		t.Errorf("THE POINT: the resync send's goroutine runs unguarded:\n%s", body)
+	}
+}
+
 // TestBroadcastGapSendEndsWithItsTest: a gap delivered with no resync held in
 // flight sent its request on a goroutine nothing waited for, after a jitter of
 // up to five seconds, by when the test that delivered it had ended: the send

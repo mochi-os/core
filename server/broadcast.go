@@ -1998,8 +1998,12 @@ func broadcast_request_resync(user *User, a *App, from, to, key, peer string, la
 	if !broadcast_resync_throttle(user.UID, a.id, peer, to, key) {
 		return
 	}
+	// A peer's gap starts this goroutine, so a panic in it must not end the
+	// server.
 	broadcast_resync_sending.Go(func() {
-		broadcast_resync_send(user, a, from, to, key, peer, last, start)
+		guard("broadcast resync", nil, func() {
+			broadcast_resync_send(user, a, from, to, key, peer, last, start)
+		})
 	})
 }
 

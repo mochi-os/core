@@ -60,6 +60,38 @@ func TestPackageCheckAnswersEmptyForAnInstallablePackage(t *testing.T) {
 	}
 }
 
+// An archive past app_archive_maximum is refused however little it unpacks to:
+// no server downloads one that large, so a publisher that took it would list a
+// release nobody could install.
+func TestPackageCheckRefusesAnArchiveNoServerWouldDownload(t *testing.T) {
+	thread, user, caller, _ := package_install_setup(t)
+	file := "packages/large.zip"
+	path := api_file_path(user, caller, file)
+	package_install_zip(t, path, "1.0", `"large"`)
+	information, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	archive_bound(t, information.Size()-1)
+	reason, err := package_check_call(t, thread, file)
+	if err != nil {
+		t.Fatalf("check raised: %v", err)
+	}
+	if !strings.Contains(reason, "over the limit") {
+		t.Fatalf("THE POINT: an archive past the download bound was accepted, or refused without naming it: %q", reason)
+	}
+
+	archive_bound(t, information.Size())
+	reason, err = package_check_call(t, thread, file)
+	if err != nil {
+		t.Fatalf("check raised: %v", err)
+	}
+	if reason != "" {
+		t.Fatalf("an archive of exactly the bound was refused: %q", reason)
+	}
+}
+
 func TestPackageCheckInstallsNothing(t *testing.T) {
 	thread, user, caller, _ := package_install_setup(t)
 	file := "packages/accepted.zip"

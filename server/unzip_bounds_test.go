@@ -58,7 +58,7 @@ func TestUnzipRefusesDecompressionBomb(t *testing.T) {
 }
 
 // TestUnzipAllowsArchiveWithinBudget — the cap must not break a legitimate
-// package. Real ones expand 1.3x to 3x; only a bomb is anywhere near the cap.
+// package. Real ones expand 1.3x to 3x, the largest to about 1.1 GB.
 func TestUnzipAllowsArchiveWithinBudget(t *testing.T) {
 	zip_path := bomb_zip(t, 4, 16*1024)
 	dest := t.TempDir()

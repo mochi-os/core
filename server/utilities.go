@@ -315,9 +315,10 @@ func uid() string {
 
 // Extraction bounds for an app package: real packages expand 1.3x to 3x, a bomb
 // thousands. The byte cap stops one entry decompressing to petabytes; the entry
-// cap stops millions of tiny files exhausting inodes.
+// cap stops millions of tiny files exhausting inodes. The archive itself has a
+// smaller bound of its own, app_archive_maximum.
 const (
-	unzip_maximum_bytes   = 256 << 20
+	unzip_maximum_bytes   = 2 << 30
 	unzip_maximum_entries = 10_000
 )
 

@@ -1277,10 +1277,11 @@ func app_download_offset(partial string) int64 {
 	return information.Size()
 }
 
-// app_download_maximum is the largest release a download takes: an archive
-// larger than what one may unpack to could never be installed. A var so a test
-// can lower it.
-var app_download_maximum int64 = unzip_maximum_bytes
+// app_archive_maximum is the largest archive an app may come in: a download
+// takes no more, and an install refuses one that is larger, so a publisher
+// cannot accept a release no server could then fetch. A var so a test can
+// lower it.
+var app_archive_maximum int64 = 1 << 30
 
 // app_download_receive writes a publisher's answer to a release request to
 // zip, by way of zip.partial, as attachments are resumed: the answer echoes the
@@ -1292,14 +1293,21 @@ var app_download_maximum int64 = unzip_maximum_bytes
 // is kept to resume from: a publisher whose send fails ends the stream as
 // cleanly as one that finished, so the size it names for the whole release
 // decides, where it names one. What the partial may hold is bounded by that
-// size and by app_download_maximum, and a body that would carry it past either
+// size and by app_archive_maximum, and a body that would carry it past either
 // is refused and the partial removed: a publisher answering with an endless
-// body would otherwise fill the volume. The result is checked as a whole when
+// body would otherwise fill the volume. A release named as larger than that is
+// refused before any of it is read, or each check would fetch as much as the
+// bound allows and throw it away. The result is checked as a whole when
 // it is installed (app_install), so a resumed release is trusted no more than
 // one downloaded in one go.
 func app_download_receive(zip string, offset int64, response map[string]any, body io.Reader) bool {
 	partial := zip + ".partial"
 	size, sized := app_download_echo(response["size"])
+	if sized && size > app_archive_maximum {
+		info("App release %q refused: it is %d bytes, over the limit of %d", filepath.Base(zip), size, app_archive_maximum)
+		_ = os.Remove(partial)
+		return false
+	}
 	echoed, has := app_download_echo(response["offset"])
 	if has && (offset <= 0 || echoed != offset) {
 		_ = os.Remove(partial)
@@ -1315,7 +1323,7 @@ func app_download_receive(zip string, offset int64, response map[string]any, bod
 		flags = os.O_CREATE | os.O_WRONLY | os.O_APPEND
 		held = app_download_offset(partial)
 	}
-	limit := app_download_maximum
+	limit := app_archive_maximum
 	if sized && size < limit {
 		limit = size
 	}
@@ -1432,7 +1440,7 @@ func app_download_version(id, version string, peer ...string) bool {
 	}
 
 	if !app_download_receive(zip, offset, response, s.raw_reader()) {
-		debug("App %q download of version %q interrupted; kept what arrived to resume from", id, version)
+		debug("App %q version %q not downloaded; %d bytes kept to resume from", id, version, app_download_offset(zip+".partial"))
 		return false
 	}
 
@@ -2015,6 +2023,10 @@ func app_install(id string, version string, file string, check_only bool, peer .
 		debug("App %q installing from %q", id, file)
 	} else {
 		debug("App %q installing version %q from %q", id, version, file)
+	}
+	if information, err := os.Stat(file); err == nil && information.Size() > app_archive_maximum {
+		info("App archive refused: it is %d bytes, over the limit of %d", information.Size(), app_archive_maximum)
+		return nil, fmt.Errorf("archive is %d bytes, over the limit of %d", information.Size(), app_archive_maximum)
 	}
 	if err := os.MkdirAll(filepath.Join(data_dir, "tmp"), 0755); err != nil {
 		return nil, fmt.Errorf("unable to create tmp dir: %w", err)

@@ -132,12 +132,10 @@ func TestDownloadReadsNoMoreThanTheNamedSize(t *testing.T) {
 	}
 }
 
-// An answer naming no size is bounded by app_download_maximum, counting what
+// An answer naming no size is bounded by app_archive_maximum, counting what
 // the partial already holds.
 func TestDownloadIsBoundedWithoutANamedSize(t *testing.T) {
-	saved := app_download_maximum
-	app_download_maximum = 64
-	t.Cleanup(func() { app_download_maximum = saved })
+	archive_bound(t, 64)
 
 	zip := filepath.Join(t.TempDir(), "app_x_1.0.zip")
 	body := &download_counted{length: 1 << 20}
@@ -165,6 +163,57 @@ func TestDownloadIsBoundedWithoutANamedSize(t *testing.T) {
 	// Within the bound a release is taken.
 	if !app_download_receive(zip, 0, map[string]any{"status": "200"}, &download_counted{length: 64}) {
 		t.Error("a release of exactly the bound was refused")
+	}
+}
+
+// archive_bound lowers app_archive_maximum for one test.
+func archive_bound(t *testing.T, bytes int64) {
+	t.Helper()
+	saved := app_archive_maximum
+	app_archive_maximum = bytes
+	t.Cleanup(func() { app_archive_maximum = saved })
+}
+
+// A release the answer names as larger than app_archive_maximum is refused
+// before any of its body is read, and the log says why: read up to the bound
+// and thrown away, it was fetched again at every check with nothing to show.
+func TestDownloadRefusesAnOversizedReleaseUnread(t *testing.T) {
+	archive_bound(t, 64)
+	logged := log_captured(t)
+	zip := filepath.Join(t.TempDir(), "app_x_1.0.zip")
+	if err := os.WriteFile(zip+".partial", make([]byte, 40), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	body := &download_counted{length: 65}
+	if app_download_receive(zip, 40, map[string]any{"status": "200", "offset": uint64(40), "size": uint64(65)}, body) {
+		t.Fatal("a release past the bound was taken")
+	}
+	if body.read != 0 {
+		t.Errorf("THE POINT: %d bytes were read of a release named as too large to install", body.read)
+	}
+	if app_download_offset(zip+".partial") != 0 {
+		t.Error("the partial of a release that can never be installed was kept")
+	}
+	if text := strings.Join(logged.copied(), "\n"); !strings.Contains(text, "app_x_1.0.zip") || !strings.Contains(text, "limit of 64") {
+		t.Errorf("THE POINT: the log does not name the release and the limit: %q", text)
+	}
+
+	// One of exactly the bound is not too large.
+	if !app_download_receive(zip, 0, map[string]any{"status": "200", "size": uint64(64)}, &download_counted{length: 64}) {
+		t.Error("a release named as exactly the bound was refused")
+	}
+}
+
+// Air's release is about 710 MB zipped with its aircraft models: one that size
+// is a download to resume, not one to refuse.
+func TestDownloadTakesAReleaseOfHundredsOfMegabytes(t *testing.T) {
+	zip := filepath.Join(t.TempDir(), "app_x_1.0.zip")
+	if app_download_receive(zip, 0, map[string]any{"status": "200", "size": uint64(710 << 20)}, strings.NewReader("begun")) {
+		t.Fatal("five bytes were taken for the whole release")
+	}
+	if kept := app_download_offset(zip + ".partial"); kept != 5 {
+		t.Errorf("THE POINT: a 710 MB release was refused: %d bytes kept to resume from, want 5", kept)
 	}
 }
 

@@ -5126,14 +5126,14 @@ func git_merge_conflicts(source, target map[string]git_merge_change) []string {
 	return conflicts
 }
 
-// git_merge_refused is merge.perform's answer for a merge it will not make as
-// asked, beside a conflict's {"success": false, "conflicts": [...]}: a key the
-// calling app answers with its own label. Each was raised, which an app cannot
-// catch, so an event acting on a remote request ended with no answer.
 // git_unrelated is the refusal mochi.git.merge.check and mochi.git.merge.perform
 // answer for two branches that share no history.
 const git_unrelated = "errors.no_common_ancestor" // label-ok: a refusal code the calling app maps to its own label
 
+// git_merge_refused is merge.perform's answer for a merge it will not make as
+// asked, beside a conflict's {"success": false, "conflicts": [...]}: a key the
+// calling app answers with its own label. Each was raised, which an app cannot
+// catch, so an event acting on a remote request ended with no answer.
 func git_merge_refused(key string) (sl.Value, error) {
 	return sl_encode(map[string]any{"success": false, "error": key}), nil
 }

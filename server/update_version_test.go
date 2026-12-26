@@ -121,15 +121,21 @@ func TestVersionValidatorRefusesShellAndPathMetacharacters(t *testing.T) {
 // strict: the path is interpolated into a cmd.exe line inside double quotes,
 // so the quote character is the whole attack.
 func TestSpawnedCommandLineQuotesTheMsiPath(t *testing.T) {
+	msi, log := `C:\ProgramData\Mochi server\tmp\update.msi`, `C:\ProgramData\Mochi server\tmp\install.txt`
+	command := update_install_command(msi, log)
+	if !strings.HasPrefix(command, "cmd /c ") {
+		t.Errorf("the install no longer goes through cmd.exe; the version guard is still wanted for the path, but this test's reasoning needs revisiting:\n%s", command)
+	}
+	for _, path := range []string{msi, log} {
+		if strings.Count(command, path) != 1 || !strings.Contains(command, `"`+path+`"`) {
+			t.Errorf("%s does not stand once, inside double quotes:\n%s", path, command)
+		}
+	}
 	source, err := os.ReadFile("update_windows.go")
 	if err != nil {
-		t.Skipf("update_windows.go not readable: %v", err)
+		t.Fatal(err)
 	}
-	body := string(source)
-	if !strings.Contains(body, `msiexec /i "`) {
-		t.Skip("the msiexec invocation has changed shape; re-read it before trusting this test")
-	}
-	if !strings.Contains(body, "cmd /c ") {
-		t.Error("update_install_spawn no longer goes through cmd.exe; if the shell is gone the version guard is still wanted for the path, but this test's reasoning needs revisiting")
+	if !strings.Contains(string(source), "cmd_line := update_install_command(msi_path, msi_log)") || !strings.Contains(string(source), "CmdLine: cmd_line,") {
+		t.Error("update_install_spawn does not run update_install_command's line, the one this test reads")
 	}
 }

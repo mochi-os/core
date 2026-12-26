@@ -461,10 +461,10 @@ func TestIcalResolveMatchesAKnownZonesRule(t *testing.T) {
 	// New York's rule but kept standard time all year until 2018, Chisinau
 	// has kept Kyiv's since 2022, and Indianapolis and Hobart have kept New
 	// York's and Sydney's as long as they have.
-	outlook := func(standard, daylight, from, to string, standardDay, daylightDay string) string {
+	outlook := func(standard, daylight, from, to string, standard_day, daylight_day string) string {
 		return "BEGIN:VTIMEZONE\r\nTZID:Customized Time Zone\r\n" +
-			"BEGIN:STANDARD\r\nDTSTART:16010101T" + standard + "\r\nTZOFFSETFROM:" + to + "\r\nTZOFFSETTO:" + from + "\r\nRRULE:FREQ=YEARLY;INTERVAL=1;" + standardDay + "\r\nEND:STANDARD\r\n" +
-			"BEGIN:DAYLIGHT\r\nDTSTART:16010101T" + daylight + "\r\nTZOFFSETFROM:" + from + "\r\nTZOFFSETTO:" + to + "\r\nRRULE:FREQ=YEARLY;INTERVAL=1;" + daylightDay + "\r\nEND:DAYLIGHT\r\n" +
+			"BEGIN:STANDARD\r\nDTSTART:16010101T" + standard + "\r\nTZOFFSETFROM:" + to + "\r\nTZOFFSETTO:" + from + "\r\nRRULE:FREQ=YEARLY;INTERVAL=1;" + standard_day + "\r\nEND:STANDARD\r\n" +
+			"BEGIN:DAYLIGHT\r\nDTSTART:16010101T" + daylight + "\r\nTZOFFSETFROM:" + from + "\r\nTZOFFSETTO:" + to + "\r\nRRULE:FREQ=YEARLY;INTERVAL=1;" + daylight_day + "\r\nEND:DAYLIGHT\r\n" +
 			"END:VTIMEZONE\r\n"
 	}
 	for want, zone := range map[string]string{

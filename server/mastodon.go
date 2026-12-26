@@ -77,7 +77,7 @@ func mastodon_client(ctx context.Context, user *User, host string, redirect stri
 	db := db_open("db/networks.db")
 	row, err := db.row("select id, secret from clients where host=? and network='mastodon' and redirect=?", host, redirect)
 	if err != nil {
-		return "", "", err
+		return "", "", &linked_fault{err}
 	}
 	if row != nil {
 		db.exec("update clients set used=? where host=? and network='mastodon' and redirect=?", now(), host, redirect)

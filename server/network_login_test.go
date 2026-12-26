@@ -9,12 +9,15 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -849,6 +852,7 @@ func TestNetworkLinkAsksNoStepUp(t *testing.T) {
 // or another account on the server stores none.
 func TestNetworkStepUpMastodon(t *testing.T) {
 	alice := network_login_env(t)
+	load_core_labels()
 	sessions := db_open("db/sessions.db")
 	sessions.exec("create table if not exists reauthentication (id text primary key, user text not null, session text not null default '', methods text not null default '', expires integer not null)")
 	sessions.exec("create table if not exists verifications (oauth integer not null, user text not null, last integer not null, primary key (oauth, user))")
@@ -1046,11 +1050,167 @@ func TestNetworkStepUpMastodon(t *testing.T) {
 	}
 	setting_set("auth_oauth", "")
 
-	// A server that cannot be reached is a translated refusal, not a failure
-	// the administrator is mailed about.
+	// A server that cannot be reached is a translated refusal with its reason,
+	// not a failure the administrator is mailed about.
+	mailed := warn_mails(t)
 	db_open("db/users.db").exec("insert into oauth (user, provider, subject, email, verified, name, created) values (?, 'mastodon', 'http://127.0.0.1:1/@alice', ?, 1, 'Alice', ?)", alice.UID, alice.Username, now())
-	if _, err := begin(challenge()); !refused(err, "errors.provider_unavailable", "") {
-		t.Errorf("a step-up through an unreachable server = %v", err)
+	_, err = begin(challenge())
+	if !refused(err, "errors.login_failed", "connection refused") || !strings.Contains(err.Error(), "Could not sign in with Mastodon: ") {
+		t.Errorf("THE POINT: a step-up through an unreachable server = %v, want the network and the reason", err)
+	}
+	if mail := mailed(); mail != "" {
+		t.Errorf("a step-up through an unreachable server mailed the administrator: %s", mail)
+	}
+	// The limiter's refusal stays its own, for the wait it names.
+	saved := rate_limit_host
+	rate_limit_host = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1, window: 60}
+	begin(challenge())
+	_, err = begin(challenge())
+	rate_limit_host = saved
+	var limit *RateLimitError
+	if !errors.As(err, &limit) {
+		t.Errorf("a step-up over the limit = %v, want the limiter's refusal", err)
+	}
+}
+
+// warn_mails sets an administrator, whose address no mail is sent to, and
+// answers a function giving the warnings mailed to them since it was last
+// called.
+func warn_mails(t *testing.T) func() string {
+	t.Helper()
+	t.Setenv("MOCHI_EMAIL_ADMIN", "admin@mochi.test")
+	taken := func() map[string]warn_email_record {
+		warn_email_mutex.Lock()
+		defer warn_email_mutex.Unlock()
+		held := warn_email_state
+		warn_email_state = map[string]warn_email_record{}
+		return held
+	}
+	saved := taken()
+	t.Cleanup(func() {
+		warn_email_mutex.Lock()
+		warn_email_state = saved
+		warn_email_mutex.Unlock()
+	})
+	return func() string {
+		return strings.Join(slices.Sorted(maps.Keys(taken())), "; ")
+	}
+}
+
+// TestNetworkLoginFailureNamesTheServer: a sign-in that cannot begin with the
+// server or handle a visitor typed says which one and why, in their language,
+// and is logged by name without mailing the administrator, who can do nothing
+// about a stranger's typing error. A fault of this server's own mails them.
+func TestNetworkLoginFailureNamesTheServer(t *testing.T) {
+	alice := network_login_env(t)
+	load_core_labels()
+	mailed := warn_mails(t)
+	output := capture_log(t)
+	resolver := bluesky_lookup
+	bluesky_lookup = func(ctx context.Context, name string) ([]string, error) { return nil, fmt.Errorf("no DNS in tests") }
+	t.Cleanup(func() { bluesky_lookup = resolver })
+
+	// A web server that is no Mastodon, and holds no Bluesky handle.
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNotFound) }))
+	t.Cleanup(other.Close)
+	host := fake_host(other)
+
+	begin := func(provider string, field string, value string, language string) (*httptest.ResponseRecorder, string) {
+		t.Helper()
+		output.Reset()
+		body, _ := json.Marshal(map[string]string{field: value})
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "https://example.com/_/auth/oauth/"+provider+"/begin", strings.NewReader(string(body)))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Request.Header.Set("Accept-Language", language)
+		c.Params = gin.Params{{Key: "provider", Value: provider}}
+		web_oauth_begin(c)
+		var answer struct {
+			Message string `json:"message"`
+		}
+		json.Unmarshal(w.Body.Bytes(), &answer)
+		return w, answer.Message
+	}
+
+	long := strings.Repeat("é", 300)
+	for _, c := range []struct {
+		name, provider, field, value, language string
+		message, logged                        string
+	}{
+		{"a server that is no Mastodon", "mastodon", "server", "https://" + host + "/@alice", "en",
+			"Could not sign in with " + host + ": the server did not register Mochi: the server answered 404: Not Found",
+			"Signing in with a mastodon account (" + host + "): the server did not register Mochi: the server answered 404: Not Found"},
+		{"the same in German", "mastodon", "server", host, "de",
+			"Die Anmeldung mit " + host + " ist fehlgeschlagen: the server did not register Mochi: the server answered 404: Not Found",
+			"(" + host + ")"},
+		{"a server that cannot be reached", "mastodon", "server", "127.0.0.1:1", "en",
+			"Could not sign in with 127.0.0.1:1: dial tcp 127.0.0.1:1: connect: connection refused",
+			"(127.0.0.1:1): Post "},
+		{"no server's name, over two lines", "mastodon", "server", " my server\nforged ", "en",
+			"Could not sign in with my server\nforged: invalid server",
+			`(my server\nforged): invalid server`},
+		{"a name longer than any host", "mastodon", "server", long, "en",
+			"Could not sign in with " + long[:252] + ": invalid server",
+			"(" + long[:252] + "): invalid server"},
+		{"a handle nobody holds", "bluesky", "handle", "@" + host, "en",
+			"Could not sign in with " + host + ": the handle " + host + " does not resolve: ",
+			"Signing in with a bluesky account (" + host + "): the handle " + host + " does not resolve: "},
+	} {
+		w, message := begin(c.provider, c.field, c.value, c.language)
+		if w.Code != http.StatusBadGateway || !strings.HasPrefix(message, c.message) {
+			t.Errorf("THE POINT: %s: %d %q, want 502 %q", c.name, w.Code, message, c.message)
+		}
+		if !strings.Contains(output.String(), c.logged) {
+			t.Errorf("THE POINT: %s logged %q, want %q", c.name, output.String(), c.logged)
+		}
+		if mail := mailed(); mail != "" {
+			t.Errorf("THE POINT: %s mailed the administrator: %s", c.name, mail)
+		}
+	}
+
+	// The visitor's own share of requests spent is the limiter's answer.
+	provoked := rate_limit_provoked
+	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1, window: 60}
+	begin("mastodon", "server", host, "en")
+	w, _ := begin("mastodon", "server", host, "en")
+	rate_limit_provoked = provoked
+	if mail := mailed(); w.Code != http.StatusTooManyRequests || !strings.Contains(w.Body.String(), "rate_limit_exceeded") || mail != "" {
+		t.Errorf("a sign-in over the limit = %d %s, mailed %q, want 429 and no mail", w.Code, w.Body.String(), mail)
+	}
+
+	// A consent the server then refuses, or that names no registration, is
+	// the server's doing whichever of the three it was for.
+	st := &oauth_state{Server: host, Redirect: "https://example.com/_/auth/oauth/mastodon/callback", Client: "none", Target: "/"}
+	for _, c := range []struct {
+		name   string
+		finish func(c *gin.Context)
+		logged string
+	}{
+		{"a sign-in", func(c *gin.Context) { linked_login(c, "mastodon", st, "code") }, "Signing in with a mastodon account (" + host + "): "},
+		{"a link", func(c *gin.Context) { linked_callback(c, "mastodon", st, alice.UID, "code") }, "Linking a mastodon account (" + host + "): "},
+		{"a step-up", func(c *gin.Context) { linked_reauthenticate(c, "mastodon", st, alice.UID, "code", "") }, "Step-up with a mastodon account (" + host + "): "},
+	} {
+		output.Reset()
+		returned, _ := gin.CreateTestContext(httptest.NewRecorder())
+		returned.Request = httptest.NewRequest("GET", "https://example.com/_/auth/oauth/mastodon/callback", nil)
+		c.finish(returned)
+		if !strings.Contains(output.String(), c.logged) {
+			t.Errorf("%s that failed at the callback logged %q, want %q", c.name, output.String(), c.logged)
+		}
+		if mail := mailed(); mail != "" {
+			t.Errorf("THE POINT: %s that failed at the callback mailed the administrator: %s", c.name, mail)
+		}
+	}
+
+	// This server's own database failing is the administrator's to mend.
+	db_open("db/networks.db").exec("drop table clients")
+	w, message := begin("mastodon", "server", host, "en")
+	if w.Code != http.StatusBadGateway || !strings.Contains(message, "no such table") {
+		t.Errorf("a sign-in with no registrations table = %d %q, want the reason", w.Code, message)
+	}
+	if mail := mailed(); !strings.Contains(mail, "%s a %s account") {
+		t.Errorf("THE POINT: a fault of this server's own mailed the administrator %q, want the sign-in's", mail)
 	}
 }
 

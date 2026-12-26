@@ -1037,7 +1037,7 @@ func TestLinkedOutage(t *testing.T) {
 
 // TestLinkedFailureMessage: a refusal names what the server said, from its
 // JSON where it gives some, its text where it does not, and the status's name
-// in place of a page of markup.
+// in place of a page of markup or of nothing at all.
 func TestLinkedFailureMessage(t *testing.T) {
 	for _, c := range []struct {
 		status int
@@ -1046,6 +1046,7 @@ func TestLinkedFailureMessage(t *testing.T) {
 	}{
 		{504, outage_page, "the server answered 504: Gateway Timeout"},
 		{502, "  <html><body>Bad gateway</body></html>", "the server answered 502: Bad Gateway"},
+		{404, "\n", "the server answered 404: Not Found"},
 		{429, "Too many requests, slow down", "the server answered 429: Too many requests, slow down"},
 		{400, `{"error":"incorrect_login"}`, "the server answered 400: incorrect_login"},
 		{401, `{"error":"invalid_token","error_description":"The token expired"}`, "the server answered 401: The token expired"},

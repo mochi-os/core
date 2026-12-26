@@ -37,6 +37,7 @@ import (
 	"net/url"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -747,6 +748,71 @@ func linked_refusal(kind string, err error) error {
 	return refuse(http.StatusBadGateway, "errors.link_failed", map[string]any{"reason": err.Error()}).named("network", "account.display."+kind)
 }
 
+// linked_fault is a failure of this server's own while an account on another
+// network signs in or is linked, as against anything the account's server did
+// or was not: the one kind the administrator is mailed about
+// (linked_consent_failed).
+type linked_fault struct {
+	err error
+}
+
+func (f *linked_fault) Error() string {
+	return f.err.Error()
+}
+
+func (f *linked_fault) Unwrap() error {
+	return f.err
+}
+
+// linked_consent_failed logs a consent with an account on another network that
+// came to nothing, naming the server or handle it was with. Somebody chose
+// that name, signed in or not, so a server that is no such server, cannot be
+// reached, is blocked or refuses is not a warning, which mails the
+// administrator; only a linked_fault is. The name and the server's answer are
+// others' text, escaped to one line. No error means the server answered with
+// no account.
+func linked_consent_failed(doing string, kind string, name string, err error) {
+	if err == nil {
+		err = fmt.Errorf("the server named no account")
+	}
+	name, reason := log_escape(linked_name(name)), log_escape(err.Error())
+	var fault *linked_fault
+	if errors.As(err, &fault) {
+		warn("%s a %s account (%s): %s", doing, kind, name, reason)
+		return
+	}
+	info("%s a %s account (%s): %s", doing, kind, name, reason)
+}
+
+// linked_name is the server or handle somebody typed as it is shown back: the
+// host read from it where it names one (mastodon_host), else as typed, and no
+// longer than a host can be.
+func linked_name(typed string) string {
+	if host, err := mastodon_host(typed); err == nil {
+		return host
+	}
+	typed = strings.TrimSpace(typed)
+	if len(typed) > 253 {
+		typed = strings.ToValidUTF8(typed[:253], "")
+	}
+	return typed
+}
+
+// linked_reason is what went wrong as the person signing in is told it: the
+// failure's own text, without the request net/http puts before it or the
+// resolver a name was looked up with.
+func linked_reason(err error) string {
+	var missing *net.DNSError
+	if errors.As(err, &missing) {
+		return missing.Err
+	}
+	var request *url.Error
+	if errors.As(err, &request) {
+		return request.Err.Error()
+	}
+	return path_scrub(err.Error())
+}
+
 // linked_oauth_begin starts the consent of a Mastodon or Bluesky server for a
 // link: the ceremony is prepared, the protocol registers or pushes what it
 // must and names the consent URL, and the ceremony is stored bound to the
@@ -825,7 +891,7 @@ func linked_callback(c *gin.Context, kind string, st *oauth_state, user_id strin
 		profile, data, err = bluesky_callback(ctx, user, st, code, c.Query("iss"))
 	}
 	if err != nil {
-		warn("Linking a %s account: %v", kind, err)
+		linked_consent_failed("Linking", kind, st.Server, err)
 		linked_link_failed(c, st, "provider_error")
 		return
 	}
@@ -966,12 +1032,14 @@ func network_login_offered(name string, c *gin.Context) bool {
 // is sent to the server's consent. A native app is answered the return nonce
 // beside it. The server or handle is the visitor's choice, with no user
 // signed in, so the protocol's requests are a stranger's (network_stranger),
-// charged to the visitor's address's share.
+// charged to the visitor's address's share, and one it cannot begin with is
+// answered with what is wrong with it (network_login_failed).
 func network_login_begin(c *gin.Context, provider *oauth_provider, target string, mode string, scheme string, challenge string, server string, handle string) {
 	ctx, cancel := context.WithTimeout(network_stranger(context.Background(), rate_limit_client_ip(c)), linked_timeout)
 	defer cancel()
 	state, st := oauth_ceremony_prepare(c, provider.name, "", target, mode, scheme, challenge, "")
 	var err error
+	name := server
 	switch provider.network {
 	case "mastodon":
 		if strings.TrimSpace(server) == "" {
@@ -984,15 +1052,18 @@ func network_login_begin(c *gin.Context, provider *oauth_provider, target string
 			respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 			return
 		}
+		name = handle
 		err = bluesky_prepare(ctx, nil, st, handle, bluesky_client_base(c))
 	}
 	returned := ""
 	if err == nil {
-		_, returned, err = oauth_ceremony_begin(c, provider, provider.name, "", state, st)
+		if _, returned, err = oauth_ceremony_begin(c, provider, provider.name, "", state, st); err != nil {
+			err = &linked_fault{err}
+		}
 	}
 	if err != nil {
-		warn("Signing in with a %s account: %v", provider.name, err)
-		respond_error(c, http.StatusServiceUnavailable, "provider_unavailable", "errors.provider_unavailable", nil)
+		linked_consent_failed("Signing in with", provider.name, name, err)
+		network_login_failed(c, name, err)
 		return
 	}
 	if mode == "mobile" {
@@ -1002,13 +1073,29 @@ func network_login_begin(c *gin.Context, provider *oauth_provider, target string
 	c.JSON(http.StatusOK, gin.H{"url": st.Consent})
 }
 
+// network_login_failed answers a sign-in that could not begin with the server
+// or handle the visitor named and the reason, so a mistyped one can be put
+// right. A limiter's refusal keeps its own answer.
+func network_login_failed(c *gin.Context, name string, err error) {
+	var limit *RateLimitError
+	if errors.As(err, &limit) {
+		if limit.Retry > 0 {
+			c.Header("Retry-After", strconv.Itoa(limit.Retry))
+		}
+		respond_error(c, http.StatusTooManyRequests, "rate_limit_exceeded_please_try_again_later", "errors.rate_limit_exceeded", nil)
+		return
+	}
+	respond_error(c, http.StatusBadGateway, "provider_unavailable", "errors.login_failed", map[string]any{"name": linked_name(name), "reason": linked_reason(err)})
+}
+
 // linked_reauthentication_begin starts a step-up through a Mastodon or
 // Bluesky account linked as a way to sign in: the ceremony is the user's own,
 // in the step-up mode, and the consent is on the server of the account they
 // linked, which its identity names (a Mastodon account's address lies on its
 // server; a Bluesky DID resolves to its PDS). A user who linked more than one
 // account of the network is sent to the latest; the callback accepts any of
-// theirs. It answers the consent and the nonce a native app's return carries.
+// theirs. It answers the consent and the nonce a native app's return carries,
+// or a refusal with the reason the account's server could not be asked.
 func linked_reauthentication_begin(c *gin.Context, provider *oauth_provider, user *User, challenge string, session string, scheme string) (string, string, error) {
 	row, _ := db_open("db/users.db").row("select subject from oauth where user=? and provider=? order by id desc limit 1", user.UID, provider.name)
 	subject := row_string(row, "subject")
@@ -1034,8 +1121,12 @@ func linked_reauthentication_begin(c *gin.Context, provider *oauth_provider, use
 		return "", "", fmt.Errorf("unknown provider")
 	}
 	if err != nil {
-		info("Step-up with a %s account: %v", provider.network, err)
-		return "", "", refuse(http.StatusServiceUnavailable, "errors.provider_unavailable", nil)
+		linked_consent_failed("Step-up with", provider.network, subject, err)
+		var limit *RateLimitError
+		if errors.As(err, &limit) {
+			return "", "", err
+		}
+		return "", "", refuse(http.StatusBadGateway, "errors.login_failed", map[string]any{"reason": linked_reason(err)}).named("name", "account.display."+provider.network)
 	}
 	return oauth_ceremony_begin(c, provider, provider.name, user.UID, state, st)
 }
@@ -1072,7 +1163,7 @@ func linked_reauthenticate(c *gin.Context, kind string, st *oauth_state, user_id
 		defer linked_reauthentication_discard(ctx, user, kind, st, data)
 	}
 	if err != nil || profile == nil || profile.ID == "" {
-		info("Step-up with a %s account: %v", kind, err)
+		linked_consent_failed("Step-up with", kind, st.Server, err)
 		oauth_reauthentication_refused(c, st)
 		return
 	}
@@ -1120,7 +1211,7 @@ func linked_login(c *gin.Context, kind string, st *oauth_state, code string) {
 		profile, data, err = bluesky_callback(ctx, nil, st, code, c.Query("iss"))
 	}
 	if err != nil || profile == nil || profile.ID == "" {
-		warn("Signing in with a %s account: %v", kind, err)
+		linked_consent_failed("Signing in with", kind, st.Server, err)
 		network_login_refuse(c, st, "provider_error")
 		return
 	}
@@ -1825,11 +1916,12 @@ func (a *linked_answer) Error() string {
 }
 
 // failure turns a non-2xx answer into an error naming the status and what the
-// server said, within reason. A page of markup, such as a proxy's own error
-// page, says nothing its status does not, so the status's name stands in.
+// server said, within reason. An empty answer, or a page of markup such as a
+// proxy's own error page, says nothing its status does not, so the status's
+// name stands in.
 func linked_failure(status int, body []byte) error {
 	message := strings.TrimSpace(string(body))
-	if strings.HasPrefix(message, "<") {
+	if message == "" || strings.HasPrefix(message, "<") {
 		message = http.StatusText(status)
 	}
 	if len(message) > 200 {

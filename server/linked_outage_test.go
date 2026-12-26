@@ -76,7 +76,7 @@ func TestLinkedFailureShown(t *testing.T) {
 
 	present := account_present(alice, map[string]any{"id": "d1", "type": "mastodon", "data": json_encode(map[string]any{"server": "example.org"})})
 	failure, _ := present["failure"].(map[string]any)
-	if failure["reason"] != "status" || failure["status"] != 502 || failure["retry"] != retry.Unix() || present["error"] != "the server answered 502: " || present["connected"] != false {
+	if failure["reason"] != "status" || failure["status"] != 502 || failure["retry"] != retry.Unix() || present["error"] != "the server answered 502: Bad Gateway" || present["connected"] != false {
 		t.Errorf("THE POINT: a session that is down = %v", present)
 	}
 	present = account_present(alice, map[string]any{"id": "d1", "type": "mastodon", "data": json_encode(map[string]any{"server": "example.org", "error": linked_signed_out.Error()})})

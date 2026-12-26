@@ -775,11 +775,11 @@ func bluesky_prepare(ctx context.Context, user *User, st *oauth_state, handle st
 	}
 	_, private, err := key_generate(key_p256)
 	if err != nil {
-		return err
+		return &linked_fault{err}
 	}
 	key, err := key_p256_private(private)
 	if err != nil {
-		return err
+		return &linked_fault{err}
 	}
 	st.Redirect = bluesky_client_redirect(base)
 	var pushed struct {

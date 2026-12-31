@@ -318,7 +318,7 @@ func uid() string {
 // cap stops millions of tiny files exhausting inodes. The archive itself has a
 // smaller bound of its own, app_archive_maximum.
 const (
-	unzip_maximum_bytes   = 2 << 30
+	unzip_maximum_bytes   = 4 << 30
 	unzip_maximum_entries = 10_000
 )
 

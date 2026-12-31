@@ -1281,7 +1281,7 @@ func app_download_offset(partial string) int64 {
 // takes no more, and an install refuses one that is larger, so a publisher
 // cannot accept a release no server could then fetch. A var so a test can
 // lower it.
-var app_archive_maximum int64 = 1 << 30
+var app_archive_maximum int64 = 3 << 30
 
 // app_download_receive writes a publisher's answer to a release request to
 // zip, by way of zip.partial, as attachments are resumed: the answer echoes the
